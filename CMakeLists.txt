@@ -1468,6 +1468,26 @@ if(PT_BUILD_TESTS)
     endif()
     # Not registered via add_test — requires a GGUF model path supplied at run-time.
 
+    # GGUF inference regression tests (audit A13): hermetic tiny GGUF models are
+    # written by the test itself; logits are checked against an independent FP64
+    # reference (weight types, KV bounds, long context, rope_freqs, TP, loader checks).
+    add_executable(gguf_inference_tests
+        test/cpp/test_gguf_inference.cpp
+    )
+    target_include_directories(gguf_inference_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/aten/src
+    )
+    target_link_libraries(gguf_inference_tests PRIVATE
+        c10 aten torch_autograd GTest::gtest GTest::gtest_main)
+    if(MSVC)
+        target_link_options(gguf_inference_tests PRIVATE /STACK:67108864)
+    endif()
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(gguf_inference_tests PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    gtest_discover_tests(gguf_inference_tests)
+
     # DeepSpeed-style wrappers (CPU offload, 1F1B pipeline, ZeRO-3).
     # Gated behind PT_BUILD_DEEPSPEED_TESTS (default OFF) — partial from killed
     # agent burst, not fully verified. Enable after integration review.

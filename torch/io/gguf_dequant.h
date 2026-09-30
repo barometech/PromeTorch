@@ -283,6 +283,80 @@ inline void dequantize_q4_0(const void* src, float* dst, int64_t n) {
 }
 
 // ============================================================================
+// Q4_1 / Q5_0 / Q5_1 → F32 (раскладка GGML dequantize_row_q4_1/q5_0/q5_1).
+// Q5_0 — штатный фолбэк llama-quantize в Q4_K_M/Q5_K_M для тензоров, чья
+// длина строки не кратна 256; раньше такие модели не загружались
+// ("Unsupported GGML type for dequantization: Q5_0").
+//   Q4_1: d(fp16) m(fp16) qs[16]            → x = d*q + m
+//   Q5_0: d(fp16) qh[4] qs[16]              → x = d*(q5 - 16)
+//   Q5_1: d(fp16) m(fp16) qh[4] qs[16]      → x = d*q5 + m
+// ============================================================================
+
+inline void dequantize_q4_1(const void* src, float* dst, int64_t n) {
+    const int64_t nb = n / QK4_1;
+    const uint8_t* data = static_cast<const uint8_t*>(src);
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* block = data + i * 20;
+        uint16_t d_bits, m_bits;
+        std::memcpy(&d_bits, block, 2);
+        std::memcpy(&m_bits, block + 2, 2);
+        const float d = fp16_to_fp32(d_bits);
+        const float m = fp16_to_fp32(m_bits);
+        const uint8_t* qs = block + 4;
+        for (int j = 0; j < QK4_1 / 2; ++j) {
+            dst[i * QK4_1 + j]             = d * static_cast<float>(qs[j] & 0x0F) + m;
+            dst[i * QK4_1 + j + QK4_1 / 2] = d * static_cast<float>(qs[j] >> 4) + m;
+        }
+    }
+}
+
+inline void dequantize_q5_0(const void* src, float* dst, int64_t n) {
+    const int64_t nb = n / QK5_0;
+    const uint8_t* data = static_cast<const uint8_t*>(src);
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* block = data + i * 22;
+        uint16_t d_bits;
+        std::memcpy(&d_bits, block, 2);
+        const float d = fp16_to_fp32(d_bits);
+        uint32_t qh;
+        std::memcpy(&qh, block + 2, 4);
+        const uint8_t* qs = block + 6;
+        for (int j = 0; j < QK5_0 / 2; ++j) {
+            const int xh0 = static_cast<int>(((qh >> j) << 4) & 0x10);
+            const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10);
+            const int x0 = ((qs[j] & 0x0F) | xh0) - 16;
+            const int x1 = ((qs[j] >> 4) | xh1) - 16;
+            dst[i * QK5_0 + j]             = d * static_cast<float>(x0);
+            dst[i * QK5_0 + j + QK5_0 / 2] = d * static_cast<float>(x1);
+        }
+    }
+}
+
+inline void dequantize_q5_1(const void* src, float* dst, int64_t n) {
+    const int64_t nb = n / QK5_1;
+    const uint8_t* data = static_cast<const uint8_t*>(src);
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* block = data + i * 24;
+        uint16_t d_bits, m_bits;
+        std::memcpy(&d_bits, block, 2);
+        std::memcpy(&m_bits, block + 2, 2);
+        const float d = fp16_to_fp32(d_bits);
+        const float m = fp16_to_fp32(m_bits);
+        uint32_t qh;
+        std::memcpy(&qh, block + 4, 4);
+        const uint8_t* qs = block + 8;
+        for (int j = 0; j < QK5_1 / 2; ++j) {
+            const int xh0 = static_cast<int>(((qh >> j) << 4) & 0x10);
+            const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10);
+            const int x0 = (qs[j] & 0x0F) | xh0;
+            const int x1 = (qs[j] >> 4) | xh1;
+            dst[i * QK5_1 + j]             = d * static_cast<float>(x0) + m;
+            dst[i * QK5_1 + j + QK5_1 / 2] = d * static_cast<float>(x1) + m;
+        }
+    }
+}
+
+// ============================================================================
 // Helper: extract scale and min from packed Q4_K/Q5_K scales
 // ============================================================================
 
@@ -557,6 +631,15 @@ inline void dequantize(GGMLType type, const void* src, float* dst, int64_t n_ele
             break;
         case GGML_TYPE_Q4_0:
             dequantize_q4_0(src, dst, n_elements);
+            break;
+        case GGML_TYPE_Q4_1:
+            dequantize_q4_1(src, dst, n_elements);
+            break;
+        case GGML_TYPE_Q5_0:
+            dequantize_q5_0(src, dst, n_elements);
+            break;
+        case GGML_TYPE_Q5_1:
+            dequantize_q5_1(src, dst, n_elements);
             break;
         case GGML_TYPE_Q4_K:
             dequantize_q4_k(src, dst, n_elements);

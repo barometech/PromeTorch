@@ -1,0 +1,737 @@
+// ============================================================================
+// test_gguf_inference.cpp — регрессионные тесты GGUF-инференса (аудит A13).
+//
+// Герметично: крошечные GGUF-модели пишутся самим тестом (случайные веса,
+// фиксированный seed), логиты PromeTorch сверяются с независимым FP64-эталоном
+// в этом файле (свой декодер fp16/bf16/Q8_0/Q4_0/Q5_0, свой forward LLaMA).
+// Каждый тест падал на базе 1fe1c4a и проходит после правок ветки fix/A13.
+// ============================================================================
+
+#include <gtest/gtest.h>
+
+#include "torch/io/gguf_model.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#include "torch/distributed/ddp.h"
+#endif
+
+namespace tio = torch::io;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Числа: fp16 / bf16 (независимо от gguf_dequant.h)
+// ---------------------------------------------------------------------------
+float half_to_float(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+    double v;
+    if (exp == 0) v = std::ldexp(static_cast<double>(man), -24);
+    else if (exp == 31) v = man ? NAN : INFINITY;
+    else v = std::ldexp(static_cast<double>(man | 0x400u), static_cast<int>(exp) - 25);
+    return static_cast<float>(sign ? -v : v);
+}
+
+uint16_t float_to_half(float f) {  // round-to-nearest-even, нормальный диапазон
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t man = x & 0x7FFFFFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);  // тестовые масштабы не бывают субнормальными
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13);
+    const uint32_t rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return static_cast<uint16_t>(h);
+}
+
+float bf16_to_float(uint16_t b) {
+    uint32_t x = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+
+uint16_t float_to_bf16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    x += 0x7FFFu + ((x >> 16) & 1u);
+    return static_cast<uint16_t>(x >> 16);
+}
+
+// ggml types
+constexpr uint32_t T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q5_0 = 6, T_Q8_0 = 8, T_BF16 = 30;
+
+// Квантует строку (длина кратна 32) и возвращает байты + деквантованные значения
+// (эталон видит ровно то, что записано в файл).
+std::vector<uint8_t> encode_row(uint32_t type, const float* x, int64_t n, std::vector<double>& deq) {
+    std::vector<uint8_t> out;
+    auto put = [&](const void* p, size_t k) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        out.insert(out.end(), b, b + k);
+    };
+    if (type == T_F32) {
+        for (int64_t i = 0; i < n; ++i) { put(&x[i], 4); deq.push_back(x[i]); }
+        return out;
+    }
+    if (type == T_F16) {
+        for (int64_t i = 0; i < n; ++i) {
+            uint16_t h = float_to_half(x[i]); put(&h, 2); deq.push_back(half_to_float(h));
+        }
+        return out;
+    }
+    if (type == T_BF16) {
+        for (int64_t i = 0; i < n; ++i) {
+            uint16_t b = float_to_bf16(x[i]); put(&b, 2); deq.push_back(bf16_to_float(b));
+        }
+        return out;
+    }
+    for (int64_t b0 = 0; b0 < n; b0 += 32) {
+        const float* xb = x + b0;
+        float amax = 0.0f, vmax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            if (std::fabs(xb[j]) > amax) { amax = std::fabs(xb[j]); vmax = xb[j]; }
+        }
+        if (type == T_Q8_0) {
+            const uint16_t dh = float_to_half(amax / 127.0f);
+            const float d = half_to_float(dh);
+            put(&dh, 2);
+            for (int j = 0; j < 32; ++j) {
+                int q = d > 0 ? static_cast<int>(std::lround(xb[j] / d)) : 0;
+                q = std::max(-127, std::min(127, q));
+                int8_t qi = static_cast<int8_t>(q); put(&qi, 1);
+                deq.push_back(static_cast<double>(d) * q);
+            }
+        } else if (type == T_Q4_0) {
+            const uint16_t dh = float_to_half(vmax / -8.0f);
+            const float d = half_to_float(dh);
+            put(&dh, 2);
+            int q[32];
+            for (int j = 0; j < 32; ++j) {
+                int v = d != 0.0f ? static_cast<int>(std::floor(xb[j] / d + 8.5f)) : 8;
+                q[j] = std::max(0, std::min(15, v));
+            }
+            for (int j = 0; j < 16; ++j) {
+                uint8_t byte = static_cast<uint8_t>(q[j] | (q[j + 16] << 4)); put(&byte, 1);
+            }
+            std::vector<double> blk(32);
+            for (int j = 0; j < 32; ++j) blk[j] = static_cast<double>(d) * (q[j] - 8);
+            deq.insert(deq.end(), blk.begin(), blk.end());
+        } else if (type == T_Q5_0) {
+            const uint16_t dh = float_to_half(vmax / -16.0f);
+            const float d = half_to_float(dh);
+            put(&dh, 2);
+            int q[32];
+            for (int j = 0; j < 32; ++j) {
+                int v = d != 0.0f ? static_cast<int>(std::floor(xb[j] / d + 16.5f)) : 16;
+                q[j] = std::max(0, std::min(31, v));
+            }
+            uint32_t qh = 0;
+            for (int j = 0; j < 16; ++j) {
+                qh |= static_cast<uint32_t>((q[j] >> 4) & 1) << j;
+                qh |= static_cast<uint32_t>((q[j + 16] >> 4) & 1) << (j + 16);
+            }
+            put(&qh, 4);
+            for (int j = 0; j < 16; ++j) {
+                uint8_t byte = static_cast<uint8_t>((q[j] & 0xF) | ((q[j + 16] & 0xF) << 4)); put(&byte, 1);
+            }
+            for (int j = 0; j < 32; ++j) deq.push_back(static_cast<double>(d) * (q[j] - 16));
+        } else {
+            throw std::runtime_error("encode_row: unsupported type");
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Минимальный писатель GGUF v3 (alignment 32)
+// ---------------------------------------------------------------------------
+class GgufWriter {
+public:
+    void u32(const std::string& k, uint32_t v) { key(k, 4); put(&v, 4); }
+    void i32(const std::string& k, int32_t v) { key(k, 5); put(&v, 4); }
+    void f32(const std::string& k, float v) { key(k, 6); put(&v, 4); }
+    void boolean(const std::string& k, bool v) { key(k, 7); uint8_t b = v ? 1 : 0; put(&b, 1); }
+    void str(const std::string& k, const std::string& v) { key(k, 8); gstr(v); }
+    void str_arr(const std::string& k, const std::vector<std::string>& v) {
+        key(k, 9); uint32_t et = 8; put(&et, 4); uint64_t n = v.size(); put(&n, 8);
+        for (const auto& s : v) gstr(s);
+    }
+    void f32_arr(const std::string& k, const std::vector<float>& v) {
+        key(k, 9); uint32_t et = 6; put(&et, 4); uint64_t n = v.size(); put(&n, 8);
+        put(v.data(), v.size() * 4);
+    }
+    void i32_arr(const std::string& k, const std::vector<int32_t>& v) {
+        key(k, 9); uint32_t et = 5; put(&et, 4); uint64_t n = v.size(); put(&n, 8);
+        put(v.data(), v.size() * 4);
+    }
+    // ne — порядок GGUF (ne[0] = длина строки).
+    void tensor(const std::string& name, std::vector<uint64_t> ne, uint32_t type, std::vector<uint8_t> bytes) {
+        tensors_.push_back({name, std::move(ne), type, std::move(bytes)});
+    }
+    // truncate_tail: отрезать столько байт с конца файла (данные последнего тензора).
+    void write(const std::string& path, uint64_t truncate_tail = 0) const {
+        std::vector<uint8_t> f;
+        auto app = [&](const void* p, size_t n) {
+            const uint8_t* b = static_cast<const uint8_t*>(p); f.insert(f.end(), b, b + n);
+        };
+        const uint32_t magic = 0x46554747u, ver = 3;
+        const uint64_t nt = tensors_.size();
+        app(&magic, 4); app(&ver, 4); app(&nt, 8); app(&n_kv_, 8);
+        app(kv_.data(), kv_.size());
+        uint64_t off = 0;
+        std::vector<uint64_t> offs;
+        for (const auto& t : tensors_) {
+            offs.push_back(off);
+            off += t.bytes.size();
+            off = (off + 31) / 32 * 32;
+        }
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            const auto& t = tensors_[i];
+            uint64_t n = t.name.size(); app(&n, 8); app(t.name.data(), n);
+            uint32_t nd = static_cast<uint32_t>(t.ne.size()); app(&nd, 4);
+            for (uint64_t d : t.ne) app(&d, 8);
+            app(&t.type, 4); app(&offs[i], 8);
+        }
+        while (f.size() % 32) f.push_back(0);
+        const size_t base = f.size();
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            f.resize(base + offs[i], 0);
+            app(tensors_[i].bytes.data(), tensors_[i].bytes.size());
+        }
+        if (truncate_tail > 0 && truncate_tail < f.size()) f.resize(f.size() - truncate_tail);
+        std::ofstream o(path, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(f.data()), static_cast<std::streamsize>(f.size()));
+        if (!o) throw std::runtime_error("GgufWriter: cannot write " + path);
+    }
+
+private:
+    struct T { std::string name; std::vector<uint64_t> ne; uint32_t type; std::vector<uint8_t> bytes; };
+    void put(const void* p, size_t n) { const uint8_t* b = static_cast<const uint8_t*>(p); kv_.insert(kv_.end(), b, b + n); }
+    void gstr(const std::string& s) { uint64_t n = s.size(); put(&n, 8); put(s.data(), n); }
+    void key(const std::string& k, uint32_t type) { gstr(k); put(&type, 4); ++n_kv_; }
+    std::vector<uint8_t> kv_;
+    uint64_t n_kv_ = 0;
+    std::vector<T> tensors_;
+};
+
+std::string temp_path(const std::string& tag) {
+    const char* d = std::getenv("TMPDIR");
+#ifdef _WIN32
+    if (!d) d = std::getenv("TEMP");
+    const std::string sep = "\\";
+#else
+    const std::string sep = "/";
+#endif
+    std::string dir = d ? d : "/tmp";
+    static int counter = 0;
+    return dir + sep + "pt_a13_" + tag + "_" + std::to_string(static_cast<long long>(std::rand())) + "_" +
+           std::to_string(++counter) + ".gguf";
+}
+
+// ---------------------------------------------------------------------------
+// Крошечная LLaMA-подобная модель + FP64-эталон (NORM RoPE, GQA, SwiGLU)
+// ---------------------------------------------------------------------------
+struct Spec {
+    std::string arch = "llama";
+    int H = 64, L = 2, nh = 4, nkv = 2, hd = 16, inter = 128, V = 64;
+    uint32_t wtype = T_F32;     // тип всех 2D-матриц слоёв и output
+    bool rope_freqs = false;    // LLaMA-3.1 rope_freqs.weight
+    int ctx = 4096;
+    uint32_t seed = 1234;
+    int bad_attn_k_rows = 0;    // != 0: attn_k с неверным числом строк
+};
+
+struct Mat { int rows = 0, cols = 0; std::vector<double> w; };
+
+struct RefModel {
+    Spec s;
+    std::vector<double> emb;  // [V, H]
+    std::vector<double> out_norm;
+    Mat out;
+    std::vector<double> rope_ff;
+    struct Layer { std::vector<double> attn_norm, ffn_norm; Mat q, k, v, o, gate, up, down; };
+    std::vector<Layer> layers;
+};
+
+Mat add_matrix(GgufWriter& g, std::mt19937& rng, const std::string& name, int rows, int cols,
+               uint32_t type, float scale) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x(static_cast<size_t>(rows) * cols);
+    for (auto& v : x) v = nd(rng) * scale;
+    Mat m; m.rows = rows; m.cols = cols;
+    std::vector<uint8_t> bytes;
+    for (int r = 0; r < rows; ++r) {
+        auto rb = encode_row(type, x.data() + static_cast<size_t>(r) * cols, cols, m.w);
+        bytes.insert(bytes.end(), rb.begin(), rb.end());
+    }
+    g.tensor(name, {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows)}, type, std::move(bytes));
+    return m;
+}
+
+std::vector<double> add_vector(GgufWriter& g, std::mt19937& rng, const std::string& name, int n,
+                               float mean, float scale) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x(n);
+    for (auto& v : x) v = mean + nd(rng) * scale;
+    std::vector<double> deq;
+    auto b = encode_row(T_F32, x.data(), n, deq);
+    g.tensor(name, {static_cast<uint64_t>(n)}, T_F32, std::move(b));
+    return deq;
+}
+
+void add_vocab(GgufWriter& g, int V) {
+    std::vector<std::string> toks = {"<unk>", "<s>", "</s>"};
+    std::vector<float> scores = {0, 0, 0};
+    std::vector<int32_t> types = {2, 3, 3};
+    for (int i = 3; i < V; ++i) {
+        toks.push_back("\xE2\x96\x81t" + std::to_string(i));
+        scores.push_back(-static_cast<float>(i));
+        types.push_back(1);
+    }
+    g.str("tokenizer.ggml.model", "llama");
+    g.str_arr("tokenizer.ggml.tokens", toks);
+    g.f32_arr("tokenizer.ggml.scores", scores);
+    g.i32_arr("tokenizer.ggml.token_type", types);
+    g.u32("tokenizer.ggml.bos_token_id", 1);
+    g.u32("tokenizer.ggml.eos_token_id", 2);
+}
+
+RefModel write_llama(const Spec& s, const std::string& path) {
+    RefModel m; m.s = s;
+    GgufWriter g;
+    const std::string a = s.arch;
+    g.str("general.architecture", a);
+    g.u32(a + ".context_length", static_cast<uint32_t>(s.ctx));
+    g.u32(a + ".embedding_length", static_cast<uint32_t>(s.H));
+    g.u32(a + ".block_count", static_cast<uint32_t>(s.L));
+    g.u32(a + ".feed_forward_length", static_cast<uint32_t>(s.inter));
+    g.u32(a + ".attention.head_count", static_cast<uint32_t>(s.nh));
+    g.u32(a + ".attention.head_count_kv", static_cast<uint32_t>(s.nkv));
+    g.u32(a + ".rope.dimension_count", static_cast<uint32_t>(s.hd));
+    g.f32(a + ".rope.freq_base", 10000.0f);
+    g.f32(a + ".attention.layer_norm_rms_epsilon", 1e-5f);
+    add_vocab(g, s.V);
+
+    std::mt19937 rng(s.seed);
+    const int q_dim = s.nh * s.hd, kv_dim = s.nkv * s.hd;
+    {
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> e(static_cast<size_t>(s.V) * s.H);
+        for (auto& v : e) v = nd(rng);
+        auto b = encode_row(T_F32, e.data(), static_cast<int64_t>(e.size()), m.emb);
+        g.tensor("token_embd.weight", {static_cast<uint64_t>(s.H), static_cast<uint64_t>(s.V)}, T_F32, std::move(b));
+    }
+    m.out_norm = add_vector(g, rng, "output_norm.weight", s.H, 1.0f, 0.1f);
+    m.out = add_matrix(g, rng, "output.weight", s.V, s.H, s.wtype, 1.0f / std::sqrt(static_cast<float>(s.H)));
+    if (s.rope_freqs) {
+        std::vector<float> ff(s.hd / 2);
+        for (int i = 0; i < s.hd / 2; ++i) ff[i] = 1.0f + 0.9f * i;  // заметно != 1
+        std::vector<double> deq;
+        auto b = encode_row(T_F32, ff.data(), static_cast<int64_t>(ff.size()), deq);
+        g.tensor("rope_freqs.weight", {static_cast<uint64_t>(ff.size())}, T_F32, std::move(b));
+        m.rope_ff = deq;
+    }
+    const float ws = 1.0f / std::sqrt(static_cast<float>(s.H));
+    for (int l = 0; l < s.L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        RefModel::Layer L;
+        L.attn_norm = add_vector(g, rng, p + "attn_norm.weight", s.H, 1.0f, 0.1f);
+        L.ffn_norm = add_vector(g, rng, p + "ffn_norm.weight", s.H, 1.0f, 0.1f);
+        L.q = add_matrix(g, rng, p + "attn_q.weight", q_dim, s.H, s.wtype, ws);
+        L.k = add_matrix(g, rng, p + "attn_k.weight", s.bad_attn_k_rows ? s.bad_attn_k_rows : kv_dim, s.H, s.wtype, ws);
+        L.v = add_matrix(g, rng, p + "attn_v.weight", kv_dim, s.H, s.wtype, ws);
+        L.o = add_matrix(g, rng, p + "attn_output.weight", s.H, q_dim, s.wtype, 1.0f / std::sqrt(static_cast<float>(q_dim)));
+        L.gate = add_matrix(g, rng, p + "ffn_gate.weight", s.inter, s.H, s.wtype, ws);
+        L.up = add_matrix(g, rng, p + "ffn_up.weight", s.inter, s.H, s.wtype, ws);
+        L.down = add_matrix(g, rng, p + "ffn_down.weight", s.H, s.inter, s.wtype, 1.0f / std::sqrt(static_cast<float>(s.inter)));
+        m.layers.push_back(std::move(L));
+    }
+    g.write(path);
+    return m;
+}
+
+void rmsnorm(const std::vector<double>& x, const std::vector<double>& w, double eps, std::vector<double>& y) {
+    double ss = 0;
+    for (double v : x) ss += v * v;
+    const double r = 1.0 / std::sqrt(ss / static_cast<double>(x.size()) + eps);
+    y.resize(x.size());
+    for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * r * w[i];
+}
+
+void matvec(const Mat& m, const std::vector<double>& x, std::vector<double>& y) {
+    y.assign(m.rows, 0.0);
+    for (int r = 0; r < m.rows; ++r) {
+        double acc = 0;
+        const double* w = m.w.data() + static_cast<size_t>(r) * m.cols;
+        for (int c = 0; c < m.cols; ++c) acc += w[c] * x[c];
+        y[r] = acc;
+    }
+}
+
+// Инкрементальный FP64-эталон: logits для каждого токена последовательности.
+class RefRunner {
+public:
+    explicit RefRunner(const RefModel& m) : m_(m), kc_(m.s.L), vc_(m.s.L) {}
+    std::vector<double> step(int token) {
+        const auto& s = m_.s;
+        const int q_dim = s.nh * s.hd, kv_dim = s.nkv * s.hd;
+        std::vector<double> x(m_.emb.begin() + static_cast<size_t>(token) * s.H,
+                              m_.emb.begin() + static_cast<size_t>(token + 1) * s.H);
+        std::vector<double> h, q, k, v, att(q_dim), o, g, u, f;
+        for (int l = 0; l < s.L; ++l) {
+            const auto& L = m_.layers[l];
+            rmsnorm(x, L.attn_norm, 1e-5, h);
+            matvec(L.q, h, q); matvec(L.k, h, k); matvec(L.v, h, v);
+            for (int d = 0; d < s.hd / 2; ++d) {
+                double freq = std::pow(10000.0, -2.0 * d / s.hd);
+                if (!m_.rope_ff.empty()) freq /= m_.rope_ff[d];
+                const double th = static_cast<double>(pos_) * freq, c = std::cos(th), sn = std::sin(th);
+                for (int hh = 0; hh < s.nh; ++hh) {
+                    double* p = q.data() + hh * s.hd + 2 * d;
+                    const double a = p[0], b = p[1];
+                    p[0] = a * c - b * sn; p[1] = a * sn + b * c;
+                }
+                for (int hh = 0; hh < s.nkv; ++hh) {
+                    double* p = k.data() + hh * s.hd + 2 * d;
+                    const double a = p[0], b = p[1];
+                    p[0] = a * c - b * sn; p[1] = a * sn + b * c;
+                }
+            }
+            kc_[l].insert(kc_[l].end(), k.begin(), k.end());
+            vc_[l].insert(vc_[l].end(), v.begin(), v.end());
+            const int T = pos_ + 1, grp = s.nh / s.nkv;
+            const double scale = 1.0 / std::sqrt(static_cast<double>(s.hd));
+            std::vector<double> sc(T);
+            for (int hh = 0; hh < s.nh; ++hh) {
+                const int kh = hh / grp;
+                double mx = -1e300;
+                for (int t = 0; t < T; ++t) {
+                    double dot = 0;
+                    for (int d = 0; d < s.hd; ++d) dot += q[hh * s.hd + d] * kc_[l][static_cast<size_t>(t) * kv_dim + kh * s.hd + d];
+                    sc[t] = dot * scale; mx = std::max(mx, sc[t]);
+                }
+                double se = 0;
+                for (int t = 0; t < T; ++t) { sc[t] = std::exp(sc[t] - mx); se += sc[t]; }
+                for (int d = 0; d < s.hd; ++d) {
+                    double acc = 0;
+                    for (int t = 0; t < T; ++t) acc += sc[t] * vc_[l][static_cast<size_t>(t) * kv_dim + kh * s.hd + d];
+                    att[hh * s.hd + d] = acc / se;
+                }
+            }
+            matvec(L.o, att, o);
+            for (int i = 0; i < s.H; ++i) x[i] += o[i];
+            rmsnorm(x, L.ffn_norm, 1e-5, h);
+            matvec(L.gate, h, g); matvec(L.up, h, u);
+            for (int i = 0; i < s.inter; ++i) g[i] = g[i] / (1.0 + std::exp(-g[i])) * u[i];
+            matvec(L.down, g, f);
+            for (int i = 0; i < s.H; ++i) x[i] += f[i];
+        }
+        rmsnorm(x, m_.out_norm, 1e-5, h);
+        std::vector<double> logits;
+        matvec(m_.out, h, logits);
+        ++pos_;
+        return logits;
+    }
+
+private:
+    const RefModel& m_;
+    std::vector<std::vector<double>> kc_, vc_;
+    int pos_ = 0;
+};
+
+// Допуск: вычисления PromeTorch в FP32 по тем же деквантованным весам.
+// Сначала finite, затем max|Δ| <= 1e-3 * max(1, max|ref|) (как в матрице A13).
+void expect_logits_close(const float* got, const std::vector<double>& ref, const std::string& where) {
+    double amax = 1.0;
+    for (double r : ref) amax = std::max(amax, std::fabs(r));
+    double worst = 0; size_t worst_i = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << where << ": non-finite logit at " << i;
+        const double d = std::fabs(static_cast<double>(got[i]) - ref[i]);
+        if (d > worst) { worst = d; worst_i = i; }
+    }
+    EXPECT_LE(worst, 1e-3 * amax) << where << ": max|dlogit|=" << worst << " at " << worst_i
+                                  << " (got " << got[worst_i] << ", ref " << ref[worst_i] << ")";
+}
+
+const std::vector<int> kTokens = {5, 17, 42, 3, 7, 60, 33, 12, 1, 9, 30, 44};
+
+void run_decode_vs_reference(const Spec& s, const std::string& tag) {
+    const std::string path = temp_path(tag);
+    RefModel ref = write_llama(s, path);
+    tio::GGUFModel m;
+    m.load(path);
+    m.kv_cache.allocate(m.config.num_layers, 64, m.config.num_kv_heads * m.config.head_dim, false);
+    RefRunner rr(ref);
+    for (size_t i = 0; i < kTokens.size(); ++i) {
+        at::Tensor lg = m.forward_decode_cpu(kTokens[i]);
+        const auto want = rr.step(kTokens[i]);
+        expect_logits_close(lg.data_ptr<float>(), want, tag + " pos " + std::to_string(i));
+        if (::testing::Test::HasFailure()) break;
+    }
+    std::remove(path.c_str());
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 1. Типы весов без CPU-ядра / без отображения: раньше decode молча пропускал
+//    GEMV (в буфере оставались данные предыдущего слоя/токена).
+// ---------------------------------------------------------------------------
+TEST(GgufInference, DecodeF32WeightsMatchReference) {
+    Spec s; s.wtype = T_F32;
+    run_decode_vs_reference(s, "f32");
+}
+
+TEST(GgufInference, DecodeBF16WeightsMatchReference) {
+    Spec s; s.wtype = T_BF16;
+    run_decode_vs_reference(s, "bf16");
+}
+
+TEST(GgufInference, DecodeQ4_0WeightsMatchReference) {
+    Spec s; s.wtype = T_Q4_0;
+    run_decode_vs_reference(s, "q4_0");
+}
+
+// Q5_0 — фолбэк llama-quantize в Q4_K_M; раньше модель не загружалась.
+TEST(GgufInference, DecodeQ5_0WeightsMatchReference) {
+    Spec s; s.wtype = T_Q5_0;
+    run_decode_vs_reference(s, "q5_0");
+}
+
+// Контроль: Q8_0 работал и на базе.
+TEST(GgufInference, DecodeQ8_0WeightsMatchReference) {
+    Spec s; s.wtype = T_Q8_0;
+    run_decode_vs_reference(s, "q8_0");
+}
+
+// ---------------------------------------------------------------------------
+// 2. LLaMA-3.1 rope_freqs.weight: раньше не читался GGUF-загрузчиком.
+//    Проверяются и prefill (forward с кэшем), и decode.
+// ---------------------------------------------------------------------------
+TEST(GgufInference, RopeFreqsAppliedInPrefillAndDecode) {
+    Spec s; s.wtype = T_Q8_0; s.rope_freqs = true;
+    const std::string path = temp_path("rope_freqs");
+    RefModel ref = write_llama(s, path);
+    tio::GGUFModel m;
+    m.load(path);
+    m.kv_cache.allocate(m.config.num_layers, 64, m.config.num_kv_heads * m.config.head_dim, false);
+    RefRunner rr(ref);
+    const size_t P = 6;
+    std::vector<int64_t> prompt(kTokens.begin(), kTokens.begin() + P);
+    std::vector<double> want;
+    for (size_t i = 0; i < P; ++i) want = rr.step(kTokens[i]);
+    at::Tensor lg = m.forward(prompt, true);
+    expect_logits_close(lg.data_ptr<float>(), want, "rope_freqs prefill");
+    for (size_t i = P; i < kTokens.size() && !::testing::Test::HasFailure(); ++i) {
+        at::Tensor d = m.forward_decode_cpu(kTokens[i]);
+        expect_logits_close(d.data_ptr<float>(), rr.step(kTokens[i]), "rope_freqs decode " + std::to_string(i));
+    }
+    std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// 3. KV-кэш: запись за буфер при переполнении (раньше — без проверки в
+//    decode и «обрезка» с продолжением в append()).
+// ---------------------------------------------------------------------------
+TEST(GgufInference, DecodeBeyondKvCapacityThrows) {
+    Spec s; s.wtype = T_Q8_0;
+    const std::string path = temp_path("kv_cap");
+    write_llama(s, path);
+    tio::GGUFModel m;
+    m.load(path);
+    m.kv_cache.allocate(m.config.num_layers, 4, m.config.num_kv_heads * m.config.head_dim, false);
+    for (int i = 0; i < 4; ++i) EXPECT_NO_THROW(m.forward_decode_cpu(kTokens[i]));
+    EXPECT_THROW(m.forward_decode_cpu(kTokens[4]), std::runtime_error);
+    EXPECT_EQ(m.kv_cache.seq_len, 4);
+    // prefill поверх полного кэша тоже отказывает, а не пишет за буфер
+    std::vector<int64_t> more = {1, 2};
+    EXPECT_THROW(m.forward(more, true), std::runtime_error);
+    std::remove(path.c_str());
+}
+
+TEST(GgufInference, KvCacheAppendBeyondCapacityThrows) {
+    tio::KVCache kv;
+    kv.allocate(1, 4, 8, false);
+    at::Tensor k = at::zeros({3, 8}), v = at::zeros({3, 8});
+    EXPECT_NO_THROW(kv.append(0, k, v, false));
+    kv.seq_len = 3;
+    EXPECT_THROW(kv.append(0, k, v, false), std::runtime_error);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Контекст > 4096: все головы параллельно писали в ОДИН scores_buf
+//    (гонка) — внимание считалось неверно.
+// ---------------------------------------------------------------------------
+TEST(GgufInference, LongContextAttentionMatchesReference) {
+    Spec s; s.wtype = T_F32; s.H = 32; s.L = 1; s.nh = 4; s.nkv = 2; s.hd = 8; s.inter = 32; s.V = 32;
+    s.ctx = 8192;
+    const std::string path = temp_path("long_ctx");
+    RefModel ref = write_llama(s, path);
+    tio::GGUFModel m;
+    m.load(path);
+    const int N = 4100;
+    m.kv_cache.allocate(m.config.num_layers, N + 4, m.config.num_kv_heads * m.config.head_dim, false);
+    RefRunner rr(ref);
+    std::vector<double> want;
+    at::Tensor lg;
+    for (int i = 0; i < N; ++i) {
+        const int t = 3 + (i * 7) % (s.V - 3);
+        lg = m.forward_decode_cpu(t);
+        want = rr.step(t);
+        if (i >= N - 3) expect_logits_close(lg.data_ptr<float>(), want, "pos " + std::to_string(i));
+    }
+    std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// 5. Неподдерживаемое — явный отказ при загрузке, а не «generic LLaMA».
+// ---------------------------------------------------------------------------
+TEST(GgufInference, UnsupportedArchitectureIsRejected) {
+    Spec s; s.arch = "falcon"; s.wtype = T_Q8_0;
+    const std::string path = temp_path("arch");
+    write_llama(s, path);
+    tio::GGUFModel m;
+    EXPECT_THROW(m.load(path), std::runtime_error);
+    std::remove(path.c_str());
+}
+
+TEST(GgufInference, TensorShapeMismatchIsRejected) {
+    Spec s; s.wtype = T_Q8_0; s.bad_attn_k_rows = 64;  // config: kv_dim = 2*16 = 32
+    const std::string path = temp_path("shape");
+    write_llama(s, path);
+    tio::GGUFModel m;
+    EXPECT_THROW(m.load(path), std::runtime_error);
+    std::remove(path.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Данные тензора за концом файла в mmap-пути: раньше проверялось только
+//    начало интервала (at_offset), указатель отдавался в decode.
+//    MLA-веса (deepseek2) не читаются load_weights(), только отображаются.
+// ---------------------------------------------------------------------------
+TEST(GgufInference, MappedTensorBeyondEofIsRejected) {
+    GgufWriter g;
+    const int H = 32, V = 32;
+    g.str("general.architecture", "deepseek2");
+    g.u32("deepseek2.context_length", 256);
+    g.u32("deepseek2.embedding_length", H);
+    g.u32("deepseek2.block_count", 1);
+    g.u32("deepseek2.feed_forward_length", 64);
+    g.u32("deepseek2.attention.head_count", 2);
+    g.u32("deepseek2.attention.head_count_kv", 2);
+    g.u32("deepseek2.attention.kv_lora_rank", 16);
+    g.u32("deepseek2.attention.key_length", 24);
+    g.u32("deepseek2.attention.value_length", 16);
+    g.u32("deepseek2.attention.key_length_mla", 24);
+    g.u32("deepseek2.attention.value_length_mla", 16);
+    g.u32("deepseek2.rope.dimension_count", 8);
+    g.u32("deepseek2.leading_dense_block_count", 1);
+    g.f32("deepseek2.attention.layer_norm_rms_epsilon", 1e-5f);
+    add_vocab(g, V);
+    std::mt19937 rng(7);
+    std::vector<float> e(static_cast<size_t>(V) * H, 0.01f);
+    std::vector<double> deq;
+    g.tensor("token_embd.weight", {H, V}, T_F32, encode_row(T_F32, e.data(), static_cast<int64_t>(e.size()), deq));
+    add_vector(g, rng, "output_norm.weight", H, 1.0f, 0.1f);
+    add_matrix(g, rng, "output.weight", V, H, T_F32, 0.1f);
+    add_vector(g, rng, "blk.0.attn_norm.weight", H, 1.0f, 0.1f);
+    add_vector(g, rng, "blk.0.attn_kv_a_norm.weight", 16, 1.0f, 0.1f);
+    add_vector(g, rng, "blk.0.ffn_norm.weight", H, 1.0f, 0.1f);
+    add_matrix(g, rng, "blk.0.attn_q.weight", 2 * 24, H, T_Q8_0, 0.1f);  // последний тензор
+    const std::string path = temp_path("eof");
+    g.write(path, /*truncate_tail=*/100);  // 100 байт данных attn_q отрезаны
+    tio::GGUFModel m;
+    EXPECT_THROW(m.load(path), std::runtime_error);
+    std::remove(path.c_str());
+}
+
+#ifndef _WIN32
+// ---------------------------------------------------------------------------
+// 7. TP: K-срез attn_output по квант-блокам не совпадал с головами ранга
+//    (q_dim/nprocs не кратно блоку) — молча неверные логиты. Q8_0, 4 головы
+//    по 8 → q_dim_local = 16 < блока 32. Ранг 1 — отдельный процесс (exec).
+// ---------------------------------------------------------------------------
+namespace {
+Spec tp_spec() {
+    Spec s; s.wtype = T_Q8_0; s.H = 32; s.L = 2; s.nh = 4; s.nkv = 2; s.hd = 8; s.inter = 256; s.V = 64;
+    return s;
+}
+int run_tp_rank(int rank, const std::string& path, int port, std::vector<std::vector<float>>* out) {
+    torch::distributed::DDPConfig cfg;
+    cfg.rank = rank; cfg.world_size = 2;
+    cfg.master_addr = "127.0.0.1"; cfg.master_port = port; cfg.timeout_sec = 60;
+    torch::distributed::init_process_group(cfg);
+    tio::GGUFModel m;
+    m.load(path);
+    if (!m.init_tensor_parallel(rank, 2)) return 3;
+    m.tp_allocate_kv_cache(32);
+    for (int t : kTokens) {
+        at::Tensor lg = m.forward_decode_cpu_tp(t);
+        if (out) out->emplace_back(lg.data_ptr<float>(), lg.data_ptr<float>() + m.config.vocab_size);
+    }
+    torch::distributed::destroy_process_group();
+    return 0;
+}
+}  // namespace
+
+// Вспомогательный «тест» ранга 1: запускается только из TP-теста через exec.
+TEST(GgufInferenceTpHelper, DISABLED_Rank1) {
+    const char* p = std::getenv("PT_A13_TP_MODEL");
+    const char* port = std::getenv("PT_A13_TP_PORT");
+    ASSERT_TRUE(p && port);
+    ASSERT_EQ(run_tp_rank(1, p, std::atoi(port), nullptr), 0);
+}
+
+TEST(GgufInference, TensorParallelUnalignedHeadsMatchReference) {
+    const Spec s = tp_spec();
+    const std::string path = temp_path("tp");
+    RefModel ref = write_llama(s, path);
+    const int port = 29000 + static_cast<int>(getpid() % 2000);
+    char exe[4096];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    ASSERT_GT(n, 0);
+    exe[n] = 0;
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        setenv("PT_A13_TP_MODEL", path.c_str(), 1);
+        setenv("PT_A13_TP_PORT", std::to_string(port).c_str(), 1);
+        execl(exe, exe, "--gtest_filter=GgufInferenceTpHelper.DISABLED_Rank1",
+              "--gtest_also_run_disabled_tests", static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    std::vector<std::vector<float>> logits;
+    int rc = -1;
+    try {
+        rc = run_tp_rank(0, path, port, &logits);
+    } catch (const std::exception& e) {
+        ADD_FAILURE() << "rank 0: " << e.what();
+    }
+    int st = 0;
+    waitpid(child, &st, 0);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0) << "rank 1 failed, status " << st;
+    RefRunner rr(ref);
+    ASSERT_EQ(logits.size(), kTokens.size());
+    for (size_t i = 0; i < kTokens.size() && !::testing::Test::HasFailure(); ++i) {
+        expect_logits_close(logits[i].data(), rr.step(kTokens[i]), "tp pos " + std::to_string(i));
+    }
+    std::remove(path.c_str());
+}
+#endif
