@@ -1829,3 +1829,59 @@ TEST(OptimizersA06, DuplicateParametersUpdatedOnce) {
         EXPECT_EQ(opt.param_groups().size(), 2u);
     }
 }
+
+// LBFGS used exactly as documented (closure: zero_grad -> loss -> gradient) on a FRESH
+// parameter must evaluate the closure and minimize. f(x) = 0.5 x^T A x - b^T x with SPD
+// A; x* = A^{-1} b computed in FP64 (Gauss). Baseline gathered parameters with a gradient
+// BEFORE calling the closure, found none, and returned 0.0 without ever calling it:
+// training silently did nothing and reported loss 0.
+TEST(OptimizersA06, LBFGSFreshParametersCallsClosureAndConverges) {
+    const int N = 5;
+    const double A[N][N] = {{4, 1, 0, 0, 0.5}, {1, 3, 0.5, 0, 0}, {0, 0.5, 2, 0.3, 0},
+                            {0, 0, 0.3, 5, 1}, {0.5, 0, 0, 1, 6}};
+    const double b[N] = {1, -2, 0.5, 3, -1};
+    double M[N][N + 1];
+    for (int i = 0; i < N; ++i) { for (int j = 0; j < N; ++j) M[i][j] = A[i][j]; M[i][N] = b[i]; }
+    for (int c = 0; c < N; ++c)
+        for (int r = c + 1; r < N; ++r) {
+            const double f = M[r][c] / M[c][c];
+            for (int k = c; k <= N; ++k) M[r][k] -= f * M[c][k];
+        }
+    double xs[N];
+    for (int r = N - 1; r >= 0; --r) {
+        double s = M[r][N];
+        for (int k = r + 1; k < N; ++k) s -= M[r][k] * xs[k];
+        xs[r] = s / M[r][r];
+    }
+    nn::Parameter x(a06::make_vec({0.25f, 0.5f, 0.75f, 1.0f, 1.25f}));
+    ASSERT_FALSE(x.grad().defined());
+    LBFGS opt(std::vector<nn::Parameter*>{&x}, LBFGSOptions(1.0));
+    int calls = 0;
+    auto closure = [&]() -> float {
+        ++calls;
+        opt.zero_grad();
+        const auto v = a06::to_vec(x.data());
+        std::vector<float> g(N);
+        double loss = 0.0;
+        for (int i = 0; i < N; ++i) {
+            double ax = 0.0;
+            for (int j = 0; j < N; ++j) ax += A[i][j] * v[j];
+            g[i] = static_cast<float>(ax - b[i]);
+            loss += 0.5 * v[i] * ax - b[i] * v[i];
+        }
+        x.set_grad(a06::make_vec(g));
+        return static_cast<float>(loss);
+    };
+    // f(x*) = -0.5 b^T x* (FP64); PromeTorch's step() returns the loss at the end of the
+    // step (torch.optim.LBFGS returns the loss at its start -- documented difference).
+    double fstar = 0.0;
+    for (int i = 0; i < N; ++i) fstar -= 0.5 * b[i] * xs[i];
+    const float first = opt.step(closure);
+    EXPECT_GT(calls, 0) << "closure never evaluated";
+    EXPECT_NEAR(first, fstar, 1e-4) << "loss after the first LBFGS step";
+    for (int s = 0; s < 4; ++s) opt.step(closure);
+    const auto v = a06::to_vec(x.data());
+    double err = 0.0;
+    for (int i = 0; i < N; ++i) err += (v[i] - xs[i]) * (v[i] - xs[i]);
+    EXPECT_LT(std::sqrt(err), 1e-4) << "LBFGS did not reach the minimizer";
+}

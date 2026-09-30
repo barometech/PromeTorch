@@ -78,7 +78,14 @@ public:
         int n_iter = 0;
         int n_eval = 0;
 
-        // Gather all parameters into a flat vector for L-BFGS
+        // Evaluate the initial loss and gradient FIRST (torch.optim.LBFGS order):
+        // on a fresh model no gradient exists until the closure has run, so
+        // gathering parameters before it found none and returned without ever
+        // calling the closure.
+        float loss = closure();
+        n_eval++;
+
+        // Gather all parameters that received a gradient into a flat vector
         auto params = all_params_with_grad();
         int64_t total_numel = 0;
         for (auto* p : params) {
@@ -87,11 +94,7 @@ public:
             total_numel += p->numel();
         }
 
-        if (total_numel == 0) return 0.0f;
-
-        // Evaluate initial loss and gradient
-        float loss = closure();
-        n_eval++;
+        if (total_numel == 0) return loss;
 
         // Flatten current gradient
         std::vector<float> grad_flat = flatten_grad(params, total_numel);
@@ -277,10 +280,15 @@ private:
     }
 
     static std::vector<float> flatten_grad(const std::vector<Parameter*>& params, int64_t n) {
-        std::vector<float> flat(n);
+        std::vector<float> flat(n, 0.0f);
         int64_t offset = 0;
         for (auto* p : params) {
-            Tensor g = p->grad().contiguous();
+            Tensor g = p->grad();
+            if (!g.defined()) {  // no gradient in this evaluation: zeros (torch semantics)
+                offset += p->numel();
+                continue;
+            }
+            g = g.contiguous();
             const float* src = g.data_ptr<float>();
             int64_t numel = p->numel();
             std::copy(src, src + numel, flat.data() + offset);
