@@ -1910,6 +1910,16 @@ TEST(AutogradForwardAD, DeadTensorAddressDoesNotLeakTangent) {
     expect_values(j, {2, 4, 6}, 1e-6f, "jvp(x*x)");
 }
 
+TEST(AutogradForwardAD, PlainTensorOpsInsideJvpAreRefused) {
+    namespace fwd = torch::autograd::forward_ad;
+    // Tensor::mul records reverse-mode autograd but no forward-mode tangent:
+    // jvp used to return a zero tangent instead of 2*x*v
+    Tensor x = at::tensor(std::vector<float>{1, 2, 3});
+    EXPECT_ANY_THROW(fwd::jvp([](Tensor in) { return in.mul(in); }, x, at::ones({3})));
+    Tensor j = fwd::jvp([](Tensor in) { return fwd::mul(in, in); }, x, at::ones({3}));
+    expect_values(j, {2, 4, 6}, 1e-6f, "forward_ad ops still work");
+}
+
 TEST(AutogradForwardAD, OutOfOrderLevelDestructionLeavesNoActiveLevel) {
     namespace fwd = torch::autograd::forward_ad;
     auto* outer = new fwd::DualLevel();
@@ -1981,6 +1991,32 @@ TEST(AutogradNodePool, NodeReleasedAfterItsPoolWasDestroyedAtThreadExit) {
     worker.join();
     EXPECT_EQ(a03_regression::nodes_alive(), alive_before)
         << "a node released after its thread's pool was destroyed leaked";
+}
+
+TEST(AutogradNodePool, GraphsWithSavedOutputsAreFreedWhenDropped) {
+    // exp/tanh/sigmoid/sqrt/reciprocal nodes save their own OUTPUT; holding it
+    // strongly formed a node <-> output cycle, so a graph dropped without
+    // backward (or after retain_graph=true) was never freed.
+    Tensor w = at::tensor(std::vector<float>{0.5f, 1.0f, 1.5f}).set_requires_grad(true);
+    auto forward_only = [&] {
+        Tensor y = sigmoid_autograd(exp_autograd(tanh_autograd(mul_autograd(w, w))));
+        Tensor z = reciprocal_autograd(sqrt_autograd(add_scalar_autograd(y, Scalar(1.0))));
+        (void)z;
+    };
+    auto retained = [&] {
+        Tensor f = sum_autograd(exp_autograd(mul_autograd(w, w)));
+        tensor_backward(f, Tensor(), true);
+        tensor_backward(f, Tensor(), true);
+    };
+    for (int i = 0; i < 3; ++i) { forward_only(); retained(); }   // warm the node pools
+    const int64_t before = a03_regression::nodes_alive();
+    for (int i = 0; i < 50; ++i) { forward_only(); retained(); }
+    EXPECT_EQ(a03_regression::nodes_alive(), before) << "autograd nodes leaked per iteration";
+    // the second derivative still flows through the saved outputs
+    Tensor x = at::tensor(std::vector<float>{0.3f, -0.7f}).set_requires_grad(true);
+    auto g = grad({sum_autograd(exp_autograd(x))}, {x}, {}, true, true);
+    auto h = grad({sum_autograd(g[0])}, {x});
+    expect_values(h[0], {std::exp(0.3f), std::exp(-0.7f)}, 1e-6f, "d2/dx2 exp");
 }
 
 // ---- Non-contiguous gradients (views returned by backward formulas) --------
