@@ -13,6 +13,8 @@
 
 #include <iostream>
 #include <cmath>
+#include <cstdlib>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -411,6 +413,45 @@ void test_tensor_dispatch() {
 }
 
 // ============================================================================
+// Test 0: an emulator run must not touch a physically installed card
+// ============================================================================
+// Must run before any other to_nmcard() in this process: ensure_hardware_init()
+// latches once per process.  Never sets PT_NMCARD_HARDWARE itself.
+void test_no_implicit_hardware_init() {
+    std::cout << "\n=== Hardware Safety Tests ===" << std::endl;
+
+    if (std::getenv("PT_NMCARD_HARDWARE") != nullptr) {
+        std::cout << "  [TEST] to_nmcard() without opt-in... SKIPPED "
+                     "(PT_NMCARD_HARDWARE is set; the suite never probes the real card)"
+                  << std::endl;
+        return;
+    }
+
+    TEST("to_nmcard() does not initialize real hardware without opt-in") {
+        std::ostringstream cap_out, cap_err;
+        std::streambuf* old_out = std::cout.rdbuf(cap_out.rdbuf());
+        std::streambuf* old_err = std::cerr.rdbuf(cap_err.rdbuf());
+        at::Tensor t;
+        try {
+            t = at::to_nmcard(at::ones({2}));
+        } catch (...) {
+            std::cout.rdbuf(old_out);
+            std::cerr.rdbuf(old_err);
+            throw;
+        }
+        std::cout.rdbuf(old_out);
+        std::cerr.rdbuf(old_err);
+        CHECK(t.is_nmcard());
+        CHECK(!at::nmcard::NMCardHardware::get().is_available());
+        // Any "NMCard..." diagnostic here means NMCardHardware::init() ran:
+        // vendor library load, PL_ResetBoard, PL_LoadProgramFile, ...
+        CHECK(cap_out.str().find("NMCard") == std::string::npos);
+        CHECK(cap_err.str().find("NMCard") == std::string::npos);
+        PASS();
+    } catch (...) { FAIL("exception"); }
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 int main() {
@@ -422,6 +463,7 @@ int main() {
     c10::nmcard::register_nmcard_allocator();
     c10::nmcard::register_nmcard_allocator_local();
 
+    test_no_implicit_hardware_init();  // first: before any other to_nmcard()
     test_device();
     test_q16_math();
     test_allocator();

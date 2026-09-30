@@ -10,6 +10,7 @@
 #include "c10/core/Device.h"
 #include "c10/nmcard/NMCardAllocator.h"
 #include "aten/src/ATen/nmcard/NMCardOps.h"
+#include <cstdlib>
 
 namespace at {
 
@@ -38,11 +39,25 @@ inline Tensor empty_nmcard(c10::IntArrayRef sizes,
     return Tensor(impl);
 }
 
-// Auto-initialize hardware on first use
+// Real-card auto-initialization is OPT-IN.  NMCardHardware::init() resets the
+// board (PL_ResetBoard) and loads a dispatcher before it even knows whether the
+// dispatcher file exists, so an implicit init from tensor.to("nmcard") would
+// reset/program a physically installed card during a plain emulator run
+// (tests, examples).  Owner's protocol: emulator -> 1 -> 2 -> 4 -> 16 cores,
+// real card only on explicit request.  Opt in with PT_NMCARD_HARDWARE=1, or
+// call nmcard::NMCardHardware::get().init(path) explicitly (e.g. --hardware
+// in examples/nmcard/train_mnist_nmcard.cpp).
+inline bool nmcard_hardware_auto_init_enabled() {
+    const char* v = std::getenv("PT_NMCARD_HARDWARE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Auto-initialize hardware on first use (only when opted in, see above)
 inline void ensure_hardware_init() {
     static bool tried = false;
     if (!tried) {
         tried = true;
+        if (!nmcard_hardware_auto_init_enabled()) return;
         auto& hw = nmcard::NMCardHardware::get();
         if (!hw.is_available()) {
             // Try default dispatcher locations
