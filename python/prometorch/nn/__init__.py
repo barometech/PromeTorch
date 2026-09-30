@@ -84,6 +84,16 @@ from .._C.nn import (
 import prometorch.nn.functional as F
 
 
+def _no_grad_ctx():
+    """no_grad() context if available, else a null context (for in-place copy_)."""
+    try:
+        import prometorch as _pt
+        return _pt.no_grad()
+    except Exception:
+        import contextlib
+        return contextlib.nullcontext()
+
+
 # ============================================================================
 # Pure-Python Module base class
 # ============================================================================
@@ -201,8 +211,12 @@ class Module:
     def zero_grad(self):
         """Zero all parameter gradients."""
         for p in self.parameters():
-            if hasattr(p, 'grad') and p.grad is not None and p.grad.defined():
-                p.grad.zero_()
+            # p.grad is now None until a gradient exists (no undefined sentinel),
+            # and Tensor no longer exposes a .defined() attribute — a plain
+            # None check is the correct guard (audit PT-AUDIT-A07-018).
+            g = getattr(p, 'grad', None)
+            if g is not None:
+                g.zero_()
 
     def apply(self, fn):
         """Apply a function recursively to every submodule (including self)."""
@@ -239,6 +253,13 @@ class Module:
     def state_dict(self):
         """Return state dict."""
         state = {}
+        # Wrappers around a C++ module (nn.LayerNorm, ...) keep their tensors in
+        # self._cpp, which is not a registered child: without this the state
+        # dict was empty and checkpoints silently lost those weights
+        # (audit PT-AUDIT-A07-022).
+        cpp = self.__dict__.get('_cpp')
+        if cpp is not None and hasattr(cpp, 'state_dict'):
+            state.update(cpp.state_dict())
         for name, p in self._parameters.items():
             if p is None:
                 continue
@@ -277,7 +298,22 @@ class Module:
         child_states = {}  # mod_name -> {param_name -> tensor}
         own_keys_loaded = set()
 
+        # Tensors owned by a wrapped C++ module (see state_dict): hand them to
+        # it.  Previously nn.Linear / nn.Embedding could not load their own
+        # state_dict ("Missing key(s)") (audit PT-AUDIT-A07-022).
+        cpp = self.__dict__.get('_cpp')
+        if cpp is not None and hasattr(cpp, 'load_state_dict'):
+            cpp_keys = set(cpp.state_dict().keys())
+            cpp_sd = {k: v for k, v in state_dict.items() if k in cpp_keys}
+            if strict and cpp_keys - set(cpp_sd):
+                raise RuntimeError(f"Missing key(s) in state_dict: {sorted(cpp_keys - set(cpp_sd))}")
+            if cpp_sd:
+                cpp.load_state_dict(cpp_sd, strict)
+            own_keys_loaded.update(cpp_sd.keys())
+
         for name, param in state_dict.items():
+            if name in own_keys_loaded:
+                continue
             # Check if this is a direct parameter/buffer of ours
             direct = self._get_direct_parameter(name)
             if direct is not None:
@@ -418,8 +454,23 @@ class Linear(Module):
 
     @weight.setter
     def weight(self, value):
-        # For weight tying: just store the reference
-        self._tied_weight = value
+        # The C++ Linear owns its weight storage, so true tying (shared storage)
+        # is not expressible here.  The old setter silently dropped the
+        # assignment (audit PT-AUDIT-A07-017): `head.weight = emb.weight` left
+        # head.weight unchanged.  Copy the values in so the assignment is not a
+        # silent no-op, and make clear it is a value copy, not a shared view.
+        src = value.data if hasattr(value, "data") and not hasattr(value, "numpy") else value
+        dst = self._cpp.weight
+        if tuple(dst.shape) != tuple(src.shape):
+            raise ValueError(
+                f"cannot assign weight of shape {tuple(src.shape)} to Linear "
+                f"weight of shape {tuple(dst.shape)}")
+        import warnings as _w
+        _w.warn("Linear.weight assignment copies values into the C++ weight storage; "
+                "it does NOT create a shared (tied) parameter. Gradients/updates will "
+                "not stay synchronised between the two modules.", stacklevel=2)
+        with _no_grad_ctx():
+            dst.copy_(src if tuple(src.shape) == tuple(dst.shape) else src)
 
     @property
     def in_features(self):
