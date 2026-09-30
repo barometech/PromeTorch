@@ -567,6 +567,61 @@ TEST(AmpAutocast, AutocastSoftmaxComputesSoftmax) {
     EXPECT_ANY_THROW(torch::amp::autocast_softmax(x, 2));
 }
 
+// Linear under autocast when the input ALREADY has the autocast dtype: the FP32
+// weight/bias must be cast as well (before: weight left FP32, input buffer read
+// as float -> garbage / OOB). Double is used because it is the only non-Float
+// dtype with CPU kernels; the check is on forward values only (the Double
+// backward chain has separate defects, owned by A03/A02).
+TEST(AmpAutocast, LinearCastsWeightWhenInputAlreadyHasTargetDtype) {
+    torch::nn::Linear lin(3, 2, true);
+    Tensor W = lin.get_parameter("weight")->data(), b = lin.get_parameter("bias")->data();
+    for (int i = 0; i < 6; ++i) W.mutable_data_ptr<float>()[i] = 0.5f * (i + 1) - 1.0f;
+    b.mutable_data_ptr<float>()[0] = 0.25f; b.mutable_data_ptr<float>()[1] = -0.75f;
+    Tensor x = at::empty({4, 3}, at::TensorOptions().dtype(ScalarType::Double));
+    for (int i = 0; i < 12; ++i) x.mutable_data_ptr<double>()[i] = -5.0 + i;
+    Tensor y;
+    {
+        torch::amp::AutocastGuard g(ScalarType::Double, true, c10::DeviceType::CPU);
+        y = lin.forward(x);
+    }
+    ASSERT_EQ(y.dtype(), ScalarType::Double);
+    for (int r = 0; r < 4; ++r) for (int o = 0; o < 2; ++o) {
+        double ref = b.data_ptr<float>()[o];
+        for (int k = 0; k < 3; ++k) ref += x.data_ptr<double>()[r * 3 + k] * (double)W.data_ptr<float>()[o * 3 + k];
+        EXPECT_NEAR(at2<double>(y, r, o), ref, 1e-12) << r << "," << o;
+    }
+}
+
+TEST(AmpAutocast, Conv2dCpuRefusesNonFloatInsteadOfGarbage) {
+    torch::nn::Conv2d conv(1, 1, 1, 1, 0, 1, 1, /*bias=*/false);
+    Tensor x = at::empty({1, 1, 2, 2}, at::TensorOptions().dtype(ScalarType::Float));
+    for (int i = 0; i < 4; ++i) x.mutable_data_ptr<float>()[i] = 1.0f + i;
+    {
+        torch::amp::AutocastGuard g(ScalarType::Double, true, c10::DeviceType::CPU);
+        EXPECT_THROW(conv.forward(x), std::runtime_error);
+    }
+    Tensor xd = at::empty({1, 1, 2, 2}, at::TensorOptions().dtype(ScalarType::Double));
+    for (int i = 0; i < 4; ++i) xd.mutable_data_ptr<double>()[i] = 1.0 + i;
+    EXPECT_THROW(conv.forward(xd), std::runtime_error);
+    // Float path unchanged
+    conv.get_parameter("weight")->data().mutable_data_ptr<float>()[0] = 2.0f;
+    Tensor y = conv.forward(x);
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(y.data_ptr<float>()[i], 2.0f * (1.0f + i));
+}
+
+// Lower-precision autocast has no CPU kernels in PromeTorch: it must fail
+// loudly (never silently run FP32). Documents the limitation.
+TEST(AmpAutocast, LowerPrecisionCpuAutocastFailsLoudly) {
+    torch::nn::Linear lin(4, 2, true);
+    Tensor x = mat_f(3, 4, 0.1f, 0.1f);
+    for (ScalarType dt : {ScalarType::Half, ScalarType::BFloat16}) {
+        torch::amp::AutocastGuard g(dt, true, c10::DeviceType::CPU);
+        EXPECT_ANY_THROW(lin.forward(x));
+    }
+    Tensor y = lin.forward(x);     // after the guards: plain FP32 again
+    EXPECT_EQ(y.dtype(), ScalarType::Float);
+}
+
 // amp.h module helpers iterate named_parameters() -> Parameter*; they used to
 // fail to compile as soon as they were instantiated. Tensor::to has no Half/BF16
 // conversion, so on CPU the lower-precision casts must throw and leave the

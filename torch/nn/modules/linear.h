@@ -121,16 +121,24 @@ public:
             torch::amp::policy_for("linear") == torch::amp::CastPolicy::FP16)
         {
             auto target = torch::amp::get_autocast_dtype(input_orig.device().type());
+            // Every floating-point argument is cast on its own (PyTorch autocast
+            // semantics). Gating the weight/bias cast on the input dtype left an
+            // FP32 weight next to an input that already had the target dtype,
+            // and the FP32 kernels then read that input buffer as float.
             if (c10::isFloatingType(input_orig.dtype()) &&
                 input_orig.dtype() != target)
             {
                 input_cast = torch::autograd::to_autograd(input_orig, target);
-                W_cast     = torch::autograd::to_autograd(W_orig, target);
                 input_p = &input_cast;
-                W_p     = &W_cast;
-                if (has_bias_) {
-                    bias_cast = torch::autograd::to_autograd(
-                        cached_bias_->data(), target);
+            }
+            if (c10::isFloatingType(W_orig.dtype()) && W_orig.dtype() != target) {
+                W_cast = torch::autograd::to_autograd(W_orig, target);
+                W_p    = &W_cast;
+            }
+            if (has_bias_) {
+                const Tensor& b_orig = cached_bias_->data();
+                if (c10::isFloatingType(b_orig.dtype()) && b_orig.dtype() != target) {
+                    bias_cast = torch::autograd::to_autograd(b_orig, target);
                     bias_p = &bias_cast;
                 }
             }
