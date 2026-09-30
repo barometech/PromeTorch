@@ -35,9 +35,7 @@ struct AdadeltaParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         if (square_avg.defined()) m["square_avg"] = square_avg;
         if (acc_delta.defined()) m["acc_delta"] = acc_delta;
         return m;
@@ -45,7 +43,7 @@ struct AdadeltaParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("square_avg");
         if (it != m.end()) square_avg = it->second.clone();
         it = m.find("acc_delta");

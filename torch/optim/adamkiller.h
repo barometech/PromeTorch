@@ -85,7 +85,7 @@ struct AdamKillerParamState : public OptimizerParamState {
             t.mutable_data_ptr<float>()[0] = static_cast<float>(v);
             return t;
         };
-        out["step"] = scalar(static_cast<double>(step));
+        out["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         out["layer_lr_scale"] = scalar(layer_lr_scale);
         out["current_beta1"] = scalar(current_beta1);
         if (m.defined()) out["m"] = m;
@@ -97,7 +97,7 @@ struct AdamKillerParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& in) override {
         auto it = in.find("step");
-        if (it != in.end()) step = static_cast<int64_t>(it->second.item().toDouble());
+        if (it != in.end()) step = detail::step_from_tensor(it->second);
         it = in.find("layer_lr_scale");
         if (it != in.end()) layer_lr_scale = it->second.item().toDouble();
         it = in.find("current_beta1");

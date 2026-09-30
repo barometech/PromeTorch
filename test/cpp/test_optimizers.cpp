@@ -1906,3 +1906,50 @@ TEST(OptimizersA06, OneCycleLRStaysAtMinAfterTotalSteps) {
         EXPECT_TRUE(std::isfinite(all_warmup.get_last_lr())) << "pct_start=1, step " << s;
     }
 }
+
+// Step counters survive a checkpoint exactly, also beyond 2^24 where the previous 0-dim
+// float32 encoding rounded (16777217 -> 16777216); a checkpoint written with the old
+// float32 encoding still loads. Every optimizer that keeps a step counter (12 of 15).
+TEST(OptimizersA06, StepCountSavedExactly) {
+    const int64_t big = (int64_t(1) << 24) + 1;
+    auto i64 = [](int64_t v) {
+        Tensor t = at::zeros({}, at::TensorOptions().dtype(c10::ScalarType::Long));
+        t.mutable_data_ptr<int64_t>()[0] = v;
+        return t;
+    };
+    auto read_step = [](const Tensor& t) -> int64_t {
+        Tensor c = t.contiguous();
+        if (c.dtype() == c10::ScalarType::Long) return c.data_ptr<int64_t>()[0];
+        if (c.dtype() == c10::ScalarType::Double) return static_cast<int64_t>(c.data_ptr<double>()[0]);
+        return static_cast<int64_t>(c.data_ptr<float>()[0]);
+    };
+    const std::string path = ::testing::TempDir() + "a06_step_exact.ptor";
+    int with_step = 0;
+    for (auto& nf : a06::param_factories()) {
+        nn::Parameter p(a06::make_vec(a06::det_vals(4, 71)));
+        auto opt = nf.second({&p});
+        p.set_grad(a06::make_vec(a06::det_vals(4, 72)));
+        opt->step();
+        OptimizerStateDict sd = opt->state_dict();
+        if (sd.param_states.count("0") == 0 || sd.param_states["0"].count("step") == 0) continue;
+        ++with_step;
+        sd.param_states["0"]["step"] = i64(big);
+        opt->load_state_dict(sd);
+        opt->save_optimizer_state(path);
+        nn::Parameter q(a06::make_vec(a06::det_vals(4, 71)));
+        auto restored = nf.second({&q});
+        restored->load_optimizer_state(path);
+        EXPECT_EQ(read_step(restored->state_dict().param_states["0"]["step"]), big) << nf.first;
+        // checkpoint written with the old 0-dim float32 encoding
+        OptimizerStateDict legacy = opt->state_dict();
+        Tensor f32 = at::zeros({});
+        f32.mutable_data_ptr<float>()[0] = 12345.0f;
+        legacy.param_states["0"]["step"] = f32;
+        auto old = nf.second({&q});
+        old->load_state_dict(legacy);
+        EXPECT_EQ(read_step(old->state_dict().param_states["0"]["step"]), 12345) << nf.first;
+    }
+    EXPECT_EQ(with_step, 12);
+    std::remove(path.c_str());
+}
+

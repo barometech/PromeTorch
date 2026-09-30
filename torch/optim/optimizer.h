@@ -151,6 +151,29 @@ inline double scalar_value(const Tensor& t) {
     return t.item().toDouble();
 }
 
+// Step counters are checkpointed as 0-dim int64 tensors (exact for every count).
+// Checkpoints written before stored them as 0-dim float32, exact only up to
+// 2^24; step_from_tensor() reads both (and int32 / float64).
+inline Tensor step_tensor(int64_t step) {
+    Tensor t = at::zeros({}, at::TensorOptions().dtype(c10::ScalarType::Long));
+    t.mutable_data_ptr<int64_t>()[0] = step;
+    return t;
+}
+
+inline int64_t step_from_tensor(const Tensor& t) {
+    PT_CHECK_MSG(t.defined() && t.numel() == 1, "optimizer state: 'step' must hold one value");
+    Tensor c = t.contiguous();
+    switch (c.dtype()) {
+        case c10::ScalarType::Long: return c.data_ptr<int64_t>()[0];
+        case c10::ScalarType::Int: return c.data_ptr<int32_t>()[0];
+        case c10::ScalarType::Float: return static_cast<int64_t>(c.data_ptr<float>()[0]);
+        case c10::ScalarType::Double: return static_cast<int64_t>(c.data_ptr<double>()[0]);
+        default:
+            PT_CHECK_MSG(false, "optimizer state: unsupported dtype of 'step': ", c10::toString(c.dtype()));
+    }
+    return 0;
+}
+
 // Contiguous working tensor for one parameter update. A non-contiguous parameter
 // (e.g. a transposed view) is updated on a contiguous copy which commit() writes
 // back with the stride-aware copy_; contiguous parameters are used in place.
@@ -193,7 +216,8 @@ struct OptimizerParamState {
 // ============================================================================
 // Format:
 //   param_states: map from param index (as string) to per-param state tensors
-//   Scalar values (step counts, etc.) stored as 0-dim float tensors.
+//   Step counts are stored as 0-dim int64 tensors (older checkpoints: 0-dim
+//   float32, still readable); other scalar values as 0-dim float tensors.
 
 struct OptimizerStateDict {
     // Per-parameter states: key = param index "0", "1", ...

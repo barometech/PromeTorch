@@ -39,9 +39,7 @@ struct NAdamParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         Tensor mu_t = at::zeros({});
         mu_t.mutable_data_ptr<float>()[0] = static_cast<float>(mu_product);
         m["mu_product"] = mu_t;
@@ -52,7 +50,7 @@ struct NAdamParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("mu_product");
         if (it != m.end()) mu_product = static_cast<double>(it->second.data_ptr<float>()[0]);
         it = m.find("exp_avg");

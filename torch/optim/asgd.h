@@ -38,9 +38,7 @@ struct ASGDParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         Tensor eta_t = at::zeros({});
         eta_t.mutable_data_ptr<float>()[0] = static_cast<float>(eta);
         m["eta"] = eta_t;
@@ -53,7 +51,7 @@ struct ASGDParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("eta");
         if (it != m.end()) eta = static_cast<double>(it->second.data_ptr<float>()[0]);
         it = m.find("mu");
