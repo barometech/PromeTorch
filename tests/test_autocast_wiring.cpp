@@ -4,12 +4,13 @@
 //
 // Covers:
 //   1. Autocast OFF: Linear(64->32) on Float input returns Float output.
-//   2. Autocast ON (Half): Linear::forward triggers the cast preamble.  On
-//      CPU, `Tensor::to(Half)` is not supported by PT_DISPATCH_ALL_TYPES, so
-//      the preamble throws when attempting the cast.  This exception is the
-//      direct proof that the wiring is active: without the wiring, no cast
-//      would be attempted and the forward would silently pass through on
-//      Float.  We catch the exception and assert its presence.
+//   2. Autocast ON (Half): Linear::forward triggers the cast preamble.  The
+//      cast itself succeeds (Tensor::to(Half) is implemented on CPU since the
+//      A02 audit), but the CPU kernels have no FP16 compute (mm / the Conv2d
+//      im2col kernel reject Half), so the forward throws.  This exception is
+//      the proof that the wiring is active: without the wiring, no cast would
+//      be attempted and the forward would silently pass through on Float.  We
+//      catch the exception and assert its presence.
 //   3. Autocast ON (Double): same policy path, but Double is representable by
 //      PT_DISPATCH_ALL_TYPES so the forward completes end-to-end.  We assert
 //      the output dtype is Double, that backward propagates to the source
@@ -67,11 +68,11 @@ int main() {
 
     // ------------------------------------------------------------------------
     // 2. Linear, autocast ON with Half.
-    //    On CPU, Tensor::to(Half) is not wired through PT_DISPATCH_ALL_TYPES,
-    //    so the autocast preamble throws when performing the cast.  Catching
-    //    the exception is the observable proof that the wiring fired.
+    //    The preamble casts to Half (supported on CPU); the Half matmul that
+    //    follows has no CPU kernel and throws.  Catching the exception is the
+    //    observable proof that the wiring fired.
     // ------------------------------------------------------------------------
-    std::printf("-- Linear, autocast ON (Half) — expect throw from cast preamble\n");
+    std::printf("-- Linear, autocast ON (Half) — expect throw (no CPU FP16 kernel)\n");
     {
         torch::nn::Linear lin(64, 32, /*bias=*/true);
         Tensor x = at::zeros({4, 64}, TensorOptions().dtype(ScalarType::Float));
@@ -192,10 +193,11 @@ int main() {
     }
 
     // ------------------------------------------------------------------------
-    // 5. Conv2d, autocast ON with Half — expect throw from the cast preamble.
+    // 5. Conv2d, autocast ON with Half — expect a throw after the cast: the
+    //    CPU Conv2d kernel is float32-only and rejects the Half operands.
     //    (Same reasoning as Linear case 2.)
     // ------------------------------------------------------------------------
-    std::printf("-- Conv2d, autocast ON (Half) — expect throw from cast preamble\n");
+    std::printf("-- Conv2d, autocast ON (Half) — expect throw (no CPU FP16 kernel)\n");
     {
         torch::nn::Conv2d conv(3, 8, 3, 1, 1, 1, 1, /*bias=*/true);
         Tensor x = at::zeros({2, 3, 8, 8}, TensorOptions().dtype(ScalarType::Float));

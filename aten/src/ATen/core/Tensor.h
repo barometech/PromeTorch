@@ -267,11 +267,31 @@ public:
     }
 
     // Get single item (for scalar tensors)
+    // A02: convert from the tensor's actual dtype. `data_ptr<T>()[0]` reinterpreted the bytes
+    // when dtype != T (e.g. a Long sum read via item<float>() returned a denormal instead of
+    // the value; reading an int32 as double read past a 4-byte buffer).
     template<typename T>
     T item() const {
         PT_CHECK(defined());
         PT_CHECK_MSG(numel() == 1, "item() requires tensor with single element");
-        return data_ptr<T>()[0];
+        const void* p = impl_->data();
+        switch (dtype()) {
+            case c10::ScalarType::Float:    return static_cast<T>(*static_cast<const float*>(p));
+            case c10::ScalarType::Double:   return static_cast<T>(*static_cast<const double*>(p));
+            case c10::ScalarType::Long:     return static_cast<T>(*static_cast<const int64_t*>(p));
+            case c10::ScalarType::Int:      return static_cast<T>(*static_cast<const int32_t*>(p));
+            case c10::ScalarType::Short:    return static_cast<T>(*static_cast<const int16_t*>(p));
+            case c10::ScalarType::Char:     return static_cast<T>(*static_cast<const int8_t*>(p));
+            case c10::ScalarType::Byte:     return static_cast<T>(*static_cast<const uint8_t*>(p));
+            case c10::ScalarType::Bool:     return static_cast<T>(*static_cast<const bool*>(p));
+            case c10::ScalarType::Half:
+                return static_cast<T>(static_cast<float>(*static_cast<const c10::Half*>(p)));
+            case c10::ScalarType::BFloat16:
+                return static_cast<T>(static_cast<float>(*static_cast<const c10::BFloat16*>(p)));
+            default:
+                // complex / FP8 / quantized: keep the element-typed read (caller asks for T).
+                return data_ptr<T>()[0];
+        }
     }
 
     Scalar item() const;
