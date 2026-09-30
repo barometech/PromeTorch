@@ -4,8 +4,18 @@
 
 #include "torch/data/data.h"
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
+#include <map>
+#include <thread>
 #include <vector>
 #include <set>
+#if defined(__linux__)
+#include <dirent.h>
+#endif
 
 using namespace torch;
 using namespace torch::data;
@@ -465,6 +475,256 @@ TEST(DataLoaderMultiWorker, SameTotalsAsSingleThreaded) {
     EXPECT_EQ(items_mt, items_sync);
     EXPECT_EQ(items_mt, static_cast<size_t>(N));
     EXPECT_EQ(seen_mt, seen_sync);  // every index covered exactly once
+}
+
+// ----------------------------------------------------------------------------
+// Worker lifecycle / ordering / error regression tests (audit A08, E15).
+// Every multi-threaded test runs under a deadline: a deadlock terminates the
+// test binary with a diagnostic instead of hanging the whole test run.
+// ----------------------------------------------------------------------------
+namespace {
+
+template <class F>
+void run_with_deadline(const char* name, int seconds, F body) {
+    auto done = std::make_shared<std::promise<void>>();
+    std::future<void> fut = done->get_future();
+    std::thread t([body, done]() mutable {
+        try {
+            body();
+            done->set_value();
+        } catch (...) {
+            done->set_exception(std::current_exception());
+        }
+    });
+    if (fut.wait_for(std::chrono::seconds(seconds)) != std::future_status::ready) {
+        std::fprintf(stderr, "DEADLINE EXCEEDED: '%s' did not finish in %d s (deadlock)\n",
+                     name, seconds);
+        std::fflush(stderr);
+        std::_Exit(3);  // a deadlocked thread cannot be joined; fail the binary
+    }
+    t.join();
+    fut.get();
+}
+
+int live_threads() {
+#if defined(__linux__)
+    int n = 0;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] != '.') ++n;
+        }
+        closedir(d);
+    }
+    return n;
+#else
+    return -1;
+#endif
+}
+
+// get(i) -> data = [i]. Optional per-sample delay (varies with i so that later
+// batches often finish before earlier ones) and one index that throws.
+struct SampleIdDataset : Dataset<Tensor, Tensor> {
+    size_t n;
+    int delay_us;
+    long throw_on;
+    std::shared_ptr<std::atomic<long>> fetched = std::make_shared<std::atomic<long>>(0);
+
+    explicit SampleIdDataset(size_t n_, int delay = 0, long thr = -1)
+        : n(n_), delay_us(delay), throw_on(thr) {}
+
+    ExampleType get(size_t i) override {
+        fetched->fetch_add(1);
+        if (static_cast<long>(i) == throw_on) {
+            throw std::runtime_error("corrupt sample " + std::to_string(i));
+        }
+        if (delay_us > 0) {
+            std::this_thread::sleep_for(
+                std::chrono::microseconds(static_cast<int>((n - i) % 7) * delay_us));
+        }
+        return ExampleType(at::full({1}, static_cast<double>(i)), Tensor());
+    }
+    size_t size() const override { return n; }
+};
+
+std::vector<long> sample_ids(const Batch<Tensor, Tensor>& b) {
+    std::vector<long> v;
+    const float* p = b.data.data_ptr<float>();
+    for (size_t i = 0; i < b.size; ++i) v.push_back(static_cast<long>(p[i]));
+    return v;
+}
+
+template <class Loader>
+std::vector<long> epoch_ids(Loader& loader) {
+    std::vector<long> v;
+    for (auto& b : loader) {
+        for (long id : sample_ids(b)) v.push_back(id);
+    }
+    return v;
+}
+
+}  // namespace
+
+// Before the fix batches were delivered in worker completion order, so a fixed
+// seed did not give a reproducible batch stream.
+TEST(DataLoaderMultiWorker, InOrderDeliveryMatchesSamplerOrder) {
+    run_with_deadline("InOrderDeliveryMatchesSamplerOrder", 120, [] {
+        SampleIdDataset ds(64, 200);
+        auto loader = make_data_loader(
+            ds, DataLoaderOptions().batch_size_(4).num_workers_(4).prefetch_factor_(2));
+        for (int epoch = 0; epoch < 3; ++epoch) {
+            std::vector<long> ids = epoch_ids(loader);
+            ASSERT_EQ(ids.size(), 64u);
+            for (long i = 0; i < 64; ++i) {
+                ASSERT_EQ(ids[i], i) << "epoch " << epoch << " position " << i;
+            }
+        }
+        // Shuffled + explicit seed: identical stream to the synchronous loader.
+        SampleIdDataset ds_sync(64);
+        auto sync = make_data_loader(ds_sync, DataLoaderOptions().batch_size_(4).shuffle_(true).seed_(11));
+        SampleIdDataset ds_mt(64, 200);
+        auto mt = make_data_loader(
+            ds_mt, DataLoaderOptions().batch_size_(4).shuffle_(true).seed_(11).num_workers_(3));
+        for (int epoch = 0; epoch < 2; ++epoch) {
+            EXPECT_EQ(epoch_ids(mt), epoch_ids(sync)) << "epoch " << epoch;
+        }
+    });
+}
+
+// Before the fix the worker/feeder threads kept the per-epoch context alive
+// themselves: an early break left them blocked forever (5 threads per break).
+TEST(DataLoaderMultiWorker, EarlyBreakJoinsWorkerThreads) {
+    run_with_deadline("EarlyBreakJoinsWorkerThreads", 120, [] {
+        SampleIdDataset ds(4096);
+        auto loader = make_data_loader(
+            ds, DataLoaderOptions().batch_size_(8).num_workers_(4).prefetch_factor_(2));
+        (void)epoch_ids(loader);  // warm-up: any lazily created runtime threads exist now
+        const int before = live_threads();
+        for (int i = 0; i < 20; ++i) {
+            for (auto& b : loader) {
+                (void)b;
+                break;
+            }
+        }
+        const int after = live_threads();
+        if (before < 0) GTEST_SKIP() << "thread counting needs /proc/self/task";
+        // the deadline helper thread is alive in both samples
+        EXPECT_EQ(after, before) << "worker threads leaked by early break";
+    });
+}
+
+// Before the fix the feeder of an abandoned epoch kept pulling indices from the
+// shared sampler after the next begin() reset it: the next epoch silently lost
+// sample IDs (49 of 50 rounds on the baseline) and TSan reported races.
+TEST(DataLoaderMultiWorker, ReuseAfterBreakLosesNoSamples) {
+    run_with_deadline("ReuseAfterBreakLosesNoSamples", 180, [] {
+        SampleIdDataset ds(512);
+        auto loader = make_data_loader(
+            ds, DataLoaderOptions().batch_size_(8).num_workers_(3).shuffle_(true).seed_(3));
+        for (int round = 0; round < 30; ++round) {
+            for (auto& b : loader) {
+                (void)b;
+                break;
+            }
+            std::map<long, int> count;
+            for (long id : epoch_ids(loader)) count[id]++;
+            ASSERT_EQ(count.size(), 512u) << "round " << round << ": sample IDs lost";
+            for (const auto& kv : count) {
+                ASSERT_EQ(kv.second, 1) << "round " << round << ": sample " << kv.first << " duplicated";
+            }
+        }
+    });
+}
+
+// Before the fix the exception of batch #1 surfaced only after all other 15
+// batches were consumed (and was lost entirely on an early break).
+TEST(DataLoaderMultiWorker, WorkerExceptionSurfacesAtFailingBatch) {
+    run_with_deadline("WorkerExceptionSurfacesAtFailingBatch", 120, [] {
+        for (size_t workers : {size_t(0), size_t(2), size_t(4)}) {
+            SampleIdDataset ds(64, 100, /*throw_on=*/5);  // sample 5 lives in batch #1
+            auto loader = make_data_loader(
+                ds, DataLoaderOptions().batch_size_(4).num_workers_(workers));
+            auto it = loader.begin();
+            std::vector<long> first_ids{sample_ids(*it)[0]};
+            size_t delivered_before_error = 0;
+            bool thrown = false;
+            while (true) {
+                try {
+                    ++it;
+                } catch (const std::runtime_error& e) {
+                    if (thrown) {
+                        ADD_FAILURE() << "workers=" << workers << ": exception repeated: " << e.what();
+                        break;
+                    }
+                    thrown = true;
+                    delivered_before_error = first_ids.size();
+                    EXPECT_NE(std::string(e.what()).find("corrupt sample 5"), std::string::npos);
+                    continue;  // the iterator stays usable: next batch follows
+                }
+                if (it == loader.end()) break;
+                first_ids.push_back(sample_ids(*it)[0]);
+            }
+            EXPECT_TRUE(thrown) << "workers=" << workers;
+            EXPECT_EQ(delivered_before_error, 1u) << "workers=" << workers;
+            ASSERT_EQ(first_ids.size(), 15u) << "workers=" << workers;
+            std::vector<long> expected{0};
+            for (long k = 2; k < 16; ++k) expected.push_back(4 * k);
+            EXPECT_EQ(first_ids, expected) << "workers=" << workers;
+        }
+    });
+}
+
+// Before the fix the last reference to the per-epoch context was sometimes
+// dropped by a worker thread, whose destructor then joined itself:
+// std::system_error("Resource deadlock avoided") -> std::terminate (SIGABRT).
+TEST(DataLoaderMultiWorker, ManyShortEpochsDoNotAbort) {
+    run_with_deadline("ManyShortEpochsDoNotAbort", 300, [] {
+        SampleIdDataset ds(8);
+        auto loader = make_data_loader(ds, DataLoaderOptions().batch_size_(4).num_workers_(2));
+        for (int epoch = 0; epoch < 500; ++epoch) {
+            size_t n = 0;
+            for (auto& b : loader) {
+                (void)b;
+                ++n;
+            }
+            ASSERT_EQ(n, 2u) << "epoch " << epoch;
+        }
+    });
+}
+
+// Destroying the loader while an iterator of a running epoch is still alive:
+// the loader stops and joins its workers first (no access to a dead loader).
+TEST(DataLoaderMultiWorker, DestroyLoaderWithLiveIterator) {
+    run_with_deadline("DestroyLoaderWithLiveIterator", 120, [] {
+        for (int round = 0; round < 20; ++round) {
+            SampleIdDataset ds(1024);
+            auto loader = std::make_unique<DataLoader<SampleIdDataset>>(
+                ds, DataLoaderOptions().batch_size_(8).num_workers_(3));
+            auto it = loader->begin();
+            ++it;
+            loader.reset();         // workers stopped here
+            EXPECT_TRUE(++it == DataLoader<SampleIdDataset>::Iterator());  // stopped epoch ends
+        }
+    });
+}
+
+// Prefetch stays bounded: while the consumer is slow, workers never run more
+// than num_workers * prefetch_factor batches (+ the batch being delivered) ahead.
+TEST(DataLoaderMultiWorker, PrefetchIsBounded) {
+    run_with_deadline("PrefetchIsBounded", 120, [] {
+        SampleIdDataset ds(256);
+        const size_t bs = 4, nw = 2, pf = 2;
+        auto loader = make_data_loader(
+            ds, DataLoaderOptions().batch_size_(bs).num_workers_(nw).prefetch_factor_(pf));
+        long consumed = 0;
+        long max_ahead = 0;
+        for (auto& b : loader) {
+            consumed += static_cast<long>(b.size);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            max_ahead = std::max(max_ahead, ds.fetched->load() - consumed);
+        }
+        EXPECT_EQ(consumed, 256);
+        EXPECT_LE(max_ahead, static_cast<long>((nw * pf + nw + 2 * nw) * bs));
+    });
 }
 
 TEST(DataLoaderMultiWorker, MultiEpochAndDropLast) {
