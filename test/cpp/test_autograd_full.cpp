@@ -17,9 +17,17 @@
 #include <gtest/gtest.h>
 #include "aten/src/ATen/ATen.h"
 #include "torch/csrc/autograd/autograd.h"
+#include "torch/autograd/function.h"
+#include "torch/autograd/forward_ad.h"
+#include "torch/autograd/vmap.h"
+#include "torch/utils/checkpoint.h"
+#include "torch/nn/modules/container.h"
+#include "torch/nn/modules/linear.h"
 #include <cmath>
 #include <functional>
+#include <future>
 #include <numeric>
+#include <thread>
 
 using namespace at;
 using namespace torch;
@@ -307,9 +315,10 @@ TEST(AutogradFullTest, PowScalarGrad) {
     }
 }
 
-TEST(AutogradFullTest, DISABLED_ClampGrad) {
+TEST(AutogradFullTest, ClampGrad) {
     // d/dx[clamp(x, lo, hi)] = 1 if lo <= x <= hi, 0 otherwise
-    // NOTE: Disabled — clamp backward uses Bool mask arithmetic not yet supported
+    // Re-enabled (audit A03): ClampBackward combined Bool masks with mul, which is
+    // not dispatched for Bool ("Unsupported dtype: Bool"); masks are now float.
     Tensor x = at::tensor({-2.0f, -0.5f, 0.0f, 0.5f, 2.0f}).set_requires_grad(true);
     Tensor y = clamp_autograd(x, Scalar(-1.0), Scalar(1.0));
     tensor_backward(sum_autograd(y));
@@ -1086,8 +1095,18 @@ TEST(AutogradFullTest, SigmoidOfLinear) {
 
 TEST(AutogradFullTest, ReluOfMmThenSum) {
     // f(W, x) = sum(relu(W @ x))
-    Tensor W = at::randn({3, 4}).set_requires_grad(true);
-    Tensor x = at::randn({4, 2}).set_requires_grad(true);
+    // Deterministic inputs (audit A03): unseeded randn could put an entry of
+    // W@x within the finite-difference step of the ReLU kink, where the
+    // numerical gradient is meaningless and the test failed at random.
+    // Here min|W@x| = 0.31 while a 1e-3 step of W moves W@x by <= 1.1e-3;
+    // both signs occur, so active and inactive units are checked.
+    Tensor W = at::tensor({{0.5f, -1.0f, 0.8f, 0.3f},
+                           {-0.7f, 0.2f, 0.4f, -1.1f},
+                           {1.2f, 0.6f, -0.5f, 0.9f}}).set_requires_grad(true);
+    Tensor x = at::tensor({{1.0f, -0.4f},
+                           {0.3f, 0.8f},
+                           {-0.2f, 1.1f},
+                           {0.9f, -0.7f}}).set_requires_grad(true);
 
     Tensor Wx = mm_autograd(W, x);
     Tensor r = relu_autograd(Wx);
@@ -1113,9 +1132,15 @@ TEST(AutogradFullTest, ReluOfMmThenSum) {
 
 TEST(AutogradFullTest, MultiLayerChain) {
     // Two-layer: y = tanh(W2 @ relu(W1 @ x))
-    Tensor W1 = at::randn({4, 3}).set_requires_grad(true);
-    Tensor W2 = at::randn({2, 4}).set_requires_grad(true);
-    Tensor x = at::randn({3, 1}).set_requires_grad(true);
+    // Deterministic inputs away from the ReLU kink (same flakiness as
+    // ReluOfMmThenSum): min|W1@x| = 0.55, a 1e-3 step of x moves it by <= 9e-4.
+    Tensor W1 = at::tensor({{0.6f, -0.4f, 0.9f},
+                            {-0.8f, 0.5f, 0.3f},
+                            {0.7f, 0.9f, -0.6f},
+                            {-0.3f, -0.9f, 0.4f}}).set_requires_grad(true);
+    Tensor W2 = at::tensor({{0.5f, -0.3f, 0.8f, 0.2f},
+                            {-0.6f, 0.9f, 0.1f, -0.4f}}).set_requires_grad(true);
+    Tensor x = at::tensor({{0.8f}, {-0.5f}, {1.1f}}).set_requires_grad(true);
 
     Tensor h = relu_autograd(mm_autograd(W1, x));   // [4, 1]
     Tensor y = tanh_autograd(mm_autograd(W2, h));    // [2, 1]
@@ -1233,7 +1258,7 @@ TEST(AutogradFullTest, CosGradNumerical) {
     check_gradients_close(analytical, numerical, 1e-3f, 1e-2f, "cos_numerical");
 }
 
-TEST(AutogradFullTest, DISABLED_ClampGradNumerical) {
+TEST(AutogradFullTest, ClampGradNumerical) {
     Tensor x_val = at::tensor({-2.0f, -0.5f, 0.0f, 0.5f, 2.0f});
     Tensor x = x_val.clone().set_requires_grad(true);
     Tensor y = clamp_autograd(x, Scalar(-1.0), Scalar(1.0));
@@ -1397,4 +1422,528 @@ TEST(AutogradFullTest, LargeTensorGrad) {
         EXPECT_NEAR(gd[i], std::exp(xd[i]), 1e-4f)
             << "LargeTensorGrad element " << i;
     }
+}
+
+// ============================================================================
+//  A03 audit regression tests (baseline 1fe1c4a fails every test below).
+//  Reference values are analytic; torch 2.6.0 torch.autograd gives the same
+//  numbers (audit/1fe1c4a/repro/A03/ref_*.py).
+// ============================================================================
+
+namespace a03_regression {
+
+static Tensor leaf(std::initializer_list<float> v) {
+    return at::tensor(std::vector<float>(v)).set_requires_grad(true);
+}
+
+static void expect_values(const Tensor& t, const std::vector<float>& ref,
+                          float tol, const char* what) {
+    ASSERT_TRUE(t.defined()) << what << ": undefined tensor";
+    Tensor c = t.contiguous();
+    ASSERT_EQ(c.numel(), static_cast<int64_t>(ref.size())) << what;
+    const float* p = c.data_ptr<float>();
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(p[i])) << what << " non-finite at " << i;
+        EXPECT_NEAR(p[i], ref[i], tol) << what << " element " << i;
+    }
+}
+
+} // namespace a03_regression
+
+using a03_regression::leaf;
+using a03_regression::expect_values;
+
+// ---- R03 / E05: grad() -----------------------------------------------------
+
+TEST(AutogradGradApi, LeafInputValueAndNoGradSideEffect) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor f = sum_autograd(mul_autograd(x, x));
+    auto g = grad({f}, {x});
+    ASSERT_EQ(g.size(), 1u);
+    expect_values(g[0], {2, 4, 6}, 1e-6f, "df/dx");
+    EXPECT_FALSE(get_grad(x).defined()) << "grad() must not accumulate into x.grad";
+}
+
+TEST(AutogradGradApi, NonLeafInput) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor y = mul_autograd(x, x);
+    Tensor f = sum_autograd(mul_autograd(y, y));
+    auto g = grad({f}, {y});
+    expect_values(g[0], {2, 8, 18}, 1e-6f, "df/dy");
+    EXPECT_FALSE(get_grad(x).defined());
+}
+
+TEST(AutogradGradApi, UnusedInputHonoursAllowUnused) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor z = leaf({5, 6, 7});
+    Tensor f = sum_autograd(mul_autograd(x, x));
+    EXPECT_THROW(grad({f}, {x, z}, {}, false, false, /*allow_unused=*/false), std::runtime_error);
+    Tensor f2 = sum_autograd(mul_autograd(x, x));
+    auto g = grad({f2}, {x, z}, {}, false, false, /*allow_unused=*/true);
+    expect_values(g[0], {2, 4, 6}, 1e-6f, "df/dx");
+    EXPECT_FALSE(g[1].defined());
+}
+
+TEST(AutogradGradApi, InputOrOutputWithoutGradThrows) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor w = at::tensor(std::vector<float>{1, 1, 1});
+    Tensor f = sum_autograd(mul_autograd(x, w));
+    EXPECT_THROW(grad({f}, {w}), std::runtime_error);
+    Tensor c = sum_autograd(at::tensor(std::vector<float>{1, 2}));
+    EXPECT_THROW(grad({c}, {x}, {}, false, false, true), std::runtime_error);
+}
+
+TEST(AutogradGradApi, RepeatedRootAccumulatesBothSeeds) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor f = sum_autograd(mul_autograd(x, x));
+    Tensor g1 = at::ones_like(f), g2 = at::full(f.sizes().vec(), Scalar(2.0f));
+    auto g = grad({f, f}, {x}, {g1, g2});
+    expect_values(g[0], {6, 12, 18}, 1e-5f, "grad({f,f},{1,2})");
+
+    Tensor x2 = leaf({1, 2, 3});
+    Tensor f2 = sum_autograd(mul_autograd(x2, x2));
+    backward({f2, f2}, {g1, g2});
+    expect_values(get_grad(x2), {6, 12, 18}, 1e-5f, "backward({f,f},{1,2})");
+}
+
+TEST(AutogradGradApi, RootReachableFromAnotherRoot) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor y = mul_autograd(x, x);
+    Tensor f = sum_autograd(y);
+    Tensor v = at::tensor(std::vector<float>{1, 10, 100});
+    auto g = grad({f, y}, {x}, {at::ones_like(f), v});
+    expect_values(g[0], {4, 44, 606}, 1e-4f, "2x + 2x*v");
+}
+
+TEST(AutogradGradApi, SharedSubgraphAndNoSideEffects) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor w = leaf({4, 5, 6});
+    Tensor y = mul_autograd(x, w);
+    Tensor f = add_autograd(sum_autograd(mul_scalar_autograd(y, 2.0)),
+                            sum_autograd(mul_scalar_autograd(y, 3.0)));
+    auto g = grad({f}, {x, y});
+    expect_values(g[0], {20, 25, 30}, 1e-5f, "df/dx = 5w");
+    expect_values(g[1], {5, 5, 5}, 1e-5f, "df/dy");
+    EXPECT_FALSE(get_grad(x).defined());
+    EXPECT_FALSE(get_grad(w).defined()) << "grad() must not touch other leaves";
+}
+
+TEST(AutogradGradApi, SecondDerivativeThroughGrad) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor f = sum_autograd(mul_autograd(x, x));
+    auto g = grad({f}, {x}, {}, /*retain*/true, /*create*/true);
+    ASSERT_TRUE(g[0].requires_grad());
+    auto h = grad({sum_autograd(g[0])}, {x});
+    expect_values(h[0], {2, 2, 2}, 1e-6f, "d2/dx2 sum(x*x)");
+}
+
+TEST(AutogradGradApi, BackwardWithoutGraphThrows) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor no_graph = at::tensor(std::vector<float>{6.0f});
+    EXPECT_THROW(tensor_backward(no_graph), std::runtime_error);
+    EXPECT_THROW(backward({no_graph}), std::runtime_error);
+    EXPECT_FALSE(get_grad(x).defined());
+}
+
+// ---- E07: retain_graph, repeated backward, exceptions ----------------------
+
+TEST(AutogradRetainGraph, SecondBackwardWithRetainAccumulates) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor w = leaf({4, 5, 6});
+    Tensor f = sum_autograd(mul_autograd(x, w));
+    tensor_backward(f, Tensor(), true);
+    tensor_backward(f, Tensor(), true);
+    expect_values(get_grad(x), {8, 10, 12}, 1e-6f, "x.grad = 2w");
+    expect_values(get_grad(w), {2, 4, 6}, 1e-6f, "w.grad = 2x");
+
+    Tensor z = leaf({0.0f, 1.0f});
+    Tensor fe = sum_autograd(exp_autograd(z));
+    tensor_backward(fe, Tensor(), true);
+    tensor_backward(fe, Tensor(), true);
+    expect_values(get_grad(z), {2.0f, 2.0f * std::exp(1.0f)}, 1e-5f, "z.grad = 2 exp(z)");
+}
+
+TEST(AutogradRetainGraph, SecondBackwardThroughFreedGraphThrows) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor w = leaf({4, 5, 6});
+    Tensor f = sum_autograd(mul_autograd(x, w));
+    tensor_backward(f);
+    EXPECT_THROW(tensor_backward(f), std::runtime_error);
+    expect_values(get_grad(x), {4, 5, 6}, 1e-6f, "x.grad unchanged");
+}
+
+TEST(AutogradRetainGraph, ExceptionInHookDoesNotPoisonRetry) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor w = leaf({1, 1, 1});
+    bool armed = true;
+    auto h = register_hook(w, [&armed](const Tensor& g) -> Tensor {
+        if (armed) throw std::runtime_error("injected hook failure");
+        return Tensor();
+    });
+    Tensor y = mul_autograd(x, x);
+    Tensor f = add_autograd(sum_autograd(mul_autograd(y, w)), sum_autograd(y));
+    EXPECT_THROW(tensor_backward(f, Tensor(), true), std::runtime_error);
+    armed = false;
+    x.set_grad(Tensor());
+    w.set_grad(Tensor());
+    tensor_backward(f, Tensor(), true);
+    expect_values(get_grad(x), {4, 8, 12}, 1e-6f, "x.grad after retry");
+    expect_values(get_grad(w), {1, 4, 9}, 1e-6f, "w.grad after retry");
+    remove_hook(h);
+}
+
+// ---- E07: gradient buffers must not alias caller tensors -------------------
+
+TEST(AutogradAccumulation, DoesNotMutateUserGradOutput) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor gout = at::tensor(std::vector<float>{1, 1, 1});
+    tensor_backward(add_autograd(x, x), gout);
+    expect_values(get_grad(x), {2, 2, 2}, 0, "x.grad");
+    expect_values(gout, {1, 1, 1}, 0, "grad_output after 1st backward");
+    tensor_backward(sum_autograd(mul_scalar_autograd(x, Scalar(5.0))));
+    expect_values(get_grad(x), {7, 7, 7}, 0, "x.grad accumulated");
+    expect_values(gout, {1, 1, 1}, 0, "grad_output after 2nd backward");
+
+    Tensor a = leaf({1, 2});
+    Tensor g = at::tensor(std::vector<float>{1, 1});
+    tensor_backward(add_scalar_autograd(a, Scalar(1.0)), g);
+    tensor_backward(sum_autograd(mul_scalar_autograd(a, Scalar(2.0))));
+    expect_values(get_grad(a), {3, 3}, 0, "a.grad");
+    expect_values(g, {1, 1}, 0, "caller tensor aliased by a.grad");
+}
+
+// ---- Hooks / retain_grad on non-leaf tensors --------------------------------
+
+TEST(AutogradHooks, NonLeafHookRunsAndReplacesGradient) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor y = mul_scalar_autograd(x, Scalar(2.0));
+    int calls = 0;
+    auto h = register_hook(y, [&calls](const Tensor& g) { calls++; return g.mul(Scalar(10.0)); });
+    tensor_backward(sum_autograd(y));
+    EXPECT_EQ(calls, 1);
+    expect_values(get_grad(x), {20, 20, 20}, 1e-6f, "x.grad");
+    remove_hook(h);
+}
+
+TEST(AutogradHooks, RetainGradOnNonLeaf) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor y = mul_scalar_autograd(x, Scalar(2.0));
+    retain_grad(y);
+    Tensor z = mul_autograd(y, y);
+    tensor_backward(z, at::ones({3}));
+    expect_values(y.grad(), {4, 8, 12}, 1e-6f, "y.grad = 2y");
+    expect_values(get_grad(x), {8, 16, 24}, 1e-6f, "x.grad = 8x");
+}
+
+// ---- Custom autograd Function ------------------------------------------------
+
+namespace a03_regression {
+struct TwoOutFn : Function<TwoOutFn> {
+    static variable_list forward(FunctionCtx&, variable_list&& in) {
+        NoGradGuard ng;
+        return {in[0].mul(Scalar(2.0)), in[0].mul(Scalar(3.0))};
+    }
+    static variable_list backward(FunctionCtx&, variable_list&& go) {
+        if (go.size() < 2) throw std::runtime_error("expected two grad_outputs");
+        Tensor r = go[0].defined() ? go[0].mul(Scalar(2.0)) : at::zeros({2});
+        if (go[1].defined()) r = r.add(go[1].mul(Scalar(3.0)));
+        return {r};
+    }
+};
+struct SquareFn : Function<SquareFn> {
+    static variable_list forward(FunctionCtx& ctx, variable_list&& in) {
+        ctx.save_for_backward({in[0]});
+        NoGradGuard ng;
+        return {in[0].mul(in[0])};
+    }
+    static variable_list backward(FunctionCtx& ctx, variable_list&& go) {
+        const auto& s = ctx.get_saved_tensors();
+        if (s.empty()) throw std::runtime_error("saved tensors are gone");
+        return {go[0].mul(s[0]).mul(Scalar(2.0))};
+    }
+};
+} // namespace a03_regression
+
+TEST(AutogradCustomFunction, TwoOutputsGetSeparateGradients) {
+    Tensor x = leaf({1, 2});
+    auto outs = a03_regression::TwoOutFn::apply({x});
+    Tensor loss = add_autograd(sum_autograd(outs[0]),
+                               mul_scalar_autograd(sum_autograd(outs[1]), Scalar(10.0)));
+    tensor_backward(loss);
+    expect_values(get_grad(x), {32, 32}, 1e-5f, "2*1 + 3*10");
+}
+
+TEST(AutogradCustomFunction, RetainGraphKeepsSavedTensors) {
+    Tensor x = leaf({1, 2});
+    Tensor l = sum_autograd(a03_regression::SquareFn::apply({x})[0]);
+    tensor_backward(l, Tensor(), true);
+    tensor_backward(l, Tensor(), true);
+    expect_values(get_grad(x), {4, 8}, 1e-6f, "2 * 2x");
+}
+
+// ---- E08: gradient checkpointing --------------------------------------------
+
+TEST(AutogradCheckpoint, ParametersTrainWhenInputHasNoGrad) {
+    Tensor x = at::tensor({{1.0f, 2.0f}, {3.0f, 4.0f}});
+    Tensor W = at::tensor({{1.0f, 0.5f}, {-1.0f, 2.0f}}).set_requires_grad(true);
+    auto fn = [&W](const Tensor& in) { return mm_autograd(in, W); };
+    Tensor out = torch::utils::checkpoint(std::function<Tensor(const Tensor&)>(fn), x);
+    ASSERT_TRUE(out.requires_grad());
+    tensor_backward(sum_autograd(out));
+    expect_values(get_grad(W), {4, 4, 6, 6}, 1e-5f, "W.grad = x^T 1");
+}
+
+TEST(AutogradCheckpoint, RecomputationReplaysDefaultGenerator) {
+    std::vector<Tensor> masks;
+    auto fn = [&masks](const Tensor& in) {
+        Tensor m = at::rand(in.sizes());
+        float* p = m.mutable_data_ptr<float>();
+        for (int64_t i = 0; i < m.numel(); ++i) p[i] = p[i] > 0.5f ? 2.0f : 0.0f;
+        masks.push_back(m.clone());
+        return mul_autograd(in, m);
+    };
+    at::manual_seed(1234);
+    Tensor x = at::ones({64}).set_requires_grad(true);
+    Tensor out = torch::utils::checkpoint(std::function<Tensor(const Tensor&)>(fn), x);
+    tensor_backward(sum_autograd(out));
+    Tensor after_backward = at::rand({3});
+    ASSERT_EQ(masks.size(), 2u);
+    Tensor g = get_grad(x);
+    ASSERT_TRUE(g.defined());
+    for (int64_t i = 0; i < 64; ++i) {
+        EXPECT_EQ(g.data_ptr<float>()[i], masks[0].data_ptr<float>()[i]) << i;
+    }
+    // The recomputation must not advance the global stream: after backward the
+    // stream continues exactly where the original forward left it.
+    at::manual_seed(1234);
+    (void)at::rand({64});
+    Tensor expected_next = at::rand({3});
+    expect_values(after_backward, {expected_next.data_ptr<float>()[0],
+                                   expected_next.data_ptr<float>()[1],
+                                   expected_next.data_ptr<float>()[2]}, 0, "rng stream");
+}
+
+TEST(AutogradCheckpoint, RetainGraphTwice) {
+    Tensor x = at::tensor({{1.0f, 2.0f}, {3.0f, 4.0f}}).set_requires_grad(true);
+    auto fn = [](const Tensor& in) { return mul_autograd(in, in); };
+    Tensor l = sum_autograd(torch::utils::checkpoint(std::function<Tensor(const Tensor&)>(fn), x));
+    tensor_backward(l, Tensor(), true);
+    tensor_backward(l, Tensor(), true);
+    expect_values(get_grad(x), {4, 8, 12, 16}, 1e-6f, "2 * 2x");
+}
+
+TEST(AutogradCheckpoint, SequentialTrainsEveryParameter) {
+    at::manual_seed(7);
+    auto seq = std::make_shared<torch::nn::Sequential>();
+    seq->push_back(std::make_shared<torch::nn::Linear>(3, 4));
+    seq->push_back(std::make_shared<torch::nn::Linear>(4, 2));
+    Tensor x = at::rand({5, 3});
+    Tensor out = torch::utils::checkpoint_sequential(*seq, x, 2);
+    tensor_backward(sum_autograd(out));
+    int with_grad = 0, total = 0;
+    for (auto* p : seq->parameters()) {
+        total++;
+        if (p->grad().defined()) with_grad++;
+    }
+    EXPECT_EQ(with_grad, total);
+}
+
+TEST(AutogradCheckpoint, GradApiIsRefusedExplicitly) {
+    Tensor x = at::tensor({{1.0f, 2.0f}}).set_requires_grad(true);
+    auto fn = [](const Tensor& in) { return mul_autograd(in, in); };
+    Tensor l = sum_autograd(torch::utils::checkpoint(std::function<Tensor(const Tensor&)>(fn), x));
+    EXPECT_THROW(grad({l}, {x}), std::runtime_error);
+}
+
+// ---- E06: create_graph accumulation -----------------------------------------
+
+TEST(AutogradDoubleBackward, TwoBranchLeafAccumulationKeepsGraph) {
+    Tensor x = leaf({0.5f, -1.0f, 2.0f});
+    Tensor f = add_autograd(sum_autograd(mul_autograd(x, x)),
+                            sum_autograd(mul_autograd(mul_autograd(x, x), x)));
+    auto g = grad({f}, {x}, {}, true, true);
+    auto h = grad({sum_autograd(g[0])}, {x});
+    expect_values(h[0], {5, -4, 14}, 1e-4f, "H*1 = 2 + 6x");
+}
+
+TEST(AutogradDoubleBackward, MultiInputSecondDerivatives) {
+    Tensor x = leaf({1, 2, 3});
+    Tensor y = leaf({4, 5, 6});
+    Tensor f = sum_autograd(mul_autograd(mul_autograd(x, x), y));
+    auto g = grad({f}, {x, y}, {}, true, true);
+    auto hx = grad({sum_autograd(g[0])}, {x, y}, {}, true, false);
+    expect_values(hx[0], {8, 10, 12}, 1e-5f, "d/dx sum(2xy) = 2y");
+    expect_values(hx[1], {2, 4, 6}, 1e-5f, "d/dy sum(2xy) = 2x");
+    auto hy = grad({sum_autograd(g[1])}, {x, y}, {}, false, false, true);
+    expect_values(hy[0], {2, 4, 6}, 1e-5f, "d/dx sum(x^2) = 2x");
+    EXPECT_FALSE(hy[1].defined());
+}
+
+TEST(AutogradDoubleBackward, BackwardCreateGraphReTraversesForwardGraph) {
+    // needs the forward nodes' saved tensors a second time (x*x*x)
+    Tensor x = leaf({0.5f, -1.0f, 2.0f});
+    tensor_backward(sum_autograd(mul_autograd(mul_autograd(x, x), x)), Tensor(), true, true);
+    Tensor g = get_grad(x);
+    ASSERT_TRUE(g.requires_grad());
+    x.set_grad(Tensor());
+    tensor_backward(sum_autograd(g));
+    expect_values(get_grad(x), {3, -6, 12}, 1e-4f, "d/dx sum(3x^2) = 6x");
+}
+
+// ---- R18: vmap --------------------------------------------------------------
+
+namespace a03_regression {
+static Tensor iota(std::vector<int64_t> shape) {
+    int64_t n = 1;
+    for (auto s : shape) n *= s;
+    Tensor t = at::empty(shape);
+    for (int64_t i = 0; i < n; ++i) t.mutable_data_ptr<float>()[i] = static_cast<float>(i);
+    return t;
+}
+static std::vector<float> flat(const Tensor& t) {
+    Tensor c = t.contiguous();
+    return std::vector<float>(c.data_ptr<float>(), c.data_ptr<float>() + c.numel());
+}
+} // namespace a03_regression
+
+TEST(AutogradVmap, InDimMovesAxisLikeMovedim) {
+    using namespace a03_regression;
+    Tensor x = iota({2, 3, 4});
+    Tensor y = vmap([](Tensor s) { return s.contiguous(); }, x, /*in_dim=*/2, /*out_dim=*/0);
+    ASSERT_EQ(y.sizes().vec(), (std::vector<int64_t>{4, 2, 3}));
+    std::vector<Tensor> ref;
+    for (int64_t i = 0; i < 4; ++i) ref.push_back(at::native::select(x, 2, i).contiguous());
+    expect_values(y, flat(at::native::stack(ref, 0)), 0, "slices x[:,:,i]");
+
+    Tensor M = at::tensor({{1.0f, 2.0f}, {3.0f, 4.0f}});
+    Tensor x2 = iota({2, 2, 3});
+    auto f = [M](Tensor s) { return at::native::mm(s.contiguous(), M); };
+    Tensor y2 = vmap(f, x2, 2, 0);
+    std::vector<Tensor> ref2;
+    for (int64_t i = 0; i < 3; ++i) ref2.push_back(f(at::native::select(x2, 2, i)));
+    expect_values(y2, flat(at::native::stack(ref2, 0)), 1e-5f, "non-symmetric f");
+}
+
+TEST(AutogradVmap, OutDimMovesAxisLikeMovedim) {
+    using namespace a03_regression;
+    Tensor x = iota({5, 2, 3});
+    Tensor y = vmap([](Tensor s) { return s.contiguous(); }, x, 0, /*out_dim=*/2);
+    ASSERT_EQ(y.sizes().vec(), (std::vector<int64_t>{2, 3, 5}));
+    std::vector<Tensor> ref;
+    for (int64_t i = 0; i < 5; ++i) ref.push_back(at::native::select(x, 0, i).contiguous());
+    expect_values(y, flat(at::native::stack(ref, 2)), 0, "out_dim=2");
+    Tensor yn = vmap([](Tensor s) { return s.contiguous(); }, x, 0, /*out_dim=*/-1);
+    ASSERT_EQ(yn.sizes().vec(), (std::vector<int64_t>{2, 3, 5}));
+}
+
+TEST(AutogradVmap, MultiInputDifferentInDims) {
+    using namespace a03_regression;
+    Tensor a = iota({2, 3, 4});
+    Tensor b = iota({4, 2, 3});
+    auto f = [](std::vector<Tensor> v) { return at::native::add(v[0].contiguous(), v[1].contiguous(), 1); };
+    Tensor y = vmap(f, {a, b}, {2, 0}, 0);
+    std::vector<Tensor> ref;
+    for (int64_t i = 0; i < 4; ++i)
+        ref.push_back(at::native::add(at::native::select(a, 2, i).contiguous(),
+                                      at::native::select(b, 0, i).contiguous(), 1));
+    expect_values(y, flat(at::native::stack(ref, 0)), 0, "multi-input");
+}
+
+TEST(AutogradVmap, SerialOrderAndExceptionPropagation) {
+    using namespace a03_regression;
+    Tensor x = iota({16, 2});
+    std::vector<int64_t> order;
+    vmap([&order](Tensor s) {
+        order.push_back(static_cast<int64_t>(s.data_ptr<float>()[0]) / 2);
+        return s.contiguous();
+    }, x, 0, 0);
+    ASSERT_EQ(order.size(), 16u);
+    for (size_t i = 0; i < order.size(); ++i) EXPECT_EQ(order[i], static_cast<int64_t>(i));
+    EXPECT_THROW(vmap([](Tensor s) -> Tensor {
+        if (static_cast<int64_t>(s.data_ptr<float>()[0]) == 6) throw std::runtime_error("f failed");
+        return s.contiguous();
+    }, x, 0, 0), std::runtime_error);
+}
+
+TEST(AutogradVmap, GradientFlowsThroughVmap) {
+    using namespace a03_regression;
+    Tensor x = iota({3, 2}).set_requires_grad(true);
+    Tensor y = vmap([](Tensor s) { return mul_autograd(s, s); }, x, 0, 0);
+    ASSERT_TRUE(y.requires_grad());
+    tensor_backward(sum_autograd(y));
+    expect_values(get_grad(x), {0, 2, 4, 6, 8, 10}, 1e-6f, "d/dx sum(x*x)");
+
+    Tensor x3 = iota({2, 3, 4}).set_requires_grad(true);
+    Tensor w = iota({4, 2});
+    // slice s = x3[:,:,i] (shape [2,3]); f(s) = s * w[i] broadcast over rows
+    Tensor y3 = vmap([&w](Tensor s) {
+        return mul_autograd(s, at::native::select(w, 0, 0).contiguous().unsqueeze(1));
+    }, x3, 2, 1);
+    tensor_backward(sum_autograd(y3));
+    // f(s) = s * w[0,:] as a column: d/dx3[a,b,i] = w[0, a] = a
+    std::vector<float> ref;
+    for (int64_t a = 0; a < 2; ++a)
+        for (int64_t b = 0; b < 3; ++b)
+            for (int64_t i = 0; i < 4; ++i) ref.push_back(static_cast<float>(a));
+    expect_values(get_grad(x3), ref, 1e-6f, "in_dim=2 gradient");
+}
+
+// ---- R22: forward-mode AD side-map ------------------------------------------
+
+TEST(AutogradForwardAD, DeadTensorAddressDoesNotLeakTangent) {
+    namespace fwd = torch::autograd::forward_ad;
+    fwd::DualLevel lvl;
+    Tensor x = at::tensor(std::vector<float>{1, 2, 3, 4});
+    fwd::make_dual(x, at::ones({4}));
+    int stale = 0;
+    for (int it = 0; it < 50; ++it) {
+        { Tensor tmp = fwd::exp(x); }
+        Tensor c = at::full({4}, Scalar(2.0f));
+        Tensor t = fwd::unpack_dual(c).tangent;
+        for (int64_t i = 0; i < 4; ++i) {
+            if (t.data_ptr<float>()[i] != 0.0f) { stale++; break; }
+        }
+    }
+    EXPECT_EQ(stale, 0);
+    Tensor j = fwd::jvp([](Tensor in) { return fwd::mul(in, in); },
+                        at::tensor(std::vector<float>{1, 2, 3}), at::ones({3}));
+    expect_values(j, {2, 4, 6}, 1e-6f, "jvp(x*x)");
+}
+
+TEST(AutogradForwardAD, OutOfOrderLevelDestructionLeavesNoActiveLevel) {
+    namespace fwd = torch::autograd::forward_ad;
+    auto* outer = new fwd::DualLevel();
+    auto* inner = new fwd::DualLevel();
+    delete outer;
+    delete inner;
+    EXPECT_FALSE(fwd::detail::TangentMap::instance().has_active_level());
+    EXPECT_ANY_THROW(fwd::make_dual(at::ones({2}), at::ones({2})));
+}
+
+TEST(AutogradForwardAD, LevelsOfTwoThreadsAreIndependent) {
+    namespace fwd = torch::autograd::forward_ad;
+    std::promise<void> a_pushed, b_pushed, a_made_dual, b_popped;
+    Tensor ta;
+    std::thread A([&] {
+        fwd::DualLevel la;
+        a_pushed.set_value();
+        b_pushed.get_future().wait();
+        Tensor xa = at::tensor(std::vector<float>{1, 2, 3});
+        fwd::make_dual(xa, at::ones({3}));
+        a_made_dual.set_value();
+        b_popped.get_future().wait();
+        ta = fwd::unpack_dual(fwd::mul(xa, xa)).tangent.clone();
+    });
+    std::thread B([&] {
+        a_pushed.get_future().wait();
+        {
+            fwd::DualLevel lb;
+            b_pushed.set_value();
+            a_made_dual.get_future().wait();
+        }
+        b_popped.set_value();
+    });
+    A.join();
+    B.join();
+    expect_values(ta, {2, 4, 6}, 1e-6f, "thread A jvp");
 }
