@@ -574,10 +574,14 @@ void init_quantization_bindings(py::module& m) {
 void init_autograd_extra_bindings(py::module& m) {
     using torch::autograd::forward_ad::DualLevel;
 
+    // The level is opened at construction and closed by __exit__ (or when the
+    // Python object dies). __exit__ used to be a no-op, so `with DualLevel() as
+    // lvl:` kept the level active after the block for as long as `lvl` lived.
     py::class_<DualLevel>(m, "DualLevel")
         .def(py::init<>())
-        .def("__enter__", [](DualLevel& self) -> DualLevel& { return self; })
-        .def("__exit__", [](DualLevel&, py::args) {});
+        .def("__enter__", [](DualLevel& self) -> DualLevel& { return self; },
+             py::return_value_policy::reference)
+        .def("__exit__", [](DualLevel& self, py::args) { self.exit(); });
 
     m.def("make_dual", &torch::autograd::forward_ad::make_dual,
           py::arg("primal"), py::arg("tangent"));
@@ -593,6 +597,19 @@ void init_autograd_extra_bindings(py::module& m) {
         at::Tensor dual = torch::autograd::forward_ad::make_dual(primal, tangent);
         py::object result = f(dual);
         at::Tensor out = result.cast<at::Tensor>();
+        // Ordinary Tensor ops do not propagate forward-mode tangents (only the
+        // C++ torch::autograd::forward_ad::* ops do, and none is bound to
+        // Python). An output without a tangent therefore means "not
+        // differentiated", not "zero derivative": refuse instead of returning
+        // a silent zero JVP (audit A03, R22).
+        if (!torch::autograd::forward_ad::detail::TangentMap::instance().has(
+                out.unsafeGetTensorImpl())) {
+            throw py::value_error(
+                "jvp: the output of f carries no forward-mode tangent. Ordinary "
+                "prometorch Tensor ops do not support forward-mode AD; jvp is only "
+                "available for functions built from torch::autograd::forward_ad ops "
+                "(C++). Use reverse mode (prometorch.autograd.grad) instead.");
+        }
         auto u = torch::autograd::forward_ad::unpack_dual(out);
         return py::make_tuple(u.primal, u.tangent);
     }, py::arg("f"), py::arg("primal"), py::arg("tangent"),
