@@ -85,9 +85,11 @@ sdist.exclude = [
     "build*/**", "checkpoints*/**",
 ]
 
-# install.components — НЕ задаём (берём default). Раньше было ["python"], но
-# install() rules в CMakeLists не помечены COMPONENT python → _C.pyd
-# не попадал в wheel (только pure .py файлы, 78 KB вместо нужных ~5 MB).
+# Только компонент python: install()-правила _C и c10 в CMakeLists.txt помечены
+# COMPONENT python. Без фильтра (аудит A01, база 1fe1c4a) в колесо ставилось
+# всё: C++ SDK (include/, lib/*.a, lib/cmake) в корень site-packages и правило
+# promeserve, из-за которого `pip wheel .` падал на install-шаге.
+install.components = ["python"]
 
 [tool.scikit-build.cmake.define]
 PT_BUILD_PYTHON = "ON"
@@ -110,7 +112,10 @@ skip = [
     "*-win32",              # 32-bit Windows — то же
     "pp*",                  # PyPy — отдельная сборка, требует доп. testing
 ]
-test-command = "python -c 'import prometorch; print(prometorch.__version__)'"
+# Настоящий smoke установленного колеса (вне дерева исходников): _C загружен
+# (не stub), tensor → backward → шаг SGD → save/load. Прежняя команда
+# `import prometorch; print(__version__)` проходила и без _C (аудит A01, R13).
+test-command = "python {project}/scripts/wheel_smoke.py"
 test-skip = ["*-macosx_arm64", "*-macosx_universal2:arm64"]
 archs = ["auto64"]
 

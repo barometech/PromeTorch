@@ -1656,17 +1656,36 @@ if(PT_BUILD_PYTHON)
         )
     endif()
 
-    # Install rules для scikit-build-core wheel packaging.
-    # При `pip install .` scikit-build-core зовёт cmake --install,
-    # копируя _C.so + все shared libs в site-packages/prometorch/.
+    # Install rules для scikit-build-core wheel packaging — ТОЛЬКО компонент
+    # "python" (pyproject.toml: install.components = ["python"]): _C и разделяемая
+    # c10 кладутся в site-packages/prometorch/. Аудит A01 (R13), база 1fe1c4a:
+    # без компонента scikit-build-core ставил в колесо ВСЁ — include/ (~200 .h),
+    # lib/*.a|.lib, lib/cmake, bin/ в корень site-packages, а правило promeserve
+    # (цель не собирается при build.targets=["_C"]) роняло `pip wheel`/`pip
+    # install .`: "file INSTALL cannot find .../promeserve/promeserve".
+    # aten_cpu/torch_autograd — статические (вшиты в _C), torch_data/nn/optim —
+    # INTERFACE: в колесе не нужны.
     install(TARGETS _C
-            LIBRARY DESTINATION prometorch
-            RUNTIME DESTINATION prometorch)
-    # Shared libs (c10, aten, torch_*) — wheel должен быть самодостаточным.
-    install(TARGETS c10 aten_cpu torch_autograd torch_data
-            LIBRARY DESTINATION prometorch
-            RUNTIME DESTINATION prometorch
-            OPTIONAL)
+            LIBRARY DESTINATION prometorch COMPONENT python
+            RUNTIME DESTINATION prometorch COMPONENT python)
+    if(PT_BUILD_SHARED_LIBS)
+        install(FILES "$<TARGET_FILE:c10>" DESTINATION prometorch COMPONENT python)
+    endif()
+    # _C находит c10 рядом с собой, без LD_LIBRARY_PATH/auditwheel (до аудита
+    # RUNPATH установленного _C был пустым → "libc10.so: cannot open shared object").
+    if(APPLE)
+        set_target_properties(_C PROPERTIES INSTALL_RPATH "@loader_path")
+    elseif(UNIX)
+        set_target_properties(_C PROPERTIES INSTALL_RPATH "$ORIGIN")
+    endif()
+    # В колесе c10 называется prometorch_c10: имя libc10.so/c10.dll совпадает с
+    # ядром upstream PyTorch, и в одном процессе с torch загрузчик подставлял
+    # чужую библиотеку по имени (Windows: `import torch; import prometorch` →
+    # "DLL load failed while importing _C"; обратный порядок ломал сам torch).
+    # C++-сборки (SDK, примеры, promeserve) имя c10 сохраняют.
+    if(SKBUILD)
+        set_target_properties(c10 PROPERTIES OUTPUT_NAME prometorch_c10)
+    endif()
     # torch_nn / torch_optim — header-only (INTERFACE), install не нужен.
 
     message(STATUS "  Python: ${Python3_VERSION}")
