@@ -26,11 +26,8 @@ namespace at {
 
 // Create a tensor on CUDA device
 inline Tensor empty_cuda(c10::IntArrayRef sizes, c10::ScalarType dtype = c10::ScalarType::Float, int device = 0) {
-    // Calculate total size
-    int64_t numel = 1;
-    for (auto s : sizes) numel *= s;
-
-    size_t nbytes = numel * c10::elementSize(dtype);
+    // Calculate total size (A02/R14: checked — negative dims / int64 / size_t overflow)
+    size_t nbytes = c10::checked_storage_nbytes(sizes, dtype);
 
     // Allocate on CUDA
     auto& allocator = c10::cuda::CUDACachingAllocator::get();

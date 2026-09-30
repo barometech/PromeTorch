@@ -898,17 +898,36 @@ protected:
 // Factory Functions for TensorImpl
 // ============================================================================
 
+// A02 / R14: validate sizes and compute the storage byte size with overflow checks BEFORE
+// allocating. Previously factories multiplied sizes unchecked and then computed
+// `numel * elementSize` in size_t: e.g. (2^62+1) Float elements wrap to a 4-byte buffer while
+// the TensorImpl still claims 2^62+1 elements (heap overflow on first write); a negative size
+// was first turned into a ~2^64-byte allocation request (misleading OOM). Sizes can come from
+// untrusted model/checkpoint headers, so reject before touching the allocator.
+inline size_t checked_storage_nbytes(IntArrayRef sizes, ScalarType dtype) {
+    int64_t numel = 1;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const int64_t s = sizes[i];
+        PT_CHECK_MSG(s >= 0, "negative dimension ", s, " at index ", i, " is not allowed");
+        if (s != 0 && numel > std::numeric_limits<int64_t>::max() / s) {
+            PT_ERROR("Tensor numel overflow: product of sizes exceeds int64_t max");
+        }
+        numel *= s;
+    }
+    const size_t es = elementSize(dtype);
+    PT_CHECK_MSG(es > 0, "cannot allocate a tensor of dtype ", toString(dtype));
+    PT_CHECK_MSG(static_cast<uint64_t>(numel) <= std::numeric_limits<size_t>::max() / es,
+        "Tensor byte size overflow: ", numel, " elements x ", es, " bytes exceeds size_t");
+    return static_cast<size_t>(numel) * es;
+}
+
 inline std::shared_ptr<TensorImpl> make_tensor_impl(
     IntArrayRef sizes,
     ScalarType dtype = ScalarType::Float,
     Device device = kCPU
 ) {
-    // Calculate total bytes
-    int64_t numel = 1;
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        numel *= sizes[i];
-    }
-    size_t nbytes = numel * elementSize(dtype);
+    // Calculate total bytes (checked; see checked_storage_nbytes)
+    size_t nbytes = checked_storage_nbytes(sizes, dtype);
 
     // Create storage
     Storage storage = Storage::create(nbytes, device);
