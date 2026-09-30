@@ -411,9 +411,16 @@ public:
         // Default implementation does nothing
     }
 
-    // Clear edges for NodePool recycling (called by PooledDeleter)
-    void next_edges_clear_pooled() {
+    // Drop every reference a dead node still holds before it is parked in a
+    // NodePool free list (called by PooledDeleter): edges, hooks (a hook may
+    // capture tensors) and per-backward state. A parked node must not keep
+    // other nodes or tensors alive until it is reused.
+    void clear_for_pool() {
         next_edges_.clear();
+        tensor_pre_hooks_.clear();
+        retain_grad_targets_.clear();
+        accumulated_grad_.clear();
+        traversal_stash_.clear();
     }
 
     // Set next edge at index
