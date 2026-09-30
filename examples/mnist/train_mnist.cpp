@@ -22,7 +22,10 @@
 #include <stdlib.h>
 #define bswap32(x) _byteswap_ulong(x)
 #else
-#define bswap32(x) bswap32(x)
+// GCC / Clang / LCC (МЦСТ): встроенная функция, как во всех соседних примерах.
+// Было `#define bswap32(x) bswap32(x)` — самоссылка на необъявленную функцию,
+// из-за чего `cmake --build` (all) падал на GCC/Linux.
+#define bswap32(x) __builtin_bswap32(x)
 #endif
 
 using namespace torch;

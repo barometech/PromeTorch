@@ -1,7 +1,12 @@
 # PIR Training Examples
 
-# PIR 250M Elbrus Training
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/train_pir_elbrus.cpp")
+# PIR 250M Elbrus Training.
+# POSIX-only: grad_sync.h (файловая синхронизация Local SGD) включает <unistd.h>,
+# которого нет в MSVC — на Windows цель не создаём, иначе `cmake --build` (all)
+# падает на C1083 (аудит A01, MSVC baseline 1fe1c4a).
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/train_pir_elbrus.cpp")
+    message(STATUS "examples/pir: train_pir_elbrus пропущен на Windows (POSIX-only: grad_sync.h/<unistd.h>)")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/train_pir_elbrus.cpp")
     add_executable(train_pir_elbrus train_pir_elbrus.cpp)
     target_include_directories(train_pir_elbrus PRIVATE
         ${PROJECT_SOURCE_DIR}

@@ -32,6 +32,25 @@
 #include <immintrin.h>
 #endif
 
+// Программный prefetch с сигнатурой GCC __builtin_prefetch(addr, rw, locality).
+// GCC/Clang/LCC — ровно __builtin_prefetch (генерируемый код не меняется);
+// MSVC x86/x64 — _mm_prefetch с hint по locality (3→T0, 2→T1, 1→T2, 0→NTA; rw
+// игнорируется); прочие компиляторы — no-op. Без обёртки MSVC не собирал TU,
+// включающие этот заголовок напрямую (C3861 '__builtin_prefetch', аудит A01).
+#ifndef PT_PREFETCH
+#if defined(__GNUC__) || defined(__clang__)
+#define PT_PREFETCH(addr, rw, locality) __builtin_prefetch(addr, rw, locality)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#define PT_PREFETCH(addr, rw, locality)                                        \
+    _mm_prefetch((const char*)(addr),                                          \
+                 ((locality) >= 3 ? _MM_HINT_T0 : (locality) == 2 ? _MM_HINT_T1 \
+                  : (locality) == 1 ? _MM_HINT_T2 : _MM_HINT_NTA))
+#else
+#define PT_PREFETCH(addr, rw, locality) ((void)(addr))
+#endif
+#endif
+
 namespace torch {
 namespace io {
 namespace cpu_quant {
@@ -385,18 +404,18 @@ inline void q4k_gemv_sse41_v(const void* weight_data, const float* x,
                 const Q8Block* __restrict xq = x_q8 + bi * 8;
 
                 if (bi + 1 < blocks_per_row) {
-                    __builtin_prefetch(row0 + (bi + 1) * 144,       0, 3);
-                    __builtin_prefetch(row0 + (bi + 1) * 144 + 64,  0, 3);
-                    __builtin_prefetch(row0 + (bi + 1) * 144 + 128, 0, 3);
-                    __builtin_prefetch(row1 + (bi + 1) * 144,       0, 3);
-                    __builtin_prefetch(row1 + (bi + 1) * 144 + 64,  0, 3);
-                    __builtin_prefetch(row1 + (bi + 1) * 144 + 128, 0, 3);
+                    PT_PREFETCH(row0 + (bi + 1) * 144,       0, 3);
+                    PT_PREFETCH(row0 + (bi + 1) * 144 + 64,  0, 3);
+                    PT_PREFETCH(row0 + (bi + 1) * 144 + 128, 0, 3);
+                    PT_PREFETCH(row1 + (bi + 1) * 144,       0, 3);
+                    PT_PREFETCH(row1 + (bi + 1) * 144 + 64,  0, 3);
+                    PT_PREFETCH(row1 + (bi + 1) * 144 + 128, 0, 3);
                     // Round2 agent_3 item 6: multi-level. bi+1 covers only
                     // 15 cycles of 200-cycle DRAM latency. Add bi+16 into
                     // L2 (locality 2) to cover the rest.
                     if (bi + 16 < blocks_per_row) {
-                        __builtin_prefetch(row0 + (bi + 16) * 144, 0, 2);
-                        __builtin_prefetch(row1 + (bi + 16) * 144, 0, 2);
+                        PT_PREFETCH(row0 + (bi + 16) * 144, 0, 2);
+                        PT_PREFETCH(row1 + (bi + 16) * 144, 0, 2);
                     }
                 }
 
@@ -562,18 +581,18 @@ inline void q4k_gemv_avx2(const void* __restrict weight_data,
                 // Measured on Elbrus 8C2 single-thread: +12% throughput
                 // (2832 ns/row vs 3199 ns/row baseline).
                 if (bi + 1 < blocks_per_row) {
-                    __builtin_prefetch(row0 + (bi + 1) * 144,       0, 3);
-                    __builtin_prefetch(row0 + (bi + 1) * 144 + 64,  0, 3);
-                    __builtin_prefetch(row0 + (bi + 1) * 144 + 128, 0, 3);
-                    __builtin_prefetch(row1 + (bi + 1) * 144,       0, 3);
-                    __builtin_prefetch(row1 + (bi + 1) * 144 + 64,  0, 3);
-                    __builtin_prefetch(row1 + (bi + 1) * 144 + 128, 0, 3);
+                    PT_PREFETCH(row0 + (bi + 1) * 144,       0, 3);
+                    PT_PREFETCH(row0 + (bi + 1) * 144 + 64,  0, 3);
+                    PT_PREFETCH(row0 + (bi + 1) * 144 + 128, 0, 3);
+                    PT_PREFETCH(row1 + (bi + 1) * 144,       0, 3);
+                    PT_PREFETCH(row1 + (bi + 1) * 144 + 64,  0, 3);
+                    PT_PREFETCH(row1 + (bi + 1) * 144 + 128, 0, 3);
                     // Round2 agent_3 item 6: multi-level. bi+1 covers only
                     // 15 cycles of 200-cycle DRAM latency. Add bi+16 into
                     // L2 (locality 2) to cover the rest.
                     if (bi + 16 < blocks_per_row) {
-                        __builtin_prefetch(row0 + (bi + 16) * 144, 0, 2);
-                        __builtin_prefetch(row1 + (bi + 16) * 144, 0, 2);
+                        PT_PREFETCH(row0 + (bi + 16) * 144, 0, 2);
+                        PT_PREFETCH(row1 + (bi + 16) * 144, 0, 2);
                     }
                 }
 
@@ -729,14 +748,14 @@ inline void q4k_gemv_scalar(const void* weight_data, const float* x,
             // ≈ 50 ns ahead — covers DDR latency.
             if (bi + 4 < blocks_per_row) {
                 const uint8_t* nxt = row_data + (bi + 4) * 144;
-                __builtin_prefetch(nxt,       0, 1);  // header → L2
-                __builtin_prefetch(nxt + 64,  0, 1);
-                __builtin_prefetch(nxt + 128, 0, 1);  // covers all 3 lines of 144B
+                PT_PREFETCH(nxt,       0, 1);  // header → L2
+                PT_PREFETCH(nxt + 64,  0, 1);
+                PT_PREFETCH(nxt + 128, 0, 1);  // covers all 3 lines of 144B
             }
             if (n + 1 < end && bi == 0) {
                 // Warm first cacheline of next row into L3 (long lead).
                 const uint8_t* row_next = raw + (n + 1) * row_stride_bytes;
-                __builtin_prefetch(row_next, 0, 0);
+                PT_PREFETCH(row_next, 0, 0);
             }
 
             const float d    = dpair_buf[bi*2 + 0];
@@ -847,12 +866,12 @@ inline void q8_0_gemv_scalar(const void* weight_data, const float* x,
             // blocks which need 4-block lead.
             if (bi + 8 < blocks_per_row) {
                 const uint8_t* nxt = row_data + (bi + 8) * 34;
-                __builtin_prefetch(nxt,      0, 1);
-                __builtin_prefetch(nxt + 64, 0, 1);
+                PT_PREFETCH(nxt,      0, 1);
+                PT_PREFETCH(nxt + 64, 0, 1);
             }
             if (n + 1 < end && bi == 0) {
                 const uint8_t* row_next = raw + (n + 1) * row_stride_bytes;
-                __builtin_prefetch(row_next, 0, 0);
+                PT_PREFETCH(row_next, 0, 0);
             }
 
             uint16_t d_bits;
@@ -901,10 +920,10 @@ inline void q6k_gemv_avx2(const void* weight_data, const float* x,
             // Prefetch next Q6_K block (4 × 64B cache lines spanning 210B).
             if (bi + 1 < blocks_per_row) {
                 const uint8_t* next = row_data + (bi + 1) * 210;
-                __builtin_prefetch(next,       0, 3);
-                __builtin_prefetch(next + 64,  0, 3);
-                __builtin_prefetch(next + 128, 0, 3);
-                __builtin_prefetch(next + 192, 0, 3);
+                PT_PREFETCH(next,       0, 3);
+                PT_PREFETCH(next + 64,  0, 3);
+                PT_PREFETCH(next + 128, 0, 3);
+                PT_PREFETCH(next + 192, 0, 3);
             }
 
             const uint8_t* ql = block;
@@ -1041,10 +1060,10 @@ inline void q6k_gemv_scalar(const void* weight_data, const float* x,
             // Prefetch next Q6_K block (4 × 64B cache lines spanning 210B).
             if (bi + 1 < blocks_per_row) {
                 const uint8_t* next = row_data + (bi + 1) * 210;
-                __builtin_prefetch(next,       0, 3);
-                __builtin_prefetch(next + 64,  0, 3);
-                __builtin_prefetch(next + 128, 0, 3);
-                __builtin_prefetch(next + 192, 0, 3);
+                PT_PREFETCH(next,       0, 3);
+                PT_PREFETCH(next + 64,  0, 3);
+                PT_PREFETCH(next + 128, 0, 3);
+                PT_PREFETCH(next + 192, 0, 3);
             }
 
             const uint8_t* ql = block;
@@ -1419,13 +1438,13 @@ inline void q4k_gemv_k_slice_scalar(const void* sliced_weight, const float* x_lo
             // Software prefetch (no AVX2 here; APB covers only current row).
             if (bi + 4 < local_blocks) {
                 const uint8_t* nxt = row_data + (bi + 4) * 144;
-                __builtin_prefetch(nxt,       0, 1);
-                __builtin_prefetch(nxt + 64,  0, 1);
-                __builtin_prefetch(nxt + 128, 0, 1);
+                PT_PREFETCH(nxt,       0, 1);
+                PT_PREFETCH(nxt + 64,  0, 1);
+                PT_PREFETCH(nxt + 128, 0, 1);
             }
             if (n + 1 < end && bi == 0) {
                 const uint8_t* row_next = raw + (n + 1) * local_row_stride_bytes;
-                __builtin_prefetch(row_next, 0, 0);
+                PT_PREFETCH(row_next, 0, 0);
             }
 
             const float d = dpair_buf[bi*2 + 0];
@@ -1846,9 +1865,9 @@ inline void q4k_gemv_avx2_batch2(
                 // Prefetch next block to L1 (same win as single-row kernel).
                 if (bi + 1 < blocks_per_row) {
                     const uint8_t* nxt = row + (bi + 1) * 144;
-                    __builtin_prefetch(nxt,       0, 3);
-                    __builtin_prefetch(nxt + 64,  0, 3);
-                    __builtin_prefetch(nxt + 128, 0, 3);
+                    PT_PREFETCH(nxt,       0, 3);
+                    PT_PREFETCH(nxt + 64,  0, 3);
+                    PT_PREFETCH(nxt + 128, 0, 3);
                 }
 
                 uint16_t d_bits, dm_bits;
@@ -1999,9 +2018,9 @@ inline void q4k_gemv_batched_avx2(const void* weight_data,
                 const uint8_t* __restrict blk = row + bi * 144;
 
                 if (bi + 1 < blocks_per_row) {
-                    __builtin_prefetch(row + (bi + 1) * 144,       0, 3);
-                    __builtin_prefetch(row + (bi + 1) * 144 + 64,  0, 3);
-                    __builtin_prefetch(row + (bi + 1) * 144 + 128, 0, 3);
+                    PT_PREFETCH(row + (bi + 1) * 144,       0, 3);
+                    PT_PREFETCH(row + (bi + 1) * 144 + 64,  0, 3);
+                    PT_PREFETCH(row + (bi + 1) * 144 + 128, 0, 3);
                 }
 
                 uint16_t d_bits, dmin_bits;
@@ -2107,13 +2126,13 @@ inline void q4k_gemv_batched_scalar(const void* weight_data,
                     // here; APB covers only current row). 4-block lead.
                     if (bi + 4 < blocks_per_row) {
                         const uint8_t* nxt = row + (bi + 4) * 144;
-                        __builtin_prefetch(nxt,       0, 1);
-                        __builtin_prefetch(nxt + 64,  0, 1);
-                        __builtin_prefetch(nxt + 128, 0, 1);
+                        PT_PREFETCH(nxt,       0, 1);
+                        PT_PREFETCH(nxt + 64,  0, 1);
+                        PT_PREFETCH(nxt + 128, 0, 1);
                     }
                     if (n + 1 < end && bi == 0 && k == 0) {
                         const uint8_t* row_next = raw + (n + 1) * row_stride_bytes;
-                        __builtin_prefetch(row_next, 0, 0);
+                        PT_PREFETCH(row_next, 0, 0);
                     }
                     const float d    = dpair_buf[bi*2 + 0];
                     const float dmin = dpair_buf[bi*2 + 1];
@@ -2231,12 +2250,12 @@ inline void cpu_quant_gemv_batched_qkv(
 
                     // Prefetch next Q4_K block for both rows (3 cache lines each).
                     if (bi + 1 < blocks_per_row) {
-                        __builtin_prefetch(row0 + (bi + 1) * 144,       0, 3);
-                        __builtin_prefetch(row0 + (bi + 1) * 144 + 64,  0, 3);
-                        __builtin_prefetch(row0 + (bi + 1) * 144 + 128, 0, 3);
-                        __builtin_prefetch(row1 + (bi + 1) * 144,       0, 3);
-                        __builtin_prefetch(row1 + (bi + 1) * 144 + 64,  0, 3);
-                        __builtin_prefetch(row1 + (bi + 1) * 144 + 128, 0, 3);
+                        PT_PREFETCH(row0 + (bi + 1) * 144,       0, 3);
+                        PT_PREFETCH(row0 + (bi + 1) * 144 + 64,  0, 3);
+                        PT_PREFETCH(row0 + (bi + 1) * 144 + 128, 0, 3);
+                        PT_PREFETCH(row1 + (bi + 1) * 144,       0, 3);
+                        PT_PREFETCH(row1 + (bi + 1) * 144 + 64,  0, 3);
+                        PT_PREFETCH(row1 + (bi + 1) * 144 + 128, 0, 3);
                     }
 
                     uint16_t d0_bits, dmin0_bits, d1_bits, dmin1_bits;

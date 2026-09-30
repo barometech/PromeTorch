@@ -22,6 +22,7 @@
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include <string>   // std::to_string: MSVC не тянет <string> транзитивно (C2039)
 
 static int tests_passed = 0;
 static int tests_failed = 0;

@@ -24,8 +24,17 @@ if(PT_USE_CUDA AND PT_USE_ROCM)
         "backend. ROCm builds run scripts/hipify.sh over the CUDA tree and "
         "compile the translated sources with hipcc.")
 endif()
-option(PT_USE_AVX "Enable AVX instructions" ON)
-option(PT_USE_AVX2 "Enable AVX2 instructions" ON)
+# AVX/AVX2 — только x86/x86_64: на aarch64 (Baikal, Apple Silicon), e2k и др.
+# -mavx/-mavx2 (MSVC: /arch:AVX2) компилятор не принимает, и нативная сборка с
+# настройками по умолчанию падала (toolchain-файлы cmake/toolchains/* выключали
+# их вручную). Вне x86 по умолчанию OFF; явный -DPT_USE_AVX2=ON уважается.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|X86|i[3-6]86)$")
+    set(_PT_X86_DEFAULT ON)
+else()
+    set(_PT_X86_DEFAULT OFF)
+endif()
+option(PT_USE_AVX "Enable AVX instructions" ${_PT_X86_DEFAULT})
+option(PT_USE_AVX2 "Enable AVX2 instructions" ${_PT_X86_DEFAULT})
 option(PT_USE_NMCARD "Enable NM Card Mini support (emulator)" OFF)
 option(PT_USE_NMQUAD "Enable NM QUAD support (4x NM6408 hardware)" OFF)
 option(PT_USE_TUDA "Enable TUDA CPU arch dispatch (AVX2/NEON/E2K/Scalar)" ON)
@@ -1704,7 +1713,14 @@ foreach(_ex_dir mnist vae mobile jit mlir rnn transformer vit cifar pir gguf gan
     endif()
 endforeach()
 if(PT_USE_NMCARD)
-    add_subdirectory(examples/nmcard)
+    # Как и остальные примеры — только если CMakeLists.txt есть в дереве. В
+    # публичном checkout его нет (.gitignore `*.txt` не пустил его в git), и
+    # безусловный add_subdirectory валил configure с -DPT_USE_NMCARD=ON (аудит A01).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/nmcard/CMakeLists.txt")
+        add_subdirectory(examples/nmcard)
+    else()
+        message(STATUS "examples/nmcard: CMakeLists.txt отсутствует — пример train_mnist_nmcard не собирается")
+    endif()
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt")
     add_subdirectory(benchmarks)
