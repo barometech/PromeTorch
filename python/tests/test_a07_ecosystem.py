@@ -131,6 +131,14 @@ def test_wrapped_modules_expose_their_parameters_as_attributes():
         lin.no_such_attribute
 
 
+def test_vision_mobilenet_v2_is_callable():
+    # the C++ model reaches Python as a plain _C.nn.Module; it had neither forward nor __call__
+    m = pt.vision.mobilenet_v2(10, 1.0)
+    out = m(pt.zeros([1, 3, 32, 32])).numpy()
+    assert out.shape == (1, 10) and np.isfinite(out).all()
+    np.testing.assert_array_equal(m.forward(pt.zeros([1, 3, 32, 32])).numpy(), out)
+
+
 def test_module_zero_grad_before_backward():
     class Wrap(pt.nn.Module):
         def __init__(self):

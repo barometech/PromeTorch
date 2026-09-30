@@ -86,7 +86,15 @@ void init_nn_bindings(py::module& m) {
         })
         .def("named_children", [](torch::nn::Module& self) {
             return self.named_children();
-        });
+        })
+        // forward / __call__ on the base class (virtual dispatch). A module that
+        // reaches Python as a plain torch::nn::Module because its C++ class is not
+        // registered — e.g. prometorch.vision.mobilenet_v2() — had neither, so it
+        // could not be run from Python at all (audit PT-AUDIT-A07-046).
+        .def("forward", [](torch::nn::Module& self, const at::Tensor& x) { return self.forward(x); },
+             py::arg("input"))
+        .def("__call__", [](torch::nn::Module& self, const at::Tensor& x) { return self.forward(x); },
+             py::arg("input"));
 
     // ========================================================================
     // Sequential container
