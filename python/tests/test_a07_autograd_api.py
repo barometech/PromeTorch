@@ -247,3 +247,19 @@ def test_python_training_step_updates_all_layers():
     assert losses[-1] < losses[0]
     for b, p in zip(before, params):
         assert not np.allclose(b, p.numpy()), "a parameter was not updated"
+
+
+def test_set_grad_enabled_call_and_context_manager():
+    x = pt.tensor([1.0], requires_grad=True)
+    with pt.set_grad_enabled(False):
+        assert (x * 2).requires_grad is False
+        with pt.set_grad_enabled(True):
+            assert (x * 2).requires_grad is True
+        assert pt.is_grad_enabled() is False
+    assert pt.is_grad_enabled() and (x * 2).requires_grad
+    pt.set_grad_enabled(False)          # plain call form keeps working
+    try:
+        assert not pt.is_grad_enabled()
+    finally:
+        pt.set_grad_enabled(True)
+    assert pt.is_grad_enabled()

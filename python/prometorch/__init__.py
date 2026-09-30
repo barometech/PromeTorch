@@ -232,6 +232,9 @@ cuda = type('cuda', (), {
 # PyTorch's documented semantics. If you need a no_grad block to cover code
 # that crosses threads, re-enter the context inside the worker.
 
+_cpp_set_grad_enabled = set_grad_enabled  # the C++ function (or the stub)
+
+
 class _GradModeContextDecorator:
     """Base for no_grad / enable_grad: works as both context manager and
     decorator. Stack-safe (each __enter__ saves the previous state and
@@ -247,12 +250,12 @@ class _GradModeContextDecorator:
 
     def __enter__(self):
         self._prev_stack.append(is_grad_enabled())
-        set_grad_enabled(self._target_mode)
+        _cpp_set_grad_enabled(self._target_mode)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self._prev_stack:
-            set_grad_enabled(self._prev_stack.pop())
+            _cpp_set_grad_enabled(self._prev_stack.pop())
         return False  # do not suppress exceptions
 
     def __call__(self, func):
@@ -301,6 +304,24 @@ class enable_grad(_GradModeContextDecorator):
                 y = model(x)        # graph IS built here
     """
     _target_mode = True
+
+
+class set_grad_enabled:  # noqa: N801 (torch name)
+    """``set_grad_enabled(mode)`` as in torch: applies ``mode`` immediately
+    (plain call) and, used as ``with set_grad_enabled(mode):``, restores the
+    previous mode on exit. The bare C++ function returned None, so the context
+    manager form raised TypeError (audit PT-AUDIT-A07-048)."""
+
+    def __init__(self, mode):
+        self._prev = bool(is_grad_enabled())
+        _cpp_set_grad_enabled(bool(mode))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        _cpp_set_grad_enabled(self._prev)
+        return False
 
 def compile(model, **kwargs):  # no-op if _C doesn't support it
     """Compile a model for fast inference using PromePile JIT.
