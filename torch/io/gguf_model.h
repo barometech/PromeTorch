@@ -5208,7 +5208,9 @@ public:
                         if (lbuf[j] > best_val) { best_val = lbuf[j]; best = static_cast<int32_t>(j); }
                     }
 #endif
-                    next_token = best;
+                    // NaN в lbuf[0] «замораживал» максимум (все сравнения ложны) —
+                    // молча токен 0. Редкий путь: пересчёт без NaN или явная ошибка.
+                    next_token = std::isfinite(best_val) ? best : argmax_checked_(lbuf, V);
                 } else {
                     // General path: extract row, apply penalties, sample
                     int64_t last_pos = logits.size(0) - 1;
@@ -8121,27 +8123,34 @@ public:
     // Token sampling
     // ========================================================================
 
+    // argmax без NaN; если нет ни одного не-NaN значения больше -inf — ошибка
+    // (раньше: при NaN/-inf во всех логитах молча возвращался токен 0 или vocab-1).
+    static int32_t argmax_checked_(const float* p, int64_t n) {
+        int64_t best = -1;
+        for (int64_t i = 0; i < n; ++i) {
+            if (std::isnan(p[i])) continue;
+            if (best < 0 || p[i] > p[best]) best = i;
+        }
+        if (best < 0 || p[best] == -std::numeric_limits<float>::infinity()) {
+            throw std::runtime_error("GGUFModel: all logits are NaN or -inf — cannot select a token");
+        }
+        return static_cast<int32_t>(best);
+    }
+
     int32_t sample_token(const Tensor& logits, float temperature, int top_k, float top_p) {
         int64_t vocab = logits.numel();
         const float* data = logits.data_ptr<float>();
 
         // Greedy (temperature = 0)
         if (temperature < 1e-6f) {
-            int32_t best = 0;
-            float best_val = data[0];
-            for (int64_t i = 1; i < vocab; ++i) {
-                if (data[i] > best_val) {
-                    best_val = data[i];
-                    best = static_cast<int32_t>(i);
-                }
-            }
-            return best;
+            return argmax_checked_(data, vocab);
         }
+        (void)argmax_checked_(data, vocab);  // все NaN/-inf -> явная ошибка
 
-        // Apply temperature
+        // Apply temperature (NaN -> -inf: не выбирается и не портит softmax)
         std::vector<float> probs(vocab);
         for (int64_t i = 0; i < vocab; ++i) {
-            probs[i] = data[i] / temperature;
+            probs[i] = std::isnan(data[i]) ? -std::numeric_limits<float>::infinity() : data[i] / temperature;
         }
 
         // Top-k filtering

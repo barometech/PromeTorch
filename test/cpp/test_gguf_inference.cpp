@@ -1050,6 +1050,33 @@ TEST(GgufTokenizer, SentencePieceKeepsWhitespace) {
     (void)sp_h; (void)sp_he;
 }
 
+// ---------------------------------------------------------------------------
+// 9. Сэмплинг: NaN в logits[0] замораживал argmax (все сравнения ложны) — жадный
+//    выбор молча давал токен 0; при NaN/-inf во всех логитах возвращался 0/vocab-1.
+// ---------------------------------------------------------------------------
+TEST(GgufSampling, NonFiniteLogitsHandledExplicitly) {
+    tio::GGUFModel m;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    at::Tensor lg = at::empty({1, 8});
+    float* p = lg.mutable_data_ptr<float>();
+    const float v1[8] = {nan, 0.1f, 0.2f, 0.3f, 0.4f, 2.0f, 0.5f, 0.6f};
+    std::memcpy(p, v1, sizeof(v1));
+    EXPECT_EQ(m.sample_token(lg, 0.0f, 0, 1.0f), 5);        // NaN не выбирается
+    for (int i = 0; i < 8; ++i) p[i] = nan;
+    EXPECT_THROW(m.sample_token(lg, 0.0f, 0, 1.0f), std::runtime_error);
+    EXPECT_THROW(m.sample_token(lg, 0.7f, 40, 0.9f), std::runtime_error);
+    for (int i = 0; i < 8; ++i) p[i] = ninf;
+    EXPECT_THROW(m.sample_token(lg, 0.7f, 0, 1.0f), std::runtime_error);
+    std::memcpy(p, v1, sizeof(v1));
+    for (int r = 0; r < 20; ++r) {                            // NaN не сэмплируется
+        const int32_t t = m.sample_token(lg, 1.0f, 0, 1.0f);
+        EXPECT_NE(t, 0);
+        EXPECT_GE(t, 0);
+        EXPECT_LT(t, 8);
+    }
+}
+
 #ifndef _WIN32
 // ---------------------------------------------------------------------------
 // 7. TP: K-срез attn_output по квант-блокам не совпадал с головами ранга
