@@ -359,7 +359,7 @@ TEST(A11_PT8, SpanOverflowReturnsNull) {
 // Ollama: model name path traversal must be rejected.
 // ---------------------------------------------------------------------------
 TEST(A11_Ollama, PathTraversalRejected) {
-    EXPECT_THROW(torch::io::ollama::resolve_model("../../../../etc/passwd:latest"),
+    EXPECT_THROW(torch::io::ollama::resolve_model("../../../../etc/passwd:latest"),  // privacy-check: allow (синтетический путь в тесте traversal)
                  std::exception);
     EXPECT_FALSE(torch::io::ollama::is_safe_ollama_component(".."));
     EXPECT_FALSE(torch::io::ollama::is_safe_ollama_component("a/../b"));
