@@ -15,6 +15,7 @@
 #include "torch/serialization.h"
 #include "torch/csrc/autograd/autograd.h"
 
+#include "py_fp.h"
 #include "py_ops.h"
 #include "py_losses.h"
 
@@ -615,39 +616,58 @@ void init_nn_bindings(py::module& m) {
         // total_norm follows torch.nn.utils.clip_grad_norm_: for norm_type=inf it
         // is max |grad| (the old version always computed the L2 norm regardless
         // of norm_type, so gradient clipping used the wrong scale).
-        py::list params;
-        if (py::isinstance<py::list>(parameters) || py::isinstance<py::tuple>(parameters)) {
-            for (auto h : parameters) params.append(h);
-        } else {
-            params.append(parameters);
-        }
+        // Gradients are read in their own dtype (float64 gradients were read as
+        // float32: total_norm 2.125 instead of 5 for [3,-4]), any iterable of
+        // tensors is accepted (torch passes generators), the real .grad is scaled
+        // in place (a non-contiguous gradient was scaled in a temporary copy) and
+        // inf is recognised by its bit pattern (std::isinf folds under the E2K
+        // -ffast flags) — audit PT-AUDIT-A07-031/032.
         std::vector<at::Tensor> grads;
-        for (auto& t : params) {
-            at::Tensor tensor = t.cast<at::Tensor>();
-            at::Tensor g = tensor.grad();
-            if (g.defined()) grads.push_back(g.contiguous());
+        auto collect = [&](py::handle h) {
+            at::Tensor g = h.cast<at::Tensor>().grad();
+            if (!g.defined()) return;
+            if (g.dtype() != c10::ScalarType::Float && g.dtype() != c10::ScalarType::Double) {
+                throw py::type_error("clip_grad_norm_: only float32/float64 gradients are supported (got " +
+                                     std::string(c10::toString(g.dtype())) + ")");
+            }
+            grads.push_back(g);
+        };
+        if (py::isinstance<at::Tensor>(parameters)) {
+            collect(parameters);
+        } else {
+            for (auto h : parameters) collect(h);
+        }
+        const bool inf_norm = pyfp::is_inf(norm_type);
+        if (inf_norm ? norm_type < 0 : !(norm_type > 0)) {
+            throw py::value_error("clip_grad_norm_: norm_type must be positive or inf");
         }
         double total_norm = 0.0;
-        if (std::isinf(norm_type)) {
-            for (auto& g : grads) {
-                const float* gd = g.data_ptr<float>();
-                for (int64_t i = 0; i < g.numel(); ++i) total_norm = std::max(total_norm, std::fabs((double)gd[i]));
-            }
-        } else if (norm_type == 1.0) {
-            for (auto& g : grads) {
-                const float* gd = g.data_ptr<float>();
-                for (int64_t i = 0; i < g.numel(); ++i) total_norm += std::fabs((double)gd[i]);
-            }
-        } else {
-            for (auto& g : grads) {
-                const float* gd = g.data_ptr<float>();
-                for (int64_t i = 0; i < g.numel(); ++i) total_norm += std::pow(std::fabs((double)gd[i]), norm_type);
-            }
-            total_norm = std::pow(total_norm, 1.0 / norm_type);
+        for (const auto& g : grads) {
+            const at::Tensor c = g.is_contiguous() ? g : g.contiguous();
+            const int64_t n = c.numel();
+            auto accumulate = [&](const auto* d) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const double a = std::fabs(static_cast<double>(d[i]));
+                    if (inf_norm) total_norm = std::max(total_norm, a);
+                    else if (norm_type == 1.0) total_norm += a;
+                    else total_norm += std::pow(a, norm_type);
+                }
+            };
+            if (c.dtype() == c10::ScalarType::Float) accumulate(c.data_ptr<float>());
+            else accumulate(c.data_ptr<double>());
         }
-        double clip_coef = max_norm / (total_norm + 1e-6);
+        if (!inf_norm && norm_type != 1.0) total_norm = std::pow(total_norm, 1.0 / norm_type);
+        const double clip_coef = max_norm / (total_norm + 1e-6);
         if (clip_coef < 1.0) {
-            for (auto& g : grads) g.mul_(at::Scalar(clip_coef));
+            for (auto& g : grads) {
+                if (g.is_contiguous()) {
+                    g.mul_(at::Scalar(clip_coef));
+                } else {
+                    at::Tensor c = g.contiguous();
+                    c.mul_(at::Scalar(clip_coef));
+                    g.copy_(c);
+                }
+            }
         }
         return total_norm;
     }, py::arg("parameters"), py::arg("max_norm"), py::arg("norm_type") = 2.0);

@@ -79,6 +79,15 @@ def test_clip_grad_norm_inf():
     assert abs(pt.nn.utils.clip_grad_norm_(lin.parameters(), 100.0, float("inf")) - 4.0) < 1e-5
 
 
+def test_clip_grad_norm_float64_and_generator():
+    # float64 gradients were read as float32 (total_norm 2.125 instead of 5); torch accepts any iterable
+    p = pt.tensor(np.array([0.0, 0.0]), dtype=pt.float64, requires_grad=True)
+    (p * pt.tensor(np.array([3.0, -4.0]), dtype=pt.float64)).sum().backward()
+    total = pt.nn.utils.clip_grad_norm_((q for q in [p]), 1.0)
+    assert abs(total - 5.0) < 1e-9
+    np.testing.assert_allclose(p.grad.numpy(), [0.6, -0.8], rtol=1e-5)
+
+
 def test_pad_refuses_unsupported_mode_and_keeps_grad():
     f = pt.nn.functional
     t = pt.tensor(np.array([[[1.0, 2.0, 3.0]]], np.float32), requires_grad=True)

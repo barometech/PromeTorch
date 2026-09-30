@@ -1021,8 +1021,9 @@ void init_tensor_bindings(py::module& m) {
             const int64_t n = result.numel();
             for (int64_t i = 0; i < n; ++i) {
                 const double v = static_cast<double>(d[i]);
-                if (std::isnan(v)) d[i] = static_cast<scalar_t>(nan_val);
-                else if (std::isinf(v)) d[i] = static_cast<scalar_t>(v > 0 ? posinf_val : neginf_val);
+                // bit-pattern tests: std::isnan/isinf fold to false under -ffast-math (E2K)
+                if (pyfp::is_nan(v)) d[i] = static_cast<scalar_t>(nan_val);
+                else if (pyfp::is_inf(v)) d[i] = static_cast<scalar_t>(v > 0 ? posinf_val : neginf_val);
             }
         });
         return result;
@@ -1067,7 +1068,7 @@ void init_tensor_bindings(py::module& m) {
             int64_t nonzero = 0;
             for (int64_t c = 0; c < ncat; ++c) {
                 const double v = pd[r * ncat + c];
-                if (!std::isfinite(v) || v < 0) throw py::value_error("multinomial: probability tensor contains inf, nan or element < 0");
+                if (!pyfp::is_finite(v) || v < 0) throw py::value_error("multinomial: probability tensor contains inf, nan or element < 0");
                 w[static_cast<size_t>(c)] = v;
                 nonzero += v > 0;
             }

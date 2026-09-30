@@ -92,6 +92,20 @@ def test_multinomial_semantics():
         pt.multinomial(pt.tensor([0.5, 0.5]), 3, False)
 
 
+@pytest.mark.parametrize("dt", ["float32", "float64"])
+def test_nan_to_num_replaces_nonfinite(dt):
+    # must also hold in -ffast-math builds (E2K: LCC -ffast), where std::isnan/isinf fold to false
+    a = np.array([np.nan, np.inf, -np.inf, 1.5], dtype=dt)
+    r = pt.nan_to_num(pt.tensor(a, dtype=getattr(pt, dt)), 0.0, 9.0, -9.0).numpy()
+    np.testing.assert_array_equal(r, np.array([0.0, 9.0, -9.0, 1.5], dtype=dt))
+
+
+@pytest.mark.parametrize("bad", [[0.5, np.nan], [np.inf, 1.0], [-0.1, 1.0]])
+def test_multinomial_rejects_nonfinite(bad):
+    with pytest.raises(ValueError):
+        pt.multinomial(pt.tensor(np.array(bad, np.float32)), 1, True)
+
+
 def test_einsum_single_and_multi_operand():
     a = pt.tensor(np.array([[1.0, 2.0], [3.0, 4.0]], np.float32))
     assert pt.einsum("ij->ji", a).numpy().tolist() == [[1.0, 3.0], [2.0, 4.0]]

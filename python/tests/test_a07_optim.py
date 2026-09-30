@@ -163,6 +163,16 @@ def test_load_rejects_malformed_state_without_touching_optimizer():
     assert float(opt2.state_dict()["state"][0]["step"].item()) == 2.0
 
 
+def test_load_rejects_non_finite_hyperparameters():
+    _, opt = _make("adam")
+    for key, val in (("lr", float("nan")), ("eps", float("inf")), ("betas", (float("nan"), 0.999))):
+        sd = opt.state_dict()
+        sd["param_groups"][0][key] = val
+        with pytest.raises(ValueError):
+            opt.load_state_dict(sd)
+    assert abs(opt.lr - 0.01) < 1e-12
+
+
 def test_load_of_fresh_state_resets_moments():
     lin, opt = _make("adam")
     _, fresh = _make("adam")

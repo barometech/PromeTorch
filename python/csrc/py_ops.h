@@ -35,6 +35,7 @@
 #include "aten/src/ATen/ATen.h"
 #include "aten/src/ATen/native/cpu/IndexOps.h"
 #include "torch/csrc/autograd/autograd.h"
+#include "py_fp.h"
 
 namespace pyops {
 
@@ -481,7 +482,7 @@ inline Tensor norm(const Tensor& self, py::object p_obj, py::object dim_obj, boo
     if (p == 0.0) throw py::value_error("norm: p=0 (count of non-zeros) is not supported");
     const Tensor& x = self;
     if (dim_obj.is_none()) {
-        if (std::isinf(p)) {
+        if (pyfp::is_inf(p)) {  // not std::isinf: folded under -ffast-math (E2K)
             Tensor a = ag::abs_autograd(x);
             return p > 0 ? max_all(a) : min_all(a);
         }
@@ -490,7 +491,7 @@ inline Tensor norm(const Tensor& self, py::object p_obj, py::object dim_obj, boo
         return attach<ag::NormBackward>(self, r, self, r, p);
     }
     int64_t d = wrap_dim(dim_obj.cast<int64_t>(), self.dim(), "norm");
-    if (std::isinf(p) && p < 0) {
+    if (pyfp::is_inf(p) && p < 0) {
         return std::get<0>(min_dim(ag::abs_autograd(x), d, keepdim));
     }
     if (p < 0) throw py::value_error("norm: negative p is only supported as -inf");

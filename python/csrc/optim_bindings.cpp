@@ -20,6 +20,8 @@
 #include "torch/optim/optim.h"
 #include "torch/serialization.h"
 
+#include "py_fp.h"
+
 namespace py = pybind11;
 
 // ============================================================================
@@ -271,7 +273,7 @@ inline void hparams_from_py(const char* opt_name, const py::dict& g, HParams& h)
             if (!h.count("beta1"))
                 throw py::value_error(std::string("load_state_dict: unknown hyper-parameter 'betas' for ") + opt_name);
             const auto b = item.second.cast<std::vector<double>>();
-            if (b.size() != 2 || !std::isfinite(b[0]) || !std::isfinite(b[1]))
+            if (b.size() != 2 || !pyfp::is_finite(b[0]) || !pyfp::is_finite(b[1]))
                 throw py::value_error("load_state_dict: 'betas' must be two finite numbers");
             h["beta1"] = b[0];
             h["beta2"] = b[1];
@@ -281,7 +283,7 @@ inline void hparams_from_py(const char* opt_name, const py::dict& g, HParams& h)
         if (it == h.end() || k == "beta1" || k == "beta2")
             throw py::value_error("load_state_dict: unknown hyper-parameter '" + k + "' for " + opt_name);
         const double v = is_bool_hparam(k) ? (item.second.cast<bool>() ? 1.0 : 0.0) : item.second.cast<double>();
-        if (!std::isfinite(v))
+        if (!pyfp::is_finite(v))  // not std::isfinite: folded under -ffast-math (E2K)
             throw py::value_error("load_state_dict: hyper-parameter '" + k + "' is not finite");
         it->second = v;
     }
@@ -312,7 +314,7 @@ inline Tensor step_tensor(py::handle v, long long id) {
     } else {
         s = v.cast<double>();
     }
-    if (!std::isfinite(s) || s < 0 || s != std::floor(s))
+    if (!pyfp::is_finite(s) || s < 0 || s != std::floor(s))
         throw py::value_error("load_state_dict: 'step' of parameter " + std::to_string(id) +
                               " must be a non-negative integer");
     Tensor out = at::zeros({});
