@@ -56,6 +56,12 @@ output.txt
 
 # Temporary build/debug logs (root directory)
 *.txt
+# CMakeLists.txt — исходники сборки, не логи. Без этого исключения sdist
+# (scikit-build-core уважает .gitignore) выходил без ВСЕХ 10 CMakeLists.txt и
+# `pip install` из sdist падал: "does not appear to contain CMakeLists.txt"
+# (аудит A01, R13). Паттерн *.txt не якорим к корню сознательно: он же
+# скрывает большие корпуса data/*.txt в локальных деревьях.
+!CMakeLists.txt
 !CLAUDE.md
 !BUILD_GUIDE.md
 !TECHNICAL_SPECIFICATION.md

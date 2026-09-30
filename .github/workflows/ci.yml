@@ -55,11 +55,38 @@ jobs:
     # _build_ci #6). Если ядро не проходит тесты — CI обязан краснеть.
     - name: Run C++ Tests (core suites)
       working-directory: build
-      # Только core-сьюты (совпадает с build.yml). Bare `ctest` гонял ВСЕ 13
-      # зарегистрированных тестов, включая несобранные backend-специфичные →
-      # «13 of 13 failed». Эти четыре аудит верифицировал как проходящие
-      # (c10 — после фикса ArrayRef-тестов P1-4).
-      run: ctest --output-on-failure -C Release -R "c10_tests|aten_tests|autograd_full_tests|optimizer_tests"
+      # Только core-сьюты (совпадает с build.yml). Имена CTest-тестов имеют вид
+      # "<исполняемый>.<Suite>.<Test>" (TEST_PREFIX в CMakeLists.txt), поэтому
+      # фильтр — по префиксу; "<исполняемый>_NOT_BUILT" (бинарь не собран) тоже
+      # попадает в выборку и валит шаг. Аудит 1fe1c4a (R11): прежний regex
+      # "c10_tests|aten_tests|..." не совпадал ни с одним discovered-именем
+      # ("ScalarTypeTest.ElementSize"), ctest печатал "No tests were found!!!" и
+      # выходил с кодом 0 — гейт был зелёным при нуле выполненных тестов.
+      # --no-tests=error: пустая выборка = провал; --timeout: зависание = провал.
+      run: ctest --output-on-failure -C Release -R '^(c10_tests|aten_tests|autograd_full_tests|optimizer_tests)([.]|_NOT_BUILT$)' --no-tests=error --timeout 300
+
+  # Остальные CPU-сьюты (метки cpu / standalone / posix-multiproc, см. tests/README.md).
+  # До аудита A01 они не собирались и не запускались ни одним workflow. Job пока
+  # advisory (continue-on-error): известный провал standalone.test_to_autograd
+  # (CPU Tensor::to(Half) → "Unsupported dtype: Half", карточка A05). Перевод в
+  # обязательный гейт — решение владельца (DECISION NEEDED в отчёте A01).
+  cpu-extended:
+    name: C++ CPU suites (extended, advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build libomp-dev
+    - name: Configure
+      run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPT_BUILD_TESTS=ON -DPT_USE_CUDA=OFF
+    - name: Build all test targets
+      run: cmake --build build -j "$(nproc)"
+    - name: Run extended CPU suites
+      working-directory: build
+      run: ctest --output-on-failure -L '^(cpu|standalone|posix-multiproc)$' --no-tests=error --timeout 300
 
   # STATS drift gate — STATS.md/json должны совпадать с реальным кодом.
   # Ловит расхождения числовых claim'ов (audit 2026-06-02 _claims_drift:
@@ -72,6 +99,8 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
+    - name: Verify version strings are consistent
+      run: python scripts/check_versions.py
     - name: Verify STATS.md/json up to date
       run: python scripts/gen_stats.py --check
 
@@ -88,6 +117,40 @@ jobs:
         python-version: '3.12'
     - name: Scan tracked files for private data
       run: python scripts/privacy_check.py --no-denylist
+
+  # Python API tests (python/tests/) против УСТАНОВЛЕННОГО пакета. До аудита A01
+  # (1fe1c4a) этот каталог не запускался ни одним workflow. Колесо ставится в
+  # чистый venv, тесты копируются во временный каталог (исходный python/prometorch
+  # без _C не может подменить установленный пакет), conftest прерывает сессию,
+  # если _C не загружен (PT_TEST_REQUIRE_INSTALLED=1 — и если пакет не из
+  # site-packages). Пропуски — только явные (нет upstream torch), видны по -rs.
+  python-tests:
+    name: Python API tests (installed package)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install build deps
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build
+    - name: Build wheel, install into a fresh venv
+      run: |
+        python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheelhouse" .
+        python -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install "$RUNNER_TEMP"/wheelhouse/*.whl pytest
+    - name: Wheel smoke (outside the source tree)
+      working-directory: ${{ runner.temp }}
+      run: venv/bin/python "$GITHUB_WORKSPACE/scripts/wheel_smoke.py"
+    - name: Run python/tests against the installed package
+      working-directory: ${{ runner.temp }}
+      env:
+        PT_TEST_REQUIRE_INSTALLED: "1"
+      run: |
+        cp -r "$GITHUB_WORKSPACE/python/tests" pytests
+        venv/bin/python -m pytest -v -rs -p no:cacheprovider pytests
 
   # PromeServe integration tests (tests/promeserve/). Раньше гонялись только
   # вручную через scripts/test_promeserve_tools.sh — самый ценный незакрытый
@@ -114,4 +177,7 @@ jobs:
     - name: Run PromeServe pytest battery
       env:
         PROMESERVE_BIN: ${{ github.workspace }}/build/promeserve/promeserve
-      run: pytest -v tests/promeserve/
+        # Строгий режим conftest: занятый порт — ошибка, а не skip всей сессии;
+        # 0 прошедших тестов — провал (иначе pytest выходит 0 при 100% skipped).
+        PROMESERVE_STRICT: "1"
+      run: pytest -v -rs tests/promeserve/

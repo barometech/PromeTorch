@@ -24,8 +24,17 @@ if(PT_USE_CUDA AND PT_USE_ROCM)
         "backend. ROCm builds run scripts/hipify.sh over the CUDA tree and "
         "compile the translated sources with hipcc.")
 endif()
-option(PT_USE_AVX "Enable AVX instructions" ON)
-option(PT_USE_AVX2 "Enable AVX2 instructions" ON)
+# AVX/AVX2 — только x86/x86_64: на aarch64 (Baikal, Apple Silicon), e2k и др.
+# -mavx/-mavx2 (MSVC: /arch:AVX2) компилятор не принимает, и нативная сборка с
+# настройками по умолчанию падала (toolchain-файлы cmake/toolchains/* выключали
+# их вручную). Вне x86 по умолчанию OFF; явный -DPT_USE_AVX2=ON уважается.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|X86|i[3-6]86)$")
+    set(_PT_X86_DEFAULT ON)
+else()
+    set(_PT_X86_DEFAULT OFF)
+endif()
+option(PT_USE_AVX "Enable AVX instructions" ${_PT_X86_DEFAULT})
+option(PT_USE_AVX2 "Enable AVX2 instructions" ${_PT_X86_DEFAULT})
 option(PT_USE_NMCARD "Enable NM Card Mini support (emulator)" OFF)
 option(PT_USE_NMQUAD "Enable NM QUAD support (4x NM6408 hardware)" OFF)
 option(PT_USE_TUDA "Enable TUDA CPU arch dispatch (AVX2/NEON/E2K/Scalar)" ON)
@@ -1185,18 +1194,41 @@ target_link_libraries(torch_extras INTERFACE torch_data)
 if(PT_BUILD_TESTS)
     enable_testing()
 
-    # Download and configure Google Test
+    # Download and configure Google Test.
+    # Закреплено на коммите (а не на подвижном теге): f8d7d77c… = тег v1.14.0.
+    # Офлайн-сборка (Эльбрус/закрытый контур): -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<путь
+    # к распакованному googletest v1.14.0> — сеть тогда не нужна.
     include(FetchContent)
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG v1.14.0
+        GIT_TAG f8d7d77c06936315286eb55f8de22cd23c188571  # v1.14.0
     )
 
     # For Windows: Prevent overriding the parent project's compiler/linker settings
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    # googletest — зависимость тестов, не часть SDK: без этого `cmake --install`
+    # ставил в префикс include/gtest, include/gmock, lib/libgtest*.a и
+    # lib/cmake/GTest (аудит A01: staged install сборки с PT_BUILD_TESTS=ON).
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 
     FetchContent_MakeAvailable(googletest)
+
+    include(GoogleTest)
+    # Регистрация gtest-кейсов в CTest. Имя кейса = "<исполняемый>.<Suite>.<Test>"
+    # (TEST_PREFIX): CI выбирает сьюты по имени исполняемого файла
+    # (ctest -R "^(c10_tests|...)([.]|_NOT_BUILT$)" --no-tests=error). Без префикса
+    # имена были вида "ScalarTypeTest.ElementSize", regex CI не совпадал ни с одним
+    # тестом, и ctest выходил с кодом 0 при нуле выполненных тестов (аудит R11).
+    # Несобранный бинарь CMake регистрирует как "<исполняемый>_NOT_BUILT" — тот же
+    # фильтр его ловит, и гейт краснеет.
+    # Метка (одна на тест): core — обязательный CPU-гейт CI; cpu — прочие CPU-сьюты;
+    # все CPU-тесты: ctest -L "^(core|cpu)$".
+    function(pt_gtest_discover target label)
+        gtest_discover_tests(${target}
+            TEST_PREFIX "${target}."
+            PROPERTIES LABELS "${label}")
+    endfunction()
 
     # c10 Test executable
     add_executable(c10_tests
@@ -1214,8 +1246,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    include(GoogleTest)
-    gtest_discover_tests(c10_tests)
+    pt_gtest_discover(c10_tests core)
 
     # ATen Test executable.
     # test_tensor.cpp uses Tensor::add()/sub()/mul() which inline
@@ -1235,7 +1266,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(aten_tests)
+    pt_gtest_discover(aten_tests core)
 
     # Autograd Test executable
     add_executable(autograd_tests
@@ -1249,7 +1280,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(autograd_tests)
+    pt_gtest_discover(autograd_tests cpu)
 
     # NN Module Test executable (standalone, not using GTest)
     add_executable(nn_tests
@@ -1266,6 +1297,7 @@ if(PT_BUILD_TESTS)
     endif()
 
     add_test(NAME nn_tests COMMAND nn_tests)
+    set_tests_properties(nn_tests PROPERTIES LABELS cpu)
 
     # Optimizer Test executable
     add_executable(optim_tests
@@ -1279,7 +1311,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(optim_tests)
+    pt_gtest_discover(optim_tests cpu)
 
     # Comprehensive Optimizer Tests (all 9 optimizers)
     add_executable(optimizer_tests
@@ -1296,7 +1328,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(optimizer_tests)
+    pt_gtest_discover(optimizer_tests core)
 
     # GradScaler inf/nan detection in a finite-math TU (E2K builds compile every
     # TU with LCC -ffast, a superset of -ffast-math).
@@ -1319,7 +1351,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(data_tests)
+    pt_gtest_discover(data_tests cpu)
 
     # Comprehensive All-Ops Test.
     # Same GradMode singleton issue as aten_tests — Tensor API inlines
@@ -1336,7 +1368,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(all_ops_tests)
+    pt_gtest_discover(all_ops_tests cpu)
 
     # Auto-generated comprehensive op test suite (parameterized across
     # ops x shapes x layouts). Targets 5000+ gtest cases.
@@ -1357,6 +1389,7 @@ if(PT_BUILD_TESTS)
         )
 
         add_test(NAME test_ops_generated COMMAND test_ops_generated)
+        set_tests_properties(test_ops_generated PROPERTIES LABELS generated)
     endif()
 
     # Comprehensive Autograd Test
@@ -1371,7 +1404,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(autograd_full_tests)
+    pt_gtest_discover(autograd_full_tests core)
 
     # NN Modules Test
     add_executable(nn_modules_tests
@@ -1389,7 +1422,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(nn_modules_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
 
-    gtest_discover_tests(nn_modules_tests)
+    pt_gtest_discover(nn_modules_tests cpu)
 
     # Attention / SDPA Test (forward + backward, bool/causal/additive masks, dropout)
     add_executable(attention_tests
@@ -1405,7 +1438,7 @@ if(PT_BUILD_TESTS)
     if(PT_USE_OPENMP AND OpenMP_CXX_FOUND)
         target_link_libraries(attention_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
-    gtest_discover_tests(attention_tests)
+    pt_gtest_discover(attention_tests cpu)
 
     # NN Functional Test
     add_executable(nn_functional_tests
@@ -1423,7 +1456,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(nn_functional_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
 
-    gtest_discover_tests(nn_functional_tests)
+    pt_gtest_discover(nn_functional_tests cpu)
 
     # Edge Cases Test.
     # Same GradMode singleton issue as aten_tests — Tensor API inlines
@@ -1440,7 +1473,38 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(edge_case_tests)
+    pt_gtest_discover(edge_case_tests cpu)
+
+    # ------------------------------------------------------------------------
+    # Standalone self-tests из tests/*.cpp (printf-проверки, код выхода != 0 при
+    # провале). До аудита A01 их не собирал ни один сборщик (ни CMake, ни scripts/).
+    # Имя в CTest: "standalone.test_<имя>", метка standalone. В обязательный
+    # CPU-гейт CI (метка core) не входят — политика в tests/README.md.
+    # tests/test_transformer_cuda_forward.cpp сюда НЕ входит: он CUDA-only (без
+    # PT_USE_CUDA печатает "Skipping" и выходит 0 — на CPU-сборке это был бы ложный
+    # PASS); собирается в examples/transformer и регистрируется там только при
+    # PT_USE_CUDA (метка cuda).
+    # ------------------------------------------------------------------------
+    foreach(_pt_st audio autocast_wiring ddp_no_sync new_ops_2026_04_18
+                   param_groups pipeline_parallel to_autograd)
+        add_executable(test_${_pt_st} tests/test_${_pt_st}.cpp)
+        target_link_libraries(test_${_pt_st} PRIVATE torch_extras)
+        add_test(NAME standalone.test_${_pt_st} COMMAND test_${_pt_st})
+        set_tests_properties(standalone.test_${_pt_st} PROPERTIES LABELS standalone)
+    endforeach()
+
+    # test/cpp без цели до аудита A01: gtest-сьют расширенных ops и self-test
+    # in-process (многопоточного) distributed-API. Оба собираются и проходят на CPU.
+    add_executable(ops_expansion_tests test/cpp/test_ops_expansion.cpp)
+    target_link_libraries(ops_expansion_tests PRIVATE aten torch_autograd GTest::gtest GTest::gtest_main)
+    pt_gtest_discover(ops_expansion_tests cpu)
+
+    add_executable(distributed_tests test/cpp/test_distributed.cpp)
+    target_link_libraries(distributed_tests PRIVATE torch_nn)
+    add_test(NAME distributed_tests COMMAND distributed_tests)
+    set_tests_properties(distributed_tests PROPERTIES LABELS cpu)
+    # test/cpp/test_mps.cpp — только Apple (MPS), test/cpp/test_gguf_ddp.cpp — нужен
+    # GGUF-файл модели; политика — tests/README.md.
 
     # Serialization / model-parser malformed-input regression tests (audit A11).
     # Uses the Tensor API (at::empty) -> needs torch_autograd for the GradMode
@@ -1464,6 +1528,7 @@ if(PT_BUILD_TESTS)
     target_link_libraries(ddp_tests PRIVATE torch_autograd)
     if(NOT WIN32)
         add_test(NAME ddp_tests COMMAND ddp_tests)
+        set_tests_properties(ddp_tests PROPERTIES LABELS posix-multiproc)
     endif()
 
     # FSDP / ZeRO self-test — fork-based, POSIX only.
@@ -1473,6 +1538,7 @@ if(PT_BUILD_TESTS)
     target_link_libraries(fsdp_tests PRIVATE torch_autograd)
     if(NOT WIN32)
         add_test(NAME fsdp_tests COMMAND fsdp_tests)
+        set_tests_properties(fsdp_tests PROPERTIES LABELS posix-multiproc)
     endif()
 
     # Tensor-parallel GGUF inference self-test — fork-based, POSIX only.
@@ -1505,6 +1571,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(deepspeed_tests PRIVATE torch_autograd)
         if(NOT WIN32)
             add_test(NAME deepspeed_tests COMMAND deepspeed_tests)
+            set_tests_properties(deepspeed_tests PROPERTIES LABELS posix-multiproc)
         endif()
     endif()
 
@@ -1518,6 +1585,7 @@ if(PT_BUILD_TESTS)
             aten
         )
         add_test(NAME nmcard_tests COMMAND nmcard_tests)
+        set_tests_properties(nmcard_tests PROPERTIES LABELS nmcard-emulator)
     endif()
 
     # LinQ H1M Emulator Test (only when LinQ is enabled)
@@ -1530,6 +1598,7 @@ if(PT_BUILD_TESTS)
             aten
         )
         add_test(NAME linq_tests COMMAND linq_tests)
+        set_tests_properties(linq_tests PROPERTIES LABELS linq-emulator)
     endif()
 
     # TUDA CPU Architecture Test (full, использует Tensor API → нужен autograd).
@@ -1546,6 +1615,7 @@ if(PT_BUILD_TESTS)
             torch_autograd
         )
         add_test(NAME tuda_tests COMMAND tuda_tests)
+        set_tests_properties(tuda_tests PROPERTIES LABELS cpu)
 
         # Standalone TUDA test — без autograd/Tensor API. Используется для
         # быстрой проверки сборки на новых платформах (Эльбрус Альт/Astra,
@@ -1561,6 +1631,7 @@ if(PT_BUILD_TESTS)
             target_link_libraries(tuda_tests_standalone PRIVATE OpenMP::OpenMP_CXX)
         endif()
         add_test(NAME tuda_tests_standalone COMMAND tuda_tests_standalone)
+        set_tests_properties(tuda_tests_standalone PROPERTIES LABELS cpu)
     endif()
 endif()
 
@@ -1574,12 +1645,13 @@ if(PT_BUILD_PYTHON)
     # Find Python
     find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 
-    # Add pybind11
+    # Add pybind11. Закреплено на коммите: 8a099e44… = тег v2.11.1. Офлайн:
+    # -DFETCHCONTENT_SOURCE_DIR_PYBIND11=<исходники pybind11 v2.11.1>.
     include(FetchContent)
     FetchContent_Declare(
         pybind11
         GIT_REPOSITORY https://github.com/pybind/pybind11.git
-        GIT_TAG v2.11.1
+        GIT_TAG 8a099e44b3d5f85b20f05828d919d2332a8de841  # v2.11.1
     )
     FetchContent_MakeAvailable(pybind11)
 
@@ -1629,17 +1701,36 @@ if(PT_BUILD_PYTHON)
         )
     endif()
 
-    # Install rules для scikit-build-core wheel packaging.
-    # При `pip install .` scikit-build-core зовёт cmake --install,
-    # копируя _C.so + все shared libs в site-packages/prometorch/.
+    # Install rules для scikit-build-core wheel packaging — ТОЛЬКО компонент
+    # "python" (pyproject.toml: install.components = ["python"]): _C и разделяемая
+    # c10 кладутся в site-packages/prometorch/. Аудит A01 (R13), база 1fe1c4a:
+    # без компонента scikit-build-core ставил в колесо ВСЁ — include/ (~200 .h),
+    # lib/*.a|.lib, lib/cmake, bin/ в корень site-packages, а правило promeserve
+    # (цель не собирается при build.targets=["_C"]) роняло `pip wheel`/`pip
+    # install .`: "file INSTALL cannot find .../promeserve/promeserve".
+    # aten_cpu/torch_autograd — статические (вшиты в _C), torch_data/nn/optim —
+    # INTERFACE: в колесе не нужны.
     install(TARGETS _C
-            LIBRARY DESTINATION prometorch
-            RUNTIME DESTINATION prometorch)
-    # Shared libs (c10, aten, torch_*) — wheel должен быть самодостаточным.
-    install(TARGETS c10 aten_cpu torch_autograd torch_data
-            LIBRARY DESTINATION prometorch
-            RUNTIME DESTINATION prometorch
-            OPTIONAL)
+            LIBRARY DESTINATION prometorch COMPONENT python
+            RUNTIME DESTINATION prometorch COMPONENT python)
+    if(PT_BUILD_SHARED_LIBS)
+        install(FILES "$<TARGET_FILE:c10>" DESTINATION prometorch COMPONENT python)
+    endif()
+    # _C находит c10 рядом с собой, без LD_LIBRARY_PATH/auditwheel (до аудита
+    # RUNPATH установленного _C был пустым → "libc10.so: cannot open shared object").
+    if(APPLE)
+        set_target_properties(_C PROPERTIES INSTALL_RPATH "@loader_path")
+    elseif(UNIX)
+        set_target_properties(_C PROPERTIES INSTALL_RPATH "$ORIGIN")
+    endif()
+    # В колесе c10 называется prometorch_c10: имя libc10.so/c10.dll совпадает с
+    # ядром upstream PyTorch, и в одном процессе с torch загрузчик подставлял
+    # чужую библиотеку по имени (Windows: `import torch; import prometorch` →
+    # "DLL load failed while importing _C"; обратный порядок ломал сам torch).
+    # C++-сборки (SDK, примеры, promeserve) имя c10 сохраняют.
+    if(SKBUILD)
+        set_target_properties(c10 PROPERTIES OUTPUT_NAME prometorch_c10)
+    endif()
     # torch_nn / torch_optim — header-only (INTERFACE), install не нужен.
 
     message(STATUS "  Python: ${Python3_VERSION}")
@@ -1658,7 +1749,14 @@ foreach(_ex_dir mnist vae mobile jit mlir rnn transformer vit cifar pir gguf gan
     endif()
 endforeach()
 if(PT_USE_NMCARD)
-    add_subdirectory(examples/nmcard)
+    # Как и остальные примеры — только если CMakeLists.txt есть в дереве. В
+    # публичном checkout его нет (.gitignore `*.txt` не пустил его в git), и
+    # безусловный add_subdirectory валил configure с -DPT_USE_NMCARD=ON (аудит A01).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/nmcard/CMakeLists.txt")
+        add_subdirectory(examples/nmcard)
+    else()
+        message(STATUS "examples/nmcard: CMakeLists.txt отсутствует — пример train_mnist_nmcard не собирается")
+    endif()
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt")
     add_subdirectory(benchmarks)
@@ -1704,6 +1802,11 @@ install(DIRECTORY c10/
 install(DIRECTORY aten/
     DESTINATION include/aten
     FILES_MATCHING PATTERN "*.h"
+    # Код устройства NM Card (NMC4-тулчейн, рядом .abs/.asm) — не хостовые
+    # публичные заголовки: 7 из них не компилируются хостовым компилятором
+    # (нет nmpp.h, nmtype.h, nmblas/...), mymath.h ломает соседние заголовки
+    # макросами (аудит A01, матрица публичных заголовков).
+    PATTERN "nmc_programs" EXCLUDE
 )
 
 install(DIRECTORY torch/

@@ -36,13 +36,16 @@ jobs:
 
       # Core unit tests — БЕЗ `|| true`. Это контракт: ядро обязано проходить
       # тесты, иначе badge краснеет (audit 2026-05-20 _build_ci #6 / 2026-06-02).
+      # Фильтр по префиксу имени "<исполняемый>." (TEST_PREFIX в CMakeLists.txt)
+      # плюс "<исполняемый>_NOT_BUILT"; --no-tests=error — пустая выборка = провал
+      # (аудит 1fe1c4a R11: `-R c10_tests` не совпадал ни с одним тестом → exit 0).
       - name: Run c10 unit tests
         working-directory: build
-        run: ctest --output-on-failure -R c10_tests
+        run: ctest --output-on-failure -R '^c10_tests([.]|_NOT_BUILT$)' --no-tests=error --timeout 300
 
       - name: Run ATen unit tests
         working-directory: build
-        run: ctest --output-on-failure -R aten_tests
+        run: ctest --output-on-failure -R '^aten_tests([.]|_NOT_BUILT$)' --no-tests=error --timeout 300
 
   # Examples собираются отдельной advisory-job: видны в списке проверок, но
   # НЕ валят основной build (они зависят от per-platform toolchain, часть —
@@ -66,7 +69,10 @@ jobs:
             -DPT_USE_AVX2=ON -DPT_BUILD_TESTS=OFF
       - name: Build examples (advisory)
         run: |
-          for t in train_mnist_mlp train_transformer train_vit shakespeare_train train_pir; do
+          # train_pir переименован в train_pir_elbrus (цели train_pir нет — шаг
+          # всегда давал warning «unknown target»); train_mnist — пример, чья
+          # сборка на GCC падала до аудита 1fe1c4a (bswap32).
+          for t in train_mnist_mlp train_mnist train_transformer train_vit shakespeare_train train_pir_elbrus; do
             echo "::group::$t"
             cmake --build build --target "$t" -j "$(nproc)" || echo "::warning::example $t failed to build"
             echo "::endgroup::"

@@ -23,5 +23,12 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_transformer_cuda_forward.cpp")
     if(PT_USE_CUDA)
         target_link_libraries(test_transformer_cuda_forward PRIVATE aten_cuda)
         target_compile_definitions(test_transformer_cuda_forward PRIVATE PT_USE_CUDA)
+        # Forward-smoke под NoGradGuard (не training parity), нужен GPU. На CPU-сборке
+        # бинарь печатает "Skipping" и выходит 0 — такой «PASS» в CTest был бы ложным,
+        # поэтому в CTest регистрируется только при PT_USE_CUDA (метка cuda).
+        if(PT_BUILD_TESTS)
+            add_test(NAME cuda.test_transformer_cuda_forward COMMAND test_transformer_cuda_forward)
+            set_tests_properties(cuda.test_transformer_cuda_forward PROPERTIES LABELS cuda)
+        endif()
     endif()
 endif()
