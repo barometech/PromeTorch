@@ -24,9 +24,33 @@ jobs:
           cmake --build build --target promeserve -j "$(nproc)"
           cmake --install build --component promeserve
       - name: Package
+        # Компонент promeserve сам кладёт lib/libc10.so и share/doc/promeserve/
+        # (LICENSE, NOTICE, THIRD_PARTY_NOTICES.md). Раньше тут было
+        # `cp ... 2>/dev/null || true` — отсутствие файла маскировалось.
         run: |
-          cp README.md LICENSE NOTICE stage/ 2>/dev/null || true
+          cp README.md stage/
           tar -C stage -czf promeserve-${{ github.ref_name }}-linux-x86_64.tar.gz .
+      # Распакованный архив обязан работать без checkout'а и build-дерева, из
+      # произвольного каталога: зависимости находятся, / отдаёт Web UI, /mcp.js — JS
+      # (аудит A01, R19/E29: архив @1fe1c4a не стартовал без libc10.so).
+      - name: Smoke-test the unpacked asset
+        run: |
+          set -euo pipefail
+          run="$RUNNER_TEMP/relocated"; mkdir -p "$run/elsewhere" "$run/home"
+          tar -C "$run" -xzf promeserve-${{ github.ref_name }}-linux-x86_64.tar.gz
+          mv build build.hidden   # исключить случайный поиск в build-дереве
+          if ldd "$run/bin/promeserve" | grep -q 'not found'; then ldd "$run/bin/promeserve"; exit 1; fi
+          cd "$run/elsewhere"
+          HOME="$run/home" "$run/bin/promeserve" --port 18599 --device cpu > "$run/server.log" 2>&1 &
+          pid=$!
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:18599/api/version >/dev/null && break; sleep 0.5; done
+          ct=$(curl -s -o /dev/null -w '%{content_type}' http://127.0.0.1:18599/)
+          js=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18599/mcp.js)
+          kill $pid || true
+          cat "$run/server.log"
+          echo "GET / -> $ct ; GET /mcp.js -> $js"
+          case "$ct" in text/html*) ;; *) echo "::error::Web UI не отдан (Content-Type: $ct)"; exit 1 ;; esac
+          [ "$js" = "200" ] || { echo "::error::/mcp.js -> $js"; exit 1; }
       - name: Upload asset
         uses: softprops/action-gh-release@v1
         with:

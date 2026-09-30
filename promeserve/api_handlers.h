@@ -19,6 +19,7 @@
 #include "promeserve/model_manager.h"
 #include "promeserve/tool_call.h"
 #include "promeserve/mcp_client.h"
+#include "promeserve/web_assets.h"
 
 #include <string>
 #include <vector>
@@ -384,6 +385,22 @@ public:
             return handle_health(req);
         });
 
+        // Статика Web UI, которую подключает index.html (<script src="mcp.js">).
+        // Раньше маршрута не было — браузер получал 404 и MCP-панель UI не работала.
+        server.route("GET", "/mcp.js", [](const HttpRequest&) -> HttpResponse {
+            return serve_web_asset("mcp.js");
+        });
+        {
+            std::string body, ctype, where;
+            if (web_assets::load("index.html", body, ctype, &where)) {
+                std::cout << "[PromeServe] Web UI: " << where << std::endl;
+            } else {
+                std::cout << "[PromeServe] Web UI не найден ($PROMESERVE_WEB_DIR, "
+                             "<bin>/../share/promeserve/web, <bin>/web, ./promeserve/web) — "
+                             "GET / отдаёт текстовый health-ответ" << std::endl;
+            }
+        }
+
         // Version
         server.route("GET", "/api/version", [this](const HttpRequest& req) -> HttpResponse {
             return handle_version(req);
@@ -444,29 +461,35 @@ private:
     // GET / — serve Web UI (index.html) or health check
     // ========================================================================
     HttpResponse handle_health(const HttpRequest& req) {
+        (void)req;
         HttpResponse resp;
         resp.status = 200;
 
-        // Try to serve index.html from web/ directory
-        std::vector<std::string> paths = {
-            "promeserve/web/index.html",
-            "../promeserve/web/index.html",
-            "web/index.html"
-        };
-        for (const auto& path : paths) {
-            std::ifstream f(path);
-            if (f.good()) {
-                std::string html((std::istreambuf_iterator<char>(f)),
-                                  std::istreambuf_iterator<char>());
-                resp.body = html;
-                resp.headers["Content-Type"] = "text/html; charset=utf-8";
-                return resp;
-            }
+        // Web UI: index.html ищется относительно бинаря/префикса установки
+        // (см. promeserve/web_assets.h), а не только относительно CWD.
+        std::string ctype;
+        if (web_assets::load("index.html", resp.body, ctype)) {
+            resp.headers["Content-Type"] = ctype;
+            return resp;
         }
 
         // Fallback: plain text health check
         resp.body = "PromeServe is running";
         resp.headers["Content-Type"] = "text/plain";
+        return resp;
+    }
+
+    // Статический ассет Web UI из белого списка web_assets (404, если не найден).
+    static HttpResponse serve_web_asset(const std::string& name) {
+        HttpResponse resp;
+        std::string ctype;
+        if (web_assets::load(name, resp.body, ctype)) {
+            resp.status = 200;
+            resp.headers["Content-Type"] = ctype;
+        } else {
+            resp.status = 404;
+            resp.set_json("{\"error\":\"not found\"}");
+        }
         return resp;
     }
 
