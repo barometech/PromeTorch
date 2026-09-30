@@ -680,11 +680,14 @@ struct TraceBackward : public Node {
 
         double g = grad.item().toDouble();
         int64_t n = std::min(rows_, cols_);
-        Tensor result = at::zeros({rows_, cols_});
-        float* data = result.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < n; ++i) {
-            data[i * cols_ + i] = static_cast<float>(g);
-        }
+        // in the gradient's dtype (was always Float, audit A03 / A05-018)
+        Tensor result = at::zeros({rows_, cols_}, at::TensorOptions().dtype(grad.dtype()));
+        PT_DISPATCH_FLOATING_TYPES(result.dtype(), "trace_backward", [&] {
+            scalar_t* data = result.mutable_data_ptr<scalar_t>();
+            for (int64_t i = 0; i < n; ++i) {
+                data[i * cols_ + i] = static_cast<scalar_t>(g);
+            }
+        });
         return {result};
     }
 

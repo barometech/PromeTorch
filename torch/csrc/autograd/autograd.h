@@ -399,14 +399,12 @@ inline Tensor leaky_relu_autograd(const Tensor& self, double negative_slope = 0.
     } else
 #endif
     {
-        Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-        result = at::empty(self_contig.sizes(), self_contig.dtype());
-        const float* in_data = self_contig.data_ptr<float>();
-        float* out_data = result.mutable_data_ptr<float>();
-        float slope = static_cast<float>(negative_slope);
-        for (int64_t i = 0; i < self_contig.numel(); ++i) {
-            out_data[i] = in_data[i] > 0.0f ? in_data[i] : in_data[i] * slope;
-        }
+        // float/double kernels (detail::pointwise_forward, MathBackward.h):
+        // other dtypes used to be reinterpreted as float (audit A03 / A05-018)
+        result = detail::pointwise_forward(self, "leaky_relu", [negative_slope](auto x) {
+            using T = decltype(x);
+            return x > T(0) ? x : x * static_cast<T>(negative_slope);
+        });
     }
 
     if (compute_requires_grad(self)) {
@@ -420,15 +418,10 @@ inline Tensor leaky_relu_autograd(const Tensor& self, double negative_slope = 0.
 
 inline Tensor elu_autograd(const Tensor& self, double alpha = 1.0) {
     // Forward: compute ELU
-    Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
-    float a = static_cast<float>(alpha);
-
-    for (int64_t i = 0; i < self_contig.numel(); ++i) {
-        out_data[i] = in_data[i] > 0.0f ? in_data[i] : a * (std::exp(in_data[i]) - 1.0f);
-    }
+    Tensor result = detail::pointwise_forward(self, "elu", [alpha](auto x) {
+        using T = decltype(x);
+        return x > T(0) ? x : static_cast<T>(alpha) * (std::exp(x) - T(1));
+    });
 
     if (compute_requires_grad(self)) {
         auto grad_fn = NodePool<ELUBackward>::make_shared(self, alpha);
@@ -441,21 +434,12 @@ inline Tensor elu_autograd(const Tensor& self, double alpha = 1.0) {
 
 inline Tensor selu_autograd(const Tensor& self) {
     // Forward: compute SELU
-    constexpr float alpha = 1.6732632423543772848170429916717f;
-    constexpr float scale = 1.0507009873554804934193349852946f;
-
-    Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
-
-    for (int64_t i = 0; i < self_contig.numel(); ++i) {
-        if (in_data[i] > 0.0f) {
-            out_data[i] = scale * in_data[i];
-        } else {
-            out_data[i] = scale * alpha * (std::exp(in_data[i]) - 1.0f);
-        }
-    }
+    Tensor result = detail::pointwise_forward(self, "selu", [](auto x) {
+        using T = decltype(x);
+        const T alpha = detail::pick<T>(1.6732632423543772848170429916717f, 1.6732632423543772848170429916717);
+        const T scale = detail::pick<T>(1.0507009873554804934193349852946f, 1.0507009873554804934193349852946);
+        return x > T(0) ? scale * x : scale * alpha * (std::exp(x) - T(1));
+    });
 
     if (compute_requires_grad(self)) {
         auto grad_fn = NodePool<SELUBackward>::make_shared(self);
@@ -468,16 +452,11 @@ inline Tensor selu_autograd(const Tensor& self) {
 
 inline Tensor mish_autograd(const Tensor& self) {
     // Forward: compute Mish = x * tanh(softplus(x))
-    Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
-
-    for (int64_t i = 0; i < self_contig.numel(); ++i) {
-        float x = in_data[i];
-        float sp = std::log(1.0f + std::exp(x));  // softplus
-        out_data[i] = x * std::tanh(sp);
-    }
+    Tensor result = detail::pointwise_forward(self, "mish", [](auto x) {
+        using T = decltype(x);
+        T sp = std::log(T(1) + std::exp(x));  // softplus
+        return x * std::tanh(sp);
+    });
 
     if (compute_requires_grad(self)) {
         auto grad_fn = NodePool<MishBackward>::make_shared(self);
@@ -503,21 +482,12 @@ inline Tensor hardtanh_autograd(const Tensor& self, double min_val = -1.0, doubl
 
 inline Tensor hardsigmoid_autograd(const Tensor& self) {
     // Forward: hardsigmoid(x) = 0 if x <= -3, 1 if x >= 3, x/6 + 0.5 otherwise
-    Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
-
-    for (int64_t i = 0; i < self_contig.numel(); ++i) {
-        float x = in_data[i];
-        if (x <= -3.0f) {
-            out_data[i] = 0.0f;
-        } else if (x >= 3.0f) {
-            out_data[i] = 1.0f;
-        } else {
-            out_data[i] = x / 6.0f + 0.5f;
-        }
-    }
+    Tensor result = detail::pointwise_forward(self, "hardsigmoid", [](auto x) {
+        using T = decltype(x);
+        if (x <= T(-3)) return T(0);
+        if (x >= T(3)) return T(1);
+        return x / T(6) + T(0.5);
+    });
 
     if (compute_requires_grad(self)) {
         auto grad_fn = NodePool<HardsigmoidBackward>::make_shared(self);
@@ -530,23 +500,18 @@ inline Tensor hardsigmoid_autograd(const Tensor& self) {
 
 inline Tensor hardswish_autograd(const Tensor& self) {
     // Forward: hardswish(x) = x * hardsigmoid(x)
-    Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
-
-    for (int64_t i = 0; i < self_contig.numel(); ++i) {
-        float x = in_data[i];
-        float hs;
-        if (x <= -3.0f) {
-            hs = 0.0f;
-        } else if (x >= 3.0f) {
-            hs = 1.0f;
+    Tensor result = detail::pointwise_forward(self, "hardswish", [](auto x) {
+        using T = decltype(x);
+        T hs;
+        if (x <= T(-3)) {
+            hs = T(0);
+        } else if (x >= T(3)) {
+            hs = T(1);
         } else {
-            hs = x / 6.0f + 0.5f;
+            hs = x / T(6) + T(0.5);
         }
-        out_data[i] = x * hs;
-    }
+        return x * hs;
+    });
 
     if (compute_requires_grad(self)) {
         auto grad_fn = NodePool<HardswishBackward>::make_shared(self);
@@ -574,18 +539,20 @@ inline Tensor silu_autograd(const Tensor& self) {
         return result;
     }
 #endif
-    // CPU fast path
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    sigmoid_x = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
-    float* sig_data = sigmoid_x.mutable_data_ptr<float>();
-
-    for (int64_t i = 0; i < self_contig.numel(); ++i) {
-        float sig = 1.0f / (1.0f + std::exp(-in_data[i]));
-        sig_data[i] = sig;
-        out_data[i] = in_data[i] * sig;
-    }
+    // CPU fast path (float/double; other dtypes raise — they used to be
+    // reinterpreted as float, audit A03 / A05-018)
+    Tensor result = at::empty(self_contig.sizes(), at::TensorOptions().dtype(self_contig.dtype()));
+    sigmoid_x = at::empty(self_contig.sizes(), at::TensorOptions().dtype(self_contig.dtype()));
+    PT_DISPATCH_FLOATING_TYPES(self_contig.dtype(), "silu", [&] {
+        const scalar_t* in_data = self_contig.data_ptr<scalar_t>();
+        scalar_t* out_data = result.mutable_data_ptr<scalar_t>();
+        scalar_t* sig_data = sigmoid_x.mutable_data_ptr<scalar_t>();
+        for (int64_t i = 0; i < self_contig.numel(); ++i) {
+            scalar_t sig = scalar_t(1) / (scalar_t(1) + std::exp(-in_data[i]));
+            sig_data[i] = sig;
+            out_data[i] = in_data[i] * sig;
+        }
+    });
 
     if (compute_requires_grad(self)) {
         auto grad_fn = std::make_shared<SiLUBackward>(self_contig, sigmoid_x);
@@ -599,9 +566,7 @@ inline Tensor silu_autograd(const Tensor& self) {
 inline Tensor gelu_autograd(const Tensor& self, bool approximate = false) {
     // Forward: GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2)))
     Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
+    Tensor result;
 
 #ifdef PT_USE_CUDA
     if (self.is_cuda()) {
@@ -616,14 +581,24 @@ inline Tensor gelu_autograd(const Tensor& self, bool approximate = false) {
     }
 #endif
 
-    if (approximate) {
-        at::native::hot::fused_gelu(in_data, out_data, self_contig.numel());
+    if (approximate && self_contig.dtype() == c10::ScalarType::Float) {
+        result = at::empty(self_contig.sizes(), self_contig.dtype());
+        at::native::hot::fused_gelu(self_contig.data_ptr<float>(), result.mutable_data_ptr<float>(),
+                                    self_contig.numel());
+    } else if (approximate) {
+        // non-float (double): the same tanh formula (fused_gelu is float-only)
+        result = detail::pointwise_forward(self_contig, "gelu_tanh", [](auto x) {
+            using T = decltype(x);
+            const T k = T(0.7978845608028654);
+            return T(0.5) * x * (T(1) + std::tanh(k * (x + T(0.044715) * x * x * x)));
+        });
     } else {
-        constexpr float sqrt_half = 0.7071067811865476f;
-        for (int64_t i = 0; i < self_contig.numel(); ++i) {
-            float x = in_data[i];
-            out_data[i] = 0.5f * x * (1.0f + std::erf(x * sqrt_half));
-        }
+        // float/double (other dtypes used to be reinterpreted as float)
+        result = detail::pointwise_forward(self_contig, "gelu", [](auto x) {
+            using T = decltype(x);
+            const T sqrt_half = detail::pick<T>(0.7071067811865476f, 0.7071067811865476);
+            return T(0.5) * x * (T(1) + std::erf(x * sqrt_half));
+        });
     }
 
     if (compute_requires_grad(self)) {
@@ -638,21 +613,13 @@ inline Tensor gelu_autograd(const Tensor& self, bool approximate = false) {
 inline Tensor softplus_autograd(const Tensor& self, double beta = 1.0, double threshold = 20.0) {
     // Forward: Softplus(x) = (1/beta) * ln(1 + exp(beta*x))
     Tensor self_contig = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = at::empty(self_contig.sizes(), self_contig.dtype());
-    const float* in_data = self_contig.data_ptr<float>();
-    float* out_data = result.mutable_data_ptr<float>();
-    float b = static_cast<float>(beta);
-    float inv_b = 1.0f / b;
-    float thresh = static_cast<float>(threshold);
-
-    for (int64_t i = 0; i < self_contig.numel(); ++i) {
-        float x = in_data[i];
-        if (x * b > thresh) {
-            out_data[i] = x;
-        } else {
-            out_data[i] = inv_b * std::log(1.0f + std::exp(b * x));
-        }
-    }
+    Tensor result = detail::pointwise_forward(self_contig, "softplus", [beta, threshold](auto x) {
+        using T = decltype(x);
+        const T b = static_cast<T>(beta);
+        const T inv_b = T(1) / b;
+        if (x * b > static_cast<T>(threshold)) return x;
+        return inv_b * std::log(T(1) + std::exp(b * x));
+    });
 
     if (compute_requires_grad(self)) {
         auto grad_fn = std::make_shared<SoftplusBackward>(self_contig, beta, threshold);
@@ -1258,8 +1225,34 @@ inline Tensor norm_autograd(const Tensor& self, Scalar p,
 
 // Fused: output = input @ weight^T + bias
 // Creates 1 output tensor and 1 backward node (instead of 2+2 from mm+add)
+namespace detail {
+// The fused kernels and their backward nodes read raw float pointers of a
+// dense weight/bias on the host. Anything else (Float64, CUDA, a transposed or
+// strided weight) used to be reinterpreted — e.g. Float64 inputs gave a Float
+// output of garbage (audit A03 / A05-018) — and now takes the unfused path.
+inline bool fused_linear_supported(const Tensor& input, const Tensor& weight,
+                                   const Tensor& bias, bool has_bias) {
+    auto host_float = [](const Tensor& t) {
+        return t.is_cpu() && t.dtype() == c10::ScalarType::Float;
+    };
+    if (input.dim() != 2 || weight.dim() != 2) return false;
+    if (!host_float(input) || !host_float(weight) || !weight.is_contiguous()) return false;
+    if (has_bias && bias.defined() && (!host_float(bias) || !bias.is_contiguous())) return false;
+    return true;
+}
+inline Tensor unfused_linear(const Tensor& input, const Tensor& weight,
+                             const Tensor& bias, bool has_bias) {
+    Tensor out = mm_autograd(input, t_autograd(weight));
+    if (has_bias && bias.defined()) out = add_autograd(out, bias, Scalar(1));
+    return out;
+}
+} // namespace detail
+
 inline Tensor fused_linear_autograd(const Tensor& input, const Tensor& weight,
                                      const Tensor& bias, bool has_bias) {
+    if (!detail::fused_linear_supported(input, weight, bias, has_bias)) {
+        return detail::unfused_linear(input, weight, bias, has_bias);
+    }
     // input [M, K], weight [N, K] -> output [M, N]
     Tensor input_contig = input.is_contiguous() ? input : input.contiguous();
     const int64_t M = input_contig.size(0);
@@ -1312,6 +1305,9 @@ inline Tensor fused_linear_autograd(const Tensor& input, const Tensor& weight,
 // Creates 1 output tensor and 1 backward node (instead of 3+3 from mm+add+relu)
 inline Tensor fused_linear_relu_autograd(const Tensor& input, const Tensor& weight,
                                           const Tensor& bias, bool has_bias) {
+    if (!detail::fused_linear_supported(input, weight, bias, has_bias)) {
+        return relu_autograd(detail::unfused_linear(input, weight, bias, has_bias));
+    }
     // input [M, K], weight [N, K] -> output [M, N]
     Tensor input_contig = input.is_contiguous() ? input : input.contiguous();
     const int64_t M = input_contig.size(0);

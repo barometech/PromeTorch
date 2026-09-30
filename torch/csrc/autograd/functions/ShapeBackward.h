@@ -377,7 +377,10 @@ struct SelectBackward : public Node {
             return {dbl::pad_along(dbl::unsqueeze(grad, d), d, idx, input_sizes_[d] - idx - 1)};
         }
         // Create zero tensor of original shape
-        Tensor result = at::zeros(input_sizes_);
+        // in the gradient's dtype/device (a Float CPU buffer made copy_ of a
+        // Float64 gradient fail with "dtype mismatch", audit A03 / A05-018)
+        Tensor result = at::zeros(input_sizes_,
+                                  at::TensorOptions().dtype(grad.dtype()).device(grad.device()));
 
         // Scatter gradient to the selected position
         // Need to unsqueeze grad to match dimensions
@@ -415,7 +418,10 @@ struct NarrowBackward : public Node {
             return {dbl::pad_along(grad, d, start_, input_sizes_[d] - start_ - grad.size(d))};
         }
         // Create zero tensor of original shape
-        Tensor result = at::zeros(input_sizes_);
+        // in the gradient's dtype/device (a Float CPU buffer made copy_ of a
+        // Float64 gradient fail with "dtype mismatch", audit A03 / A05-018)
+        Tensor result = at::zeros(input_sizes_,
+                                  at::TensorOptions().dtype(grad.dtype()).device(grad.device()));
 
         // Copy gradient to the narrowed region
         result.narrow(dim_, start_, grad.size(dim_)).copy_(grad);

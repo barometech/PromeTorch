@@ -27,8 +27,10 @@ struct SumBackward : public Node {
 
         // create_graph: keep the graph of grad (item() would cut it)
         if (dbl::on()) return {dbl::expand_like(grad, input_sizes_)};
-        // Expand scalar gradient to input shape
-        Tensor result = at::full(input_sizes_, grad.item());
+        // Expand scalar gradient to input shape, in the gradient's dtype
+        // (at::full defaulted to Float: a Float64 graph got a Float gradient
+        // that later ops read as double — garbage, audit A05-018 / A03)
+        Tensor result = at::full(input_sizes_, grad.item(), at::TensorOptions().dtype(grad.dtype()));
 #ifdef PT_USE_CUDA
         if (grad.is_cuda()) {
             result = at::to_cuda(result);
@@ -99,7 +101,8 @@ struct MeanBackward : public Node {
         }
         // Gradient is 1/numel at each position
         double scale = 1.0 / static_cast<double>(numel_);
-        Tensor result = at::full(input_sizes_, Scalar(grad.item().toDouble() * scale));
+        Tensor result = at::full(input_sizes_, Scalar(grad.item().toDouble() * scale),
+                                 at::TensorOptions().dtype(grad.dtype()));
 #ifdef PT_USE_CUDA
         if (grad.is_cuda()) {
             result = at::to_cuda(result);
