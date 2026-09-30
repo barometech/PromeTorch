@@ -1226,6 +1226,7 @@ if(PT_BUILD_TESTS)
     # "undefined reference to torch::autograd::GradMode::get_enabled_()".
     add_executable(aten_tests
         test/cpp/test_tensor.cpp
+        test/cpp/test_cpu_gemm.cpp
     )
 
     target_link_libraries(aten_tests

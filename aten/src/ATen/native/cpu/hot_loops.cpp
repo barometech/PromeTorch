@@ -38,6 +38,7 @@
 #endif
 
 #ifdef PT_USE_NUMA
+#include <mutex>
 #include <numa.h>
 #include <thread>
 #include <pthread.h>
@@ -110,6 +111,7 @@ using tuda::VecF;
 #if defined(PT_USE_NUMA) && defined(PT_USE_EML_BLAS)
 
 static constexpr int NUMA_POOL_MAX = 32;
+static constexpr int NUMA_MAX_NODES = 64;  // граница номера узла для кэша реплик B
 static constexpr int64_t NUMA_GEMM_THRESHOLD = 512;
 
 struct NumaGemmTile {
@@ -119,6 +121,7 @@ struct NumaGemmTile {
     float* C;
     int lda, ldb, ldc;
     int transA, transB;  // 0=NoTrans, 1=Trans
+    float alpha, beta;   // C = alpha*op(A)@op(B) + beta*C (раньше молча 1 и 0)
 };
 
 static pthread_barrier_t g_numa_bar_start, g_numa_bar_done;
@@ -126,22 +129,24 @@ static volatile int g_numa_pool_alive = 0;
 static NumaGemmTile g_numa_tiles[NUMA_POOL_MAX];
 static pthread_t g_numa_threads[NUMA_POOL_MAX];
 static int g_numa_n_workers = 0;
-static int g_numa_n_nodes = 0;
-static int g_numa_cpn = 0;
+// Воркер i: CPU из РАЗРЕШЁННОГО процессу набора и реальный узел этого CPU.
+static int g_numa_worker_cpu[NUMA_POOL_MAX];
+static int g_numa_worker_node[NUMA_POOL_MAX];
+// Тайлы и барьеры глобальные → один dispatch за раз (как I0 у c10::ThreadPool).
+static std::mutex g_numa_mu;
 
-// B matrix replicated on each NUMA node (persistent cache)
-static float* g_B_cache[4] = {nullptr, nullptr, nullptr, nullptr};
-static int64_t g_B_cache_size[4] = {0, 0, 0, 0};
+// B matrix replicated on each NUMA node (persistent cache), индекс — номер узла.
+static float* g_B_cache[NUMA_MAX_NODES] = {};
+static int64_t g_B_cache_size[NUMA_MAX_NODES] = {};
 
 static void* numa_gemm_worker(void* arg) {
     int id = (int)(long)arg;
-    int node = id / g_numa_cpn;
-    if (node >= g_numa_n_nodes) node = g_numa_n_nodes - 1;
+    const int node = g_numa_worker_node[id];
 
     numa_run_on_node(node);
     cpu_set_t cs;
     CPU_ZERO(&cs);
-    CPU_SET(id, &cs);
+    CPU_SET(g_numa_worker_cpu[id], &cs);
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
 
     // NOTE: no omp_set_num_threads(1) here — libeml (without _mt) is already single-threaded.
@@ -157,35 +162,47 @@ static void* numa_gemm_worker(void* arg) {
             CBLAS_TRANSPOSE ta = (t->transA == 1) ? CblasTrans : CblasNoTrans;
             CBLAS_TRANSPOSE tb = (t->transB == 1) ? CblasTrans : CblasNoTrans;
             cblas_sgemm(CblasRowMajor, ta, tb,
-                        t->M, t->N, t->K, 1.0f,
+                        t->M, t->N, t->K, t->alpha,
                         t->A, t->lda, t->B, t->ldb,
-                        0.0f, t->C, t->ldc);
+                        t->beta, t->C, t->ldc);
         }
         pthread_barrier_wait(&g_numa_bar_done);
     }
     return NULL;
 }
 
+// Вызывается под g_numa_mu.
 static void numa_pool_init() {
     if (g_numa_pool_alive) return;
 
-    g_numa_n_nodes = numa_max_node() + 1;
-    if (g_numa_n_nodes <= 0) g_numa_n_nodes = 1;
-
-    // Detect ACTUAL available cores via sched_getaffinity (respects numactl --cpunodebind)
-    // This is critical for DDP: 4 processes × 8 cores, NOT 4 × 32.
+    // Воркер i — на i-м CPU из набора, разрешённого процессу
+    // (sched_getaffinity уважает numactl --cpunodebind и cgroup cpuset);
+    // его узел — реальный узел этого CPU. Раньше: воркер i на абсолютном
+    // CPU i (вне привязки numactl у рангов 1..3), узел = i / (n_workers /
+    // ((avail+7)/8)) — зашитые 8 ядер на узел (неверно на E2S 4×4, E16C 1×16),
+    // а при >32 доступных CPU индекс узла выходил за g_B_cache[4].
+    int cpus[NUMA_POOL_MAX];
+    int n = 0;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
-    int avail_cores = g_numa_n_nodes * 8;  // fallback
     if (sched_getaffinity(0, sizeof(cpu_set_t), &cpuset) == 0) {
-        avail_cores = CPU_COUNT(&cpuset);
+        for (int c = 0; c < CPU_SETSIZE && n < NUMA_POOL_MAX; ++c) {
+            if (CPU_ISSET(c, &cpuset)) cpus[n++] = c;
+        }
     }
-    g_numa_n_workers = avail_cores;
-    if (g_numa_n_workers > NUMA_POOL_MAX) g_numa_n_workers = NUMA_POOL_MAX;
-    // Recalculate nodes based on actual cores (numactl may restrict to 1 node)
-    g_numa_n_nodes = (avail_cores + 7) / 8;
-    if (g_numa_n_nodes <= 0) g_numa_n_nodes = 1;
-    g_numa_cpn = g_numa_n_workers / g_numa_n_nodes;
+    if (n == 0) {
+        const unsigned hc = std::thread::hardware_concurrency();
+        for (int c = 0; c < (int)hc && n < NUMA_POOL_MAX; ++c) cpus[n++] = c;
+        if (n == 0) cpus[n++] = 0;
+    }
+    const int max_node = numa_max_node();
+    g_numa_n_workers = n;
+    for (int i = 0; i < n; ++i) {
+        int node = numa_node_of_cpu(cpus[i]);
+        if (node < 0 || node > max_node || node >= NUMA_MAX_NODES) node = 0;
+        g_numa_worker_cpu[i] = cpus[i];
+        g_numa_worker_node[i] = node;
+    }
 
     g_numa_pool_alive = 1;
     pthread_barrier_init(&g_numa_bar_start, NULL, g_numa_n_workers + 1);
@@ -197,24 +214,28 @@ static void numa_pool_init() {
     }
 }
 
-// Ensure B is replicated on each NUMA node
+// Ensure B is replicated on the NUMA node. Нет памяти на узле / узел вне
+// кэша → используется общий B (раньше memcpy в nullptr).
 static const float* numa_get_B(int node, const float* B_src, int64_t B_elems) {
+    if (node < 0 || node >= NUMA_MAX_NODES) return B_src;
     int64_t B_bytes = B_elems * sizeof(float);
     if (!g_B_cache[node] || g_B_cache_size[node] < B_bytes) {
         if (g_B_cache[node]) numa_free(g_B_cache[node], g_B_cache_size[node]);
         g_B_cache[node] = (float*)numa_alloc_onnode(B_bytes, node);
-        g_B_cache_size[node] = B_bytes;
+        g_B_cache_size[node] = g_B_cache[node] ? B_bytes : 0;
     }
+    if (!g_B_cache[node]) return B_src;
     memcpy(g_B_cache[node], B_src, B_bytes);
     return g_B_cache[node];
 }
 
-// Dispatch tiled GEMM: C[M,N] = A[M,K] @ B[K,N] (or transposed variants)
-static void numa_tiled_sgemm(int64_t M, int64_t K, int64_t N,
+// Dispatch tiled GEMM: C[M,N] = alpha * op(A) @ op(B) + beta * C
+static void numa_tiled_sgemm(int64_t M, int64_t K, int64_t N, float alpha,
                               const float* A, int64_t lda,
                               const float* B, int64_t ldb,
-                              float* C, int64_t ldc,
+                              float beta, float* C, int64_t ldc,
                               int transA, int transB) {
+    std::lock_guard<std::mutex> lock(g_numa_mu);
     numa_pool_init();
 
     int nw = g_numa_n_workers;
@@ -223,14 +244,18 @@ static void numa_tiled_sgemm(int64_t M, int64_t K, int64_t N,
     int64_t out_rows = M;
     int64_t rp = (out_rows + nw - 1) / nw;
 
-    // Replicate B on each NUMA node
-    int64_t B_elems = (transB == 0) ? K * N : N * K;
-    for (int n = 0; n < g_numa_n_nodes; n++)
-        numa_get_B(n, B, B_elems);
+    // Replicate B on each NUMA node that has workers. Размер — с учётом ldb.
+    const int64_t B_rows = (transB == 0) ? K : N;
+    const int64_t B_cols = (transB == 0) ? N : K;
+    const int64_t B_elems = (B_rows - 1) * ldb + B_cols;
+    const float* node_B[NUMA_MAX_NODES] = {};
+    for (int i = 0; i < nw; i++) {
+        const int node = g_numa_worker_node[i];
+        if (!node_B[node]) node_B[node] = numa_get_B(node, B, B_elems);
+    }
 
     for (int i = 0; i < nw; i++) {
-        int node = i / g_numa_cpn;
-        if (node >= g_numa_n_nodes) node = g_numa_n_nodes - 1;
+        const int node = g_numa_worker_node[i];
         int64_t ms = i * rp;
         int64_t rows = (ms + rp <= out_rows) ? rp : out_rows - ms;
         if (ms >= out_rows) rows = 0;
@@ -249,10 +274,12 @@ static void numa_tiled_sgemm(int64_t M, int64_t K, int64_t N,
             g_numa_tiles[i].A = A + ms;  // column offset in A[K,M]
             g_numa_tiles[i].lda = (int)lda;
         }
-        g_numa_tiles[i].B = g_B_cache[node];
+        g_numa_tiles[i].B = node_B[node];
         g_numa_tiles[i].ldb = (int)ldb;
         g_numa_tiles[i].C = C + ms * ldc;
         g_numa_tiles[i].ldc = (int)ldc;
+        g_numa_tiles[i].alpha = alpha;
+        g_numa_tiles[i].beta = beta;
     }
 
     pthread_barrier_wait(&g_numa_bar_start);
@@ -420,7 +447,7 @@ void sgemm(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int64_t
 #if defined(PT_USE_EML_BLAS)
   #if defined(PT_USE_NUMA)
     if (!g_numa_pool_disabled && M >= NUMA_GEMM_THRESHOLD) {
-        numa_tiled_sgemm(M, K, N, A, lda, B, ldb, C, ldc, 0, 0);
+        numa_tiled_sgemm(M, K, N, alpha, A, lda, B, ldb, beta, C, ldc, 0, 0);
         return;
     }
   #endif
@@ -441,7 +468,7 @@ void sgemm_nt(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int6
 #if defined(PT_USE_EML_BLAS)
   #if defined(PT_USE_NUMA)
     if (!g_numa_pool_disabled && M >= NUMA_GEMM_THRESHOLD) {
-        numa_tiled_sgemm(M, K, N, A, lda, B, ldb, C, ldc, 0, 1);
+        numa_tiled_sgemm(M, K, N, alpha, A, lda, B, ldb, beta, C, ldc, 0, 1);
         return;
     }
   #endif
@@ -837,7 +864,7 @@ void sgemm_tn(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int6
 #if defined(PT_USE_EML_BLAS)
   #if defined(PT_USE_NUMA)
     if (!g_numa_pool_disabled && K >= NUMA_GEMM_THRESHOLD) {
-        numa_tiled_sgemm(K, M, N, A, lda, B, ldb, C, ldc, 1, 0);
+        numa_tiled_sgemm(K, M, N, alpha, A, lda, B, ldb, beta, C, ldc, 1, 0);
         return;
     }
   #endif
