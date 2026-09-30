@@ -4,15 +4,22 @@
 исходников. README/docs должны ссылаться на эти числа, не хардкодить их.
 CI-гейт: `python scripts/gen_stats.py --check`.
 
-HEAD: `34c3265`
+Это **статические счётчики исходного кода**, а не число работающих или
+проверенных возможностей: класс `*Backward` не означает проверенную производную,
+определение `__global__` — рабочее ядро, макрос `TEST` — выполненный тест.
+Число реально выполненных тестов даёт только `ctest` (CI: `.github/workflows/ci.yml`).
 
-| Метрика | Значение |
-|---------|---------:|
-| Backward functions | 119 |
-| CUDA kernels (`__global__`) | 151 |
-| Optimizers | 15 |
-| LR schedulers | 16 |
-| Tests (`TEST`/`TEST_F`) | 833 |
-| Строк C++/headers | 161,190 |
-| Строк CUDA | 7,951 |
-| Строк Python | 17,497 |
+HEAD: `f140312`
+
+| Метрика | Значение | Что считается |
+|---------|---------:|---------------|
+| Backward functions | 119 | классы/структуры `*Backward` в `torch/csrc/autograd/functions/` |
+| CUDA kernels | 173 | определения `__global__` в `aten/src/ATen/cuda/*.cu` |
+| Optimizers | 16 | классы `: public Optimizer` в `torch/optim/` |
+| LR schedulers | 16 | классы `*LR`/`*Scheduler`/... в `torch/optim/lr_scheduler.h` |
+| Test macros (gtest) | 654 | `TEST`/`TEST_F`/`TEST_P`/`TYPED_TEST` в `test/`, `tests/` (с `<gtest/gtest.h>`), включая не собираемые по умолчанию |
+| Standalone test programs | 19 | тест-программы со своим `main()` без gtest в `test/`, `tests/` |
+| Строк C++/headers (всё) | 161,680 | все tracked `.cpp/.h/.hpp`, включая тесты и примеры |
+| Строк C++/headers (ядро) | 112,937 | только `c10/`, `aten/`, `torch/` |
+| Строк CUDA | 8,705 | все tracked `.cu/.cuh` |
+| Строк Python | 17,952 | все tracked `.py` |

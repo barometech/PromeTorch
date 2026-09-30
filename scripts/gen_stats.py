@@ -71,10 +71,17 @@ def count_cuda_kernels():
 
 
 def count_optimizers():
-    """Уникальные оптимизаторы в torch/optim/ (исключая utility-файлы)."""
-    d = REPO / "torch" / "optim"
-    util = {"optim", "optimizer", "lr_scheduler", "ema"}
-    return sum(1 for p in d.glob("*.h") if p.stem not in util)
+    """Классы-оптимизаторы: `class X : public Optimizer` в torch/optim/*.h
+    (git-tracked). Раньше считались ФАЙЛЫ (15), хотя adam.h содержит и Adam, и
+    AdamW — классов 16 (аудит A01, R12)."""
+    sub = "torch/optim/"
+    pat = re.compile(r"^\s*class\s+([A-Za-z_]\w*)\s*(?:final\s*)?:\s*public\s+"
+                     r"(?:torch::optim::)?Optimizer\b", re.M)
+    names = set()
+    for p in _iter_files({".h"}):
+        if p.relative_to(REPO).as_posix().startswith(sub):
+            names.update(pat.findall(p.read_text(encoding="utf-8", errors="replace")))
+    return len(names)
 
 
 def count_lr_schedulers():
@@ -89,34 +96,59 @@ def count_lr_schedulers():
 
 
 def count_tests():
-    """TEST(...) макросы + gtest TEST_F во всех test-файлах."""
-    n = 0
+    """Статические счётчики тестового кода (НЕ число выполненных тестов).
+
+    gtest_macros       — вызовы TEST/TEST_F/TEST_P/TYPED_TEST(_P) в исходниках,
+                         подключающих <gtest/gtest.h>, под test/ и tests/;
+    standalone_programs — самостоятельные тест-программы (свой main(), без gtest)
+                         под test/ и tests/.
+    Раньше метрика `tests` (833) суммировала подстроку "TEST(" во всех .cpp с
+    "test" в пути — вместе с самодельными макросами `#define TEST(name)` в
+    standalone-программах, файлами, которые не собирает ни одна цель, и
+    backend-only сьютами. Это число макросов, а не выполненных кейсов:
+    выполненные/прошедшие — только из ctest (см. .github/workflows/ci.yml)
+    (аудит A01, R12)."""
+    gtest_pat = re.compile(r"^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(", re.M)
+    gtest_macros = 0
+    standalone = 0
     for p in _iter_files({".cpp", ".cc"}):
         rel = p.relative_to(REPO).as_posix()
-        if "test" not in rel.lower():
+        if not rel.startswith(("test/", "tests/")):
             continue
         txt = p.read_text(encoding="utf-8", errors="replace")
-        n += len(re.findall(r"\bTEST(?:_F)?\s*\(", txt))
-    return n
+        if "<gtest/gtest.h>" in txt:
+            gtest_macros += len(gtest_pat.findall(txt))
+        elif re.search(r"\bint\s+main\s*\(", txt):
+            standalone += 1
+    return {"gtest_macros": gtest_macros, "standalone_programs": standalone}
 
 
 def count_lines():
-    """Строки кода по категориям через wc-эквивалент (чистый Python)."""
+    """Строки кода по категориям через wc-эквивалент (чистый Python).
+    cpp_h/cuda/python — ВСЕ git-tracked файлы (включая тесты, примеры, бенчмарки,
+    экспериментальные каталоги); cpp_h_core — только ядро c10/, aten/, torch/."""
     cats = {"cpp_h": {".cpp", ".h", ".hpp"}, "cuda": {".cu", ".cuh"},
             "python": {".py"}}
+    core_prefixes = ("c10/", "aten/", "torch/")
     out = {}
     for name, exts in cats.items():
         total = 0
+        core = 0
         for p in _iter_files(exts):
             try:
                 # Чистый счёт \n-байтов (как wc -l): CRLF/LF дают одинаковое
                 # число \n, а вот `sum(1 for _ in open)` добавлял финальную
                 # строку без \n по-разному на Windows-checkout vs чистом Linux
                 # (git трогает финальный перевод) → STATS drift между dev и CI.
-                total += p.read_bytes().count(b"\n")
+                n = p.read_bytes().count(b"\n")
             except OSError:
-                pass
+                continue
+            total += n
+            if p.relative_to(REPO).as_posix().startswith(core_prefixes):
+                core += n
         out[name] = total
+        if name == "cpp_h":
+            out["cpp_h_core"] = core
     return out
 
 
@@ -131,14 +163,17 @@ def git_short_head():
 
 def collect():
     lines = count_lines()
+    tests = count_tests()
     return {
         "head": git_short_head(),
         "backward_functions": count_backward_functions(),
         "cuda_kernels": count_cuda_kernels(),
         "optimizers": count_optimizers(),
         "lr_schedulers": count_lr_schedulers(),
-        "tests": count_tests(),
+        "test_gtest_macros": tests["gtest_macros"],
+        "test_standalone_programs": tests["standalone_programs"],
         "lines_cpp_h": lines["cpp_h"],
+        "lines_cpp_h_core": lines["cpp_h_core"],
         "lines_cuda": lines["cuda"],
         "lines_python": lines["python"],
     }
@@ -151,18 +186,25 @@ def render_md(s):
 исходников. README/docs должны ссылаться на эти числа, не хардкодить их.
 CI-гейт: `python scripts/gen_stats.py --check`.
 
+Это **статические счётчики исходного кода**, а не число работающих или
+проверенных возможностей: класс `*Backward` не означает проверенную производную,
+определение `__global__` — рабочее ядро, макрос `TEST` — выполненный тест.
+Число реально выполненных тестов даёт только `ctest` (CI: `.github/workflows/ci.yml`).
+
 HEAD: `{s['head']}`
 
-| Метрика | Значение |
-|---------|---------:|
-| Backward functions | {s['backward_functions']} |
-| CUDA kernels (`__global__`) | {s['cuda_kernels']} |
-| Optimizers | {s['optimizers']} |
-| LR schedulers | {s['lr_schedulers']} |
-| Tests (`TEST`/`TEST_F`) | {s['tests']} |
-| Строк C++/headers | {s['lines_cpp_h']:,} |
-| Строк CUDA | {s['lines_cuda']:,} |
-| Строк Python | {s['lines_python']:,} |
+| Метрика | Значение | Что считается |
+|---------|---------:|---------------|
+| Backward functions | {s['backward_functions']} | классы/структуры `*Backward` в `torch/csrc/autograd/functions/` |
+| CUDA kernels | {s['cuda_kernels']} | определения `__global__` в `aten/src/ATen/cuda/*.cu` |
+| Optimizers | {s['optimizers']} | классы `: public Optimizer` в `torch/optim/` |
+| LR schedulers | {s['lr_schedulers']} | классы `*LR`/`*Scheduler`/... в `torch/optim/lr_scheduler.h` |
+| Test macros (gtest) | {s['test_gtest_macros']} | `TEST`/`TEST_F`/`TEST_P`/`TYPED_TEST` в `test/`, `tests/` (с `<gtest/gtest.h>`), включая не собираемые по умолчанию |
+| Standalone test programs | {s['test_standalone_programs']} | тест-программы со своим `main()` без gtest в `test/`, `tests/` |
+| Строк C++/headers (всё) | {s['lines_cpp_h']:,} | все tracked `.cpp/.h/.hpp`, включая тесты и примеры |
+| Строк C++/headers (ядро) | {s['lines_cpp_h_core']:,} | только `c10/`, `aten/`, `torch/` |
+| Строк CUDA | {s['lines_cuda']:,} | все tracked `.cu/.cuh` |
+| Строк Python | {s['lines_python']:,} | все tracked `.py` |
 """
 
 

@@ -99,6 +99,8 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
+    - name: Verify version strings are consistent
+      run: python scripts/check_versions.py
     - name: Verify STATS.md/json up to date
       run: python scripts/gen_stats.py --check
 
