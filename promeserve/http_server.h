@@ -98,6 +98,10 @@ struct HttpResponse {
     std::string body;
     std::map<std::string, std::string> headers;
     bool streaming = false;
+    // SECURITY (A14): для исполняющих/мутирующих маршрутов (tool exec) не
+    // выставляем `Access-Control-Allow-Origin: *`, чтобы cross-origin страница
+    // не могла читать результат. Обычные Ollama-маршруты остаются CORS-открытыми.
+    bool suppress_cors = false;
 
     void set_json(const std::string& json_body) {
         body = json_body;
@@ -679,6 +683,10 @@ private:
     }
 
     void add_cors_headers(HttpResponse& resp) {
+        // SECURITY (A14): исполняющие маршруты помечают suppress_cors — им НЕ
+        // отдаём wildcard ACAO (иначе браузерная страница читает результат
+        // tool-исполнения). Same-origin Web UI и CLI работают без ACAO.
+        if (resp.suppress_cors) return;
         resp.headers["Access-Control-Allow-Origin"] = "*";
         resp.headers["Access-Control-Allow-Methods"] = "POST, GET, OPTIONS";
         resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
