@@ -22,9 +22,42 @@ namespace native {
 // Reduction Operations
 // ============================================================================
 
+// A02: PyTorch accumulates integral reductions (sum/prod/cumsum/cumprod) in int64 and
+// returns Int64. Accumulating in the input dtype overflowed silently (300 ones in uint8 summed
+// to 44; int32 sums past 2^31 were signed-overflow UB). Unsigned arithmetic gives the same
+// two's-complement wrap as PyTorch for int64 overflow without UB.
+namespace detail {
+inline c10::ScalarType reduction_out_dtype(c10::ScalarType in) {
+    return c10::isIntegralType(in, /*include_bool=*/false) ? c10::ScalarType::Long : in;
+}
+inline int64_t wrap_add(int64_t a, int64_t b) {
+    return static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
+}
+inline int64_t wrap_mul(int64_t a, int64_t b) {
+    return static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
+}
+
+// A02: NaN-aware ordering for sort/argsort/topk. Plain `<`/`>` is not a strict weak ordering
+// when NaN is present, which makes std::sort / std::partial_sort undefined behaviour
+// (libstdc++'s unguarded insertion step may walk outside the range; at best the order is
+// arbitrary). PyTorch orders NaN as the largest value: last when ascending, first when
+// descending.
+template <typename T>
+inline bool sort_less(T a, T b) {
+    if constexpr (std::is_floating_point<T>::value) {
+        if (std::isnan(a)) return false;
+        if (std::isnan(b)) return true;
+    }
+    return a < b;
+}
+template <typename T>
+inline bool sort_greater(T a, T b) { return sort_less(b, a); }
+} // namespace detail
+
 // Sum all elements
 inline Tensor sum(const Tensor& self) {
-    Tensor result = zeros({}, TensorOptions().dtype(self.dtype()).device(self.device()));
+    Tensor result = zeros({}, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
+                                  .device(self.device()));
 
     // Fast path for contiguous float — delegate to hot_loops.cpp
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
@@ -36,11 +69,17 @@ inline Tensor sum(const Tensor& self) {
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "sum", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        scalar_t total = 0;
         int64_t n = contiguous_self.numel();
 
-        for (int64_t i = 0; i < n; ++i) total += data[i];
-        result.mutable_data_ptr<scalar_t>()[0] = total;
+        if constexpr (std::is_integral<scalar_t>::value) {
+            int64_t total = 0;
+            for (int64_t i = 0; i < n; ++i) total = detail::wrap_add(total, static_cast<int64_t>(data[i]));
+            result.mutable_data_ptr<int64_t>()[0] = total;
+        } else {
+            scalar_t total = 0;
+            for (int64_t i = 0; i < n; ++i) total += data[i];
+            result.mutable_data_ptr<scalar_t>()[0] = total;
+        }
     });
 
     return result;
@@ -62,7 +101,8 @@ inline Tensor sum(const Tensor& self, int64_t dim, bool keepdim = false) {
     }
 
     Tensor input = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = zeros(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
+    Tensor result = zeros(result_shape, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
+                                             .device(self.device()));
 
     int64_t outer_size = 1;
     for (int64_t i = 0; i < dim; ++i) outer_size *= input.size(i);
@@ -79,15 +119,19 @@ inline Tensor sum(const Tensor& self, int64_t dim, bool keepdim = false) {
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "sum_dim", [&] {
         const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t total_work = outer_size * inner_size;
+        // A02: integral inputs accumulate/return int64 (see detail::reduction_out_dtype).
+        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
+        acc_t* out = result.mutable_data_ptr<acc_t>();
 
         for (int64_t idx = 0; idx < total_work; ++idx) {
             int64_t outer = idx / inner_size;
             int64_t inner = idx % inner_size;
-            scalar_t sum_val = 0;
+            acc_t sum_val = 0;
             for (int64_t r = 0; r < reduce_size; ++r) {
-                sum_val += in[(outer * reduce_size + r) * inner_size + inner];
+                const acc_t v = static_cast<acc_t>(in[(outer * reduce_size + r) * inner_size + inner]);
+                if constexpr (std::is_integral<scalar_t>::value) sum_val = detail::wrap_add(sum_val, v);
+                else sum_val += v;
             }
             out[outer * inner_size + inner] = sum_val;
         }
@@ -128,18 +172,26 @@ inline Tensor mean(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // Product all elements
 inline Tensor prod(const Tensor& self) {
-    Tensor result = ones({}, TensorOptions().dtype(self.dtype()).device(self.device()));
+    Tensor result = ones({}, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
+                                 .device(self.device()));
 
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "prod", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        scalar_t total = 1;
         int64_t n = contiguous_self.numel();
 
-        for (int64_t i = 0; i < n; ++i) {
-            total *= data[i];
+        if constexpr (std::is_integral<scalar_t>::value) {
+            // A02: integral product accumulates/returns int64 (5^4 in int8 used to wrap to 113).
+            int64_t total = 1;
+            for (int64_t i = 0; i < n; ++i) total = detail::wrap_mul(total, static_cast<int64_t>(data[i]));
+            result.mutable_data_ptr<int64_t>()[0] = total;
+        } else {
+            scalar_t total = 1;
+            for (int64_t i = 0; i < n; ++i) {
+                total *= data[i];
+            }
+            result.mutable_data_ptr<scalar_t>()[0] = total;
         }
-        result.mutable_data_ptr<scalar_t>()[0] = total;
     });
 
     return result;
@@ -185,11 +237,20 @@ inline std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keep
         }
     }
 
+    // A02: PyTorch semantics — an empty reduction dim is an error (the kernel read in[first_idx]
+    // from the empty dim: out-of-bounds/null read); an empty *other* dim yields an empty result.
+    PT_CHECK_MSG(self.size(dim) > 0,
+        "max(): Expected reduction dim ", dim, " to have non-zero size.");
+    // A02: the kernel indexes the buffer as a contiguous [outer, reduce, inner] block; a view
+    // (transpose/select/expand) was read with the wrong layout — silently wrong values, and
+    // reads past the storage for an expanded tensor. Reduce over a contiguous copy.
+    const Tensor input = self.is_contiguous() ? self : self.contiguous();
+
     Tensor values = empty(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
     Tensor indices = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "max_dim", [&] {
-        const scalar_t* in = self.data_ptr<scalar_t>();
+        const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out_vals = values.mutable_data_ptr<scalar_t>();
         int64_t* out_idx = indices.mutable_data_ptr<int64_t>();
 
@@ -271,11 +332,16 @@ inline std::tuple<Tensor, Tensor> min(const Tensor& self, int64_t dim, bool keep
         }
     }
 
+    // A02: see max(dim) — empty reduction dim is an error; reduce over a contiguous copy.
+    PT_CHECK_MSG(self.size(dim) > 0,
+        "min(): Expected reduction dim ", dim, " to have non-zero size.");
+    const Tensor input = self.is_contiguous() ? self : self.contiguous();
+
     Tensor values = empty(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
     Tensor indices = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "min_dim", [&] {
-        const scalar_t* in = self.data_ptr<scalar_t>();
+        const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out_vals = values.mutable_data_ptr<scalar_t>();
         int64_t* out_idx = indices.mutable_data_ptr<int64_t>();
 
@@ -371,10 +437,16 @@ inline Tensor argmin(const Tensor& self) {
 
 // Argmax along dimension
 inline Tensor argmax(const Tensor& self, int64_t dim, bool keepdim = false) {
-    PT_CHECK(self.numel() > 0);
     int64_t ndim = self.dim();
     PT_CHECK(dim >= -ndim && dim < ndim);
     if (dim < 0) dim += ndim;
+    // A02: PyTorch semantics — only an empty *reduction* dim is an error ([0,3].argmax(1) is a
+    // valid empty result; numel>0 used to reject it). The kernel below indexes a contiguous
+    // [outer, reduce, inner] block, so a view was read with the wrong layout (silently wrong,
+    // e.g. logits.select(1,-1).argmax(-1) for batch>1; past the storage for expanded tensors).
+    PT_CHECK_MSG(self.size(dim) > 0,
+        "argmax(): Expected reduction dim ", dim, " to have non-zero size.");
+    const Tensor input = self.is_contiguous() ? self : self.contiguous();
 
     // Get output shape
     std::vector<int64_t> out_shape;
@@ -395,7 +467,7 @@ inline Tensor argmax(const Tensor& self, int64_t dim, bool keepdim = false) {
     for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "argmax_dim", [&] {
-        const scalar_t* data = self.data_ptr<scalar_t>();
+        const scalar_t* data = input.data_ptr<scalar_t>();
         int64_t* out_data = result.mutable_data_ptr<int64_t>();
         int64_t total_work = outer_size * inner_size;
 
@@ -421,10 +493,13 @@ inline Tensor argmax(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // Argmin along dimension
 inline Tensor argmin(const Tensor& self, int64_t dim, bool keepdim = false) {
-    PT_CHECK(self.numel() > 0);
     int64_t ndim = self.dim();
     PT_CHECK(dim >= -ndim && dim < ndim);
     if (dim < 0) dim += ndim;
+    // A02: see argmax(dim).
+    PT_CHECK_MSG(self.size(dim) > 0,
+        "argmin(): Expected reduction dim ", dim, " to have non-zero size.");
+    const Tensor input = self.is_contiguous() ? self : self.contiguous();
 
     // Get output shape
     std::vector<int64_t> out_shape;
@@ -445,7 +520,7 @@ inline Tensor argmin(const Tensor& self, int64_t dim, bool keepdim = false) {
     for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "argmin_dim", [&] {
-        const scalar_t* data = self.data_ptr<scalar_t>();
+        const scalar_t* data = input.data_ptr<scalar_t>();
         int64_t* out_data = result.mutable_data_ptr<int64_t>();
         int64_t total_work = outer_size * inner_size;
 
@@ -470,8 +545,20 @@ inline Tensor argmin(const Tensor& self, int64_t dim, bool keepdim = false) {
 }
 
 // Variance
-inline Tensor var(const Tensor& self, bool unbiased = true) {
+inline Tensor var(const Tensor& self_in, bool unbiased = true) {
+    // A02: the generic path read self linearly (wrong for views, past the storage for
+    // expanded tensors); reduce over a contiguous copy.
+    const Tensor self = self_in.is_contiguous() ? self_in : self_in.contiguous();
     Tensor m = mean(self);
+    // A02: PyTorch returns NaN when the degrees of freedom are <= 0 (empty input, or a single
+    // element with unbiased=true); an empty input used to give -0.0.
+    const int64_t dof = unbiased ? self.numel() - 1 : self.numel();
+    if (dof <= 0) {
+        PT_DISPATCH_FLOATING_TYPES(self.dtype(), "var_nan", [&] {
+            m.mutable_data_ptr<scalar_t>()[0] = std::numeric_limits<scalar_t>::quiet_NaN();
+        });
+        return m;
+    }
 
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
         const float* data = self.data_ptr<float>();
@@ -523,7 +610,10 @@ inline Tensor std(const Tensor& self, bool unbiased = true) {
 }
 
 // Norm
-inline Tensor norm(const Tensor& self, Scalar p = 2) {
+inline Tensor norm(const Tensor& self_in, Scalar p = 2) {
+    // A02: the generic path read self linearly (wrong for views, past the storage for
+    // expanded tensors); reduce over a contiguous copy.
+    const Tensor self = self_in.is_contiguous() ? self_in : self_in.contiguous();
     double p_val = p.toDouble();
     Tensor result = zeros({}, TensorOptions().dtype(self.dtype()).device(self.device()));
 
@@ -565,6 +655,18 @@ inline Tensor norm(const Tensor& self, Scalar p = 2) {
                 sum += std::abs(static_cast<double>(data[i]));
             }
             result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(sum);
+        } else if (p_val == 0.0) {
+            // A02: the "L0 norm" is the number of non-zero elements (PyTorch); the general
+            // Lp branch computed pow(n, 1/0) = inf.
+            for (int64_t i = 0; i < n; ++i) sum += (static_cast<double>(data[i]) != 0.0) ? 1.0 : 0.0;
+            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(sum);
+        } else if (std::isinf(p_val) && p_val < 0) {
+            // A02: -inf norm is min |x| (was computed as max |x|).
+            double min_val = std::numeric_limits<double>::infinity();
+            for (int64_t i = 0; i < n; ++i) {
+                min_val = std::min(min_val, std::abs(static_cast<double>(data[i])));
+            }
+            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(min_val);
         } else if (std::isinf(p_val)) {
             // L-infinity norm
             double max_val = 0;
@@ -614,18 +716,23 @@ inline Tensor norm(const Tensor& self, Scalar p, int64_t dim, bool keepdim = fal
         for (int64_t i = 0; i < dim; ++i) outer *= cont.size(i);
         for (int64_t i = dim + 1; i < ndim; ++i) inner *= cont.size(i);
 
+        // A02: p == 0 counts non-zeros and p == -inf takes min |x| (PyTorch); previously
+        // p == 0 produced inf and -inf was computed as the max.
+        const bool neg_inf = std::isinf(p_val) && p_val < 0;
         for (int64_t o = 0; o < outer; ++o) {
             for (int64_t in = 0; in < inner; ++in) {
-                double acc = 0;
+                double acc = neg_inf ? std::numeric_limits<double>::infinity() : 0.0;
                 for (int64_t d = 0; d < dim_size; ++d) {
                     double val = std::abs(static_cast<double>(data[(o * dim_size + d) * inner + in]));
                     if (p_val == 2.0) acc += val * val;
                     else if (p_val == 1.0) acc += val;
+                    else if (p_val == 0.0) acc += (val != 0.0) ? 1.0 : 0.0;
+                    else if (neg_inf) acc = std::min(acc, val);
                     else if (std::isinf(p_val)) acc = std::max(acc, val);
                     else acc += std::pow(val, p_val);
                 }
                 if (p_val == 2.0) acc = std::sqrt(acc);
-                else if (p_val != 1.0 && !std::isinf(p_val)) acc = std::pow(acc, 1.0 / p_val);
+                else if (p_val != 1.0 && p_val != 0.0 && !std::isinf(p_val)) acc = std::pow(acc, 1.0 / p_val);
                 out[o * inner + in] = static_cast<scalar_t>(acc);
             }
         }
@@ -644,7 +751,9 @@ inline Tensor var(const Tensor& self, int64_t dim, bool unbiased = true, bool ke
     Tensor s = sum(sq, dim, keepdim);
     int64_t actual_dim = dim < 0 ? dim + self.dim() : dim;
     double divisor = unbiased ? (double)(self.size(actual_dim) - 1) : (double)self.size(actual_dim);
-    if (divisor <= 0) divisor = 1.0;
+    // A02: PyTorch returns NaN when the degrees of freedom are <= 0; the old code clamped the
+    // divisor to 1 and returned 0 (e.g. var over a size-1 dim with unbiased=true).
+    const bool dof_nonpositive = divisor <= 0;
     // Divide by divisor
     Tensor result = zeros(s.sizes(), TensorOptions().dtype(s.dtype()).device(s.device()));
     PT_DISPATCH_FLOATING_TYPES(s.dtype(), "var_dim_div", [&] {
@@ -653,7 +762,8 @@ inline Tensor var(const Tensor& self, int64_t dim, bool unbiased = true, bool ke
         int64_t nn = s.numel();
 
         for (int64_t i = 0; i < nn; ++i) {
-            dst[i] = src[i] / static_cast<scalar_t>(divisor);
+            dst[i] = dof_nonpositive ? std::numeric_limits<scalar_t>::quiet_NaN()
+                                     : src[i] / static_cast<scalar_t>(divisor);
         }
     });
     return result;
@@ -675,19 +785,25 @@ inline Tensor prod(const Tensor& self, int64_t dim, bool keepdim = false) {
     }
     if (out_shape.empty()) out_shape.push_back(1);
     Tensor cont = self.contiguous();
-    Tensor result = ones(out_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
-    PT_DISPATCH_FLOATING_TYPES(self.dtype(), "prod_dim", [&] {
+    // A02: integral inputs are supported and accumulate/return Int64 like PyTorch (previously
+    // prod(dim) rejected every integral dtype).
+    Tensor result = ones(out_shape, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
+                                        .device(self.device()));
+    PT_DISPATCH_ALL_TYPES(self.dtype(), "prod_dim", [&] {
+        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
         const scalar_t* data = cont.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
+        acc_t* out = result.mutable_data_ptr<acc_t>();
         int64_t dim_size = cont.size(dim);
         int64_t outer = 1, inner = 1;
         for (int64_t i = 0; i < dim; ++i) outer *= cont.size(i);
         for (int64_t i = dim + 1; i < ndim; ++i) inner *= cont.size(i);
         for (int64_t o = 0; o < outer; ++o) {
             for (int64_t in = 0; in < inner; ++in) {
-                scalar_t acc = 1;
+                acc_t acc = 1;
                 for (int64_t d = 0; d < dim_size; ++d) {
-                    acc *= data[(o * dim_size + d) * inner + in];
+                    const acc_t v = static_cast<acc_t>(data[(o * dim_size + d) * inner + in]);
+                    if constexpr (std::is_integral<scalar_t>::value) acc = detail::wrap_mul(acc, v);
+                    else acc *= v;
                 }
                 out[o * inner + in] = acc;
             }
@@ -770,11 +886,11 @@ inline std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, boo
                 int64_t base = outer * sort_size * inner_size + inner;
                 if (descending) {
                     std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
-                        return vals[base + a * inner_size] > vals[base + b * inner_size];
+                        return detail::sort_greater(vals[base + a * inner_size], vals[base + b * inner_size]);
                     });
                 } else {
                     std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
-                        return vals[base + a * inner_size] < vals[base + b * inner_size];
+                        return detail::sort_less(vals[base + a * inner_size], vals[base + b * inner_size]);
                     });
                 }
 
@@ -838,24 +954,24 @@ inline std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_t di
                 if (largest) {
                     std::partial_sort(perm.begin(), perm.begin() + k, perm.end(),
                         [&](int64_t a, int64_t b) {
-                            return in[in_base + a * inner_size] > in[in_base + b * inner_size];
+                            return detail::sort_greater(in[in_base + a * inner_size], in[in_base + b * inner_size]);
                         });
                 } else {
                     std::partial_sort(perm.begin(), perm.begin() + k, perm.end(),
                         [&](int64_t a, int64_t b) {
-                            return in[in_base + a * inner_size] < in[in_base + b * inner_size];
+                            return detail::sort_less(in[in_base + a * inner_size], in[in_base + b * inner_size]);
                         });
                 }
 
                 if (sorted && largest) {
                     std::sort(perm.begin(), perm.begin() + k,
                         [&](int64_t a, int64_t b) {
-                            return in[in_base + a * inner_size] > in[in_base + b * inner_size];
+                            return detail::sort_greater(in[in_base + a * inner_size], in[in_base + b * inner_size]);
                         });
                 } else if (sorted && !largest) {
                     std::sort(perm.begin(), perm.begin() + k,
                         [&](int64_t a, int64_t b) {
-                            return in[in_base + a * inner_size] < in[in_base + b * inner_size];
+                            return detail::sort_less(in[in_base + a * inner_size], in[in_base + b * inner_size]);
                         });
                 }
 
@@ -878,11 +994,14 @@ inline Tensor cumsum(const Tensor& self, int64_t dim) {
     PT_CHECK(dim >= 0 && dim < ndim);
 
     Tensor input = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = empty_like(input);
+    // A02: integral inputs accumulate/return Int64 (PyTorch); cumsum of uint8 wrapped at 256.
+    Tensor result = empty(input.sizes(), TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
+                                             .device(self.device()));
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "cumsum", [&] {
+        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
         const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
+        acc_t* out = result.mutable_data_ptr<acc_t>();
 
         int64_t outer_size = 1;
         for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
@@ -892,10 +1011,13 @@ inline Tensor cumsum(const Tensor& self, int64_t dim) {
 
         for (int64_t outer = 0; outer < outer_size; ++outer) {
             for (int64_t inner = 0; inner < inner_size; ++inner) {
-                scalar_t running = 0;
+                acc_t running = 0;
                 for (int64_t r = 0; r < dim_size; ++r) {
                     int64_t idx = (outer * dim_size + r) * inner_size + inner;
-                    running += in[idx];
+                    if constexpr (std::is_integral<scalar_t>::value)
+                        running = detail::wrap_add(running, static_cast<int64_t>(in[idx]));
+                    else
+                        running += in[idx];
                     out[idx] = running;
                 }
             }
@@ -941,6 +1063,13 @@ inline Tensor logsumexp(const Tensor& self, int64_t dim, bool keepdim = false) {
             int64_t outer = idx / inner_size;
             int64_t inner = idx % inner_size;
 
+            // A02: an empty reduction is log(0) = -inf (PyTorch); element 0 of the empty dim
+            // used to be read (out-of-bounds / null read).
+            if (reduce_size == 0) {
+                out[outer * inner_size + inner] = -std::numeric_limits<scalar_t>::infinity();
+                continue;
+            }
+
             // max(x) for stability
             scalar_t max_val = in[(outer * reduce_size + 0) * inner_size + inner];
             for (int64_t r = 1; r < reduce_size; ++r) {
@@ -976,6 +1105,11 @@ inline Tensor logsumexp(const Tensor& self) {
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "logsumexp_all", [&] {
         const scalar_t* d = flat.data_ptr<scalar_t>();
         int64_t n = flat.numel();
+        // A02: empty input -> -inf (PyTorch); d[0] of an empty tensor was a null read.
+        if (n == 0) {
+            result.mutable_data_ptr<scalar_t>()[0] = -std::numeric_limits<scalar_t>::infinity();
+            return;
+        }
         scalar_t max_val = d[0];
         for (int64_t i = 1; i < n; ++i) if (d[i] > max_val) max_val = d[i];
         if (!std::isfinite(max_val)) {
@@ -999,11 +1133,14 @@ inline Tensor cumprod(const Tensor& self, int64_t dim) {
     PT_CHECK(dim >= 0 && dim < ndim);
 
     Tensor input = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = empty_like(input);
+    // A02: integral inputs accumulate/return Int64 (PyTorch; int32 cumprod overflowed).
+    Tensor result = empty(input.sizes(), TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
+                                             .device(self.device()));
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "cumprod", [&] {
+        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
         const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
+        acc_t* out = result.mutable_data_ptr<acc_t>();
 
         int64_t outer_size = 1;
         for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
@@ -1013,10 +1150,13 @@ inline Tensor cumprod(const Tensor& self, int64_t dim) {
 
         for (int64_t outer = 0; outer < outer_size; ++outer) {
             for (int64_t inner = 0; inner < inner_size; ++inner) {
-                scalar_t running = 1;
+                acc_t running = 1;
                 for (int64_t r = 0; r < dim_size; ++r) {
                     int64_t idx = (outer * dim_size + r) * inner_size + inner;
-                    running *= in[idx];
+                    if constexpr (std::is_integral<scalar_t>::value)
+                        running = detail::wrap_mul(running, static_cast<int64_t>(in[idx]));
+                    else
+                        running *= in[idx];
                     out[idx] = running;
                 }
             }
