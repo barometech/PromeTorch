@@ -1566,14 +1566,20 @@ inline Tensor Tensor::to(c10::ScalarType dtype) const {
 
     Tensor result = empty(sizes(), TensorOptions().dtype(dtype).device(device()));
 
+    // A02 fix: the conversion loop reads src[i] linearly, so a non-contiguous source
+    // (transpose/slice/expand view) was read in physical order and produced transposed
+    // /garbage values. Materialize a contiguous source first so element i of the row-major
+    // result corresponds to element i of the (row-major) source.
+    const Tensor src_c = is_contiguous() ? *this : this->contiguous();
+
     // Copy with type conversion
-    PT_DISPATCH_ALL_TYPES(this->dtype(), "to_src", [&] {
+    PT_DISPATCH_ALL_TYPES(src_c.dtype(), "to_src", [&] {
         using src_t = scalar_t;
         PT_DISPATCH_ALL_TYPES(dtype, "to_dst", [&] {
             using dst_t = scalar_t;
-            const src_t* src = data_ptr<src_t>();
+            const src_t* src = src_c.data_ptr<src_t>();
             dst_t* dst = result.mutable_data_ptr<dst_t>();
-            int64_t n = numel();
+            int64_t n = src_c.numel();
             for (int64_t i = 0; i < n; ++i) {
                 dst[i] = static_cast<dst_t>(src[i]);
             }
