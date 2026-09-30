@@ -131,6 +131,19 @@ class Module:
         # Regular attribute
         object.__setattr__(self, name, value)
 
+    def __getattr__(self, name):
+        # Only called when normal lookup fails. torch exposes every registered
+        # parameter as an attribute; the wrappers of C++ modules defined only
+        # some of them by hand, so e.g. LayerNorm.weight / Conv2d.bias raised
+        # AttributeError (audit PT-AUDIT-A07-027).
+        if not name.startswith('_'):
+            cpp = self.__dict__.get('_cpp')
+            if cpp is not None and hasattr(cpp, 'named_parameters'):
+                for pname, p in cpp.named_parameters():
+                    if pname == name:
+                        return p
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+
     def register_parameter(self, name, param):
         """Register a parameter with this module."""
         if param is not None and not isinstance(param, Parameter):
@@ -471,6 +484,12 @@ class Linear(Module):
                 "not stay synchronised between the two modules.", stacklevel=2)
         with _no_grad_ctx():
             dst.copy_(src if tuple(src.shape) == tuple(dst.shape) else src)
+
+    @property
+    def bias(self):
+        # torch: the bias Parameter, or None for Linear(..., bias=False)
+        # (the wrapper had no `bias` attribute at all, audit PT-AUDIT-A07-027)
+        return self._cpp.bias
 
     @property
     def in_features(self):

@@ -112,6 +112,16 @@ def test_nn_wrappers_state_dict_roundtrip():
             np.testing.assert_array_equal(a.numpy(), b.numpy())
 
 
+def test_wrapped_modules_expose_their_parameters_as_attributes():
+    lin = pt.nn.Linear(3, 2)
+    assert lin.bias is not None and lin.bias.numpy().shape == (2,)
+    assert pt.nn.Linear(3, 2, False).bias is None
+    ln = pt.nn.LayerNorm(4)
+    assert ln.weight.numpy().shape == (4,) and ln.bias.numpy().shape == (4,)
+    with pytest.raises(AttributeError):
+        lin.no_such_attribute
+
+
 def test_module_zero_grad_before_backward():
     class Wrap(pt.nn.Module):
         def __init__(self):
