@@ -112,6 +112,11 @@ struct QuantizationResult {
 inline QuantizationResult convert(PreparedModel& prepared) {
     QuantizationResult result;
 
+    // quantize_per_tensor / quantize_per_channel produce quint8 ([0, 255]); a
+    // QConfig with any other range would be clamped silently.
+    PT_CHECK_MSG(prepared.qconfig.quant_min == 0 && prepared.qconfig.quant_max == 255,
+                 "quantization::convert: only quint8 range [0, 255] is supported");
+
     auto params = prepared.model->parameters();
 
     for (size_t i = 0; i < params.size() && i < prepared.weight_observers.size(); ++i) {
@@ -121,9 +126,19 @@ inline QuantizationResult convert(PreparedModel& prepared) {
         // Quantize and dequantize in-place (fake quantization for now)
         if (params[i]->defined()) {
             Tensor& param_tensor = params[i]->data();
-            auto qt = quantize_per_tensor(param_tensor, scale, zero_point);
-            Tensor dequantized = qt.dequantize();
-            param_tensor.copy_(dequantized);
+            // A per-channel observer's calculate_qparams() only returns an averaged
+            // scale with zero_point 0 (a summary); quantizing with it per-tensor
+            // clamped every negative weight to 0. Use its per-channel qparams.
+            if (auto* pc = dynamic_cast<PerChannelMinMaxObserver*>(
+                    prepared.weight_observers[i].get())) {
+                auto sz = pc->calculate_per_channel_qparams();
+                auto qt = quantize_per_channel(param_tensor, sz.first, sz.second, pc->axis());
+                param_tensor.copy_(qt.dequantize());
+            } else {
+                auto qt = quantize_per_tensor(param_tensor, scale, zero_point);
+                Tensor dequantized = qt.dequantize();
+                param_tensor.copy_(dequantized);
+            }
         }
     }
 

@@ -85,6 +85,18 @@ struct QuantizedTensor {
     int64_t q_zero_point() const { return zero_point_; }
 };
 
+// Round-and-clamp onto the quint8 grid without integer overflow. The previous
+// static_cast<int32_t>(std::round(v)) wrapped for |v| >= 2^31, so large finite
+// values landed at the opposite end of the range (sign flip after dequant).
+// NaN keeps its previous mapping (0), which is also what PyTorch 2.6 produces.
+inline uint8_t quint8_round_saturate(double scaled, int64_t zero_point) {
+    double v = std::round(scaled) + static_cast<double>(zero_point);
+    if (std::isnan(v)) return 0;
+    if (v < 0.0) v = 0.0;
+    if (v > 255.0) v = 255.0;
+    return static_cast<uint8_t>(v);
+}
+
 // ============================================================================
 // quantize_per_tensor — quantize a float tensor to uint8
 // ============================================================================
@@ -99,8 +111,7 @@ inline QuantizedTensor quantize_per_tensor(const Tensor& self, double scale, int
     uint8_t* q_data = q.mutable_data_ptr<uint8_t>();
 
     for (int64_t i = 0; i < n; ++i) {
-        int32_t val = static_cast<int32_t>(std::round(f_data[i] / scale)) + static_cast<int32_t>(zero_point);
-        q_data[i] = static_cast<uint8_t>(std::max(0, std::min(255, val)));
+        q_data[i] = quint8_round_saturate(f_data[i] / scale, zero_point);
     }
 
     return QuantizedTensor(q, scale, zero_point, input.sizes().vec(), input.dtype());
@@ -126,8 +137,12 @@ inline QuantizedTensor quantize_per_channel(const Tensor& self, const Tensor& sc
 
     const float* f_data = input.data_ptr<float>();
     uint8_t* q_data = q.mutable_data_ptr<uint8_t>();
-    const float* sc = scales.contiguous().data_ptr<float>();
-    const int64_t* zp = zero_points.contiguous().data_ptr<int64_t>();
+    // Keep the contiguous copies alive for the whole loop: taking data_ptr() of a
+    // temporary .contiguous() left a dangling pointer for non-contiguous inputs.
+    const Tensor scales_c = scales.contiguous();
+    const Tensor zps_c = zero_points.contiguous();
+    const float* sc = scales_c.data_ptr<float>();
+    const int64_t* zp = zps_c.data_ptr<int64_t>();
 
     int64_t axis_stride = 1;
     for (int64_t d = ndim - 1; d > axis; --d) {
@@ -136,8 +151,7 @@ inline QuantizedTensor quantize_per_channel(const Tensor& self, const Tensor& sc
 
     for (int64_t i = 0; i < n; ++i) {
         int64_t channel = (i / axis_stride) % axis_size;
-        int32_t val = static_cast<int32_t>(std::round(f_data[i] / sc[channel])) + static_cast<int32_t>(zp[channel]);
-        q_data[i] = static_cast<uint8_t>(std::max(0, std::min(255, val)));
+        q_data[i] = quint8_round_saturate(f_data[i] / sc[channel], zp[channel]);
     }
 
     return QuantizedTensor(q, scales.clone(), zero_points.clone(), axis,

@@ -54,9 +54,16 @@ inline Tensor fake_quantize_qdq(const Tensor& input, float scale, int zp,
     const int64_t n = x.numel();
     const float inv = scale > 0.f ? (1.0f / scale) : 0.f;
     for (int64_t i = 0; i < n; ++i) {
-        int32_t q = static_cast<int32_t>(std::lrintf(xs[i] * inv)) + zp;
-        if (q < qmin) q = qmin;
-        if (q > qmax) q = qmax;
+        // Same float product and round-to-nearest-even as before, but clamp in
+        // double BEFORE narrowing: static_cast<int32_t>(lrintf(..)) wrapped for
+        // |x/scale| >= 2^31 and returned the opposite end of the range.
+        // NaN maps to zero_point (0.0), the previous Linux/x86 result.
+        const double r = std::nearbyint(static_cast<double>(xs[i] * inv)) + zp;
+        int32_t q;
+        if (std::isnan(r)) q = zp;
+        else if (r < qmin) q = qmin;
+        else if (r > qmax) q = qmax;
+        else q = static_cast<int32_t>(r);
         os[i] = static_cast<float>(q - zp) * scale;
     }
     return out;

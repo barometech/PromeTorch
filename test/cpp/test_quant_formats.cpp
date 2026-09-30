@@ -486,3 +486,64 @@ TEST(Q8SoA4, RepackIsLosslessAndGemvFollowsItsContract) {
     expect_gemv_close(m, y, xh, pb ? "q8_soa4_gemv per-block" : "q8_soa4_gemv per-tensor");
 }
 
+// ============================================================================
+// torch/quantization
+// ============================================================================
+namespace {
+Tensor from_vec(const std::vector<float>& v, std::vector<int64_t> shape) {
+    Tensor t = at::empty(shape);
+    std::memcpy(t.mutable_data_ptr<float>(), v.data(), v.size() * 4);
+    return t;
+}
+Tensor grad_of(const Tensor& t) {
+    auto* meta = t.autograd_meta();
+    return (meta && meta->grad_) ? Tensor(meta->grad_) : Tensor();
+}
+}  // namespace
+
+// default_per_channel_qconfig: convert() quantized per-tensor with the observer's
+// averaged scale and zero_point 0 -> every negative weight became 0.
+TEST(Quantization, PerChannelConvertKeepsSignedWeights) {
+    const std::vector<float> W = {-1.0f, -0.5f, 0.5f, 1.0f, -2.0f, 0.0f, 1.0f, 3.0f, 0.1f, -0.1f, 0.2f, -0.2f};
+    auto lin = std::make_shared<torch::nn::Linear>(4, 3);
+    std::memcpy(lin->get_parameter("weight")->data().mutable_data_ptr<float>(), W.data(), 48);
+    tq::quantize_model(*lin, {at::ones({2, 4})}, tq::default_per_channel_qconfig());
+    const float* w = lin->get_parameter("weight")->data().data_ptr<float>();
+    // PyTorch 2.6 PerChannelMinMaxObserver(quint8, per_channel_affine): max |W - fq(W)| = 0.0039215
+    for (int i = 0; i < 12; ++i) EXPECT_LE(std::fabs(w[i] - W[i]), 0.0039216f) << "weight " << i;
+}
+
+// |x/scale| >= 2^31 wrapped through int32 and landed at the opposite end of the range.
+TEST(Quantization, FakeQuantAndQuantizeSaturate) {
+    const float s = 0.01f;
+    Tensor y = tq::fake_quantize_qdq(from_vec({3e9f * s, -3e9f * s, 1.234f}, {3}), s, 0, -128, 127);
+    EXPECT_EQ(y.data_ptr<float>()[0], 127 * s);
+    EXPECT_EQ(y.data_ptr<float>()[1], -128 * s);
+    EXPECT_FLOAT_EQ(y.data_ptr<float>()[2], 1.23f);
+    auto q = tq::quantize_per_tensor(from_vec({3e8f, -3e8f, 12.3f}, {3}), 0.1, 128);
+    EXPECT_EQ(q.int_repr().data_ptr<uint8_t>()[0], 255);
+    EXPECT_EQ(q.int_repr().data_ptr<uint8_t>()[1], 0);
+    EXPECT_EQ(q.int_repr().data_ptr<uint8_t>()[2], 251);
+}
+
+// Counts from earlier batches were re-interpreted with the new bin width instead of
+// being re-binned: qparams depended on how calibration data was split (~100x scale).
+TEST(Quantization, HistogramObserverIsBatchSplitInvariant) {
+    std::vector<float> a(10000);
+    for (int i = 0; i < 10000; ++i) a[i] = (i + 0.5f) / 10000.0f;
+    std::vector<float> both = a; both.push_back(0.0f); both.push_back(100.0f);
+    tq::HistogramObserver split(2048, 0, 255), whole(2048, 0, 255);
+    split.forward(from_vec(a, {10000}));
+    split.forward(from_vec({0.0f, 100.0f}, {2}));
+    whole.forward(from_vec(both, {10002}));
+    const double s1 = split.calculate_qparams().first, s2 = whole.calculate_qparams().first;
+    const double bin_scale = (100.0 / 2048) / 255.0;  // one histogram bin, in scale units
+    EXPECT_LE(std::fabs(s1 - s2), 2 * bin_scale) << "split " << s1 << " vs single batch " << s2;
+}
+
+TEST(Quantization, PerChannelObserverRejectsChannelCountChange) {
+    tq::PerChannelMinMaxObserver o(0, 0, 255);
+    o.forward(at::ones({2, 3}));
+    EXPECT_THROW(o.forward(at::ones({5, 3})), std::runtime_error);
+}
+
