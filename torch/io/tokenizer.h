@@ -364,8 +364,8 @@ public:
     static std::vector<size_t> pretokenize(const std::vector<uint32_t>& cpts, PreKind kind) {
         struct F { bool in = false, letter = false, number = false, ws = false, mark = false; };
         const size_t N = cpts.size();
-        constexpr uint32_t OUT = 0xFFFFFFFFu;
-        auto cpt_at = [&](size_t p) -> uint32_t { return p < N ? cpts[p] : OUT; };
+        constexpr uint32_t kOutOfRange = 0xFFFFFFFFu;
+        auto cpt_at = [&](size_t p) -> uint32_t { return p < N ? cpts[p] : kOutOfRange; };
         auto fl = [&](size_t p) -> F {
             F f;
             if (p >= N) return f;
@@ -426,7 +426,7 @@ public:
                 }
                 size_t nws = 0;
                 while (fl(pos + nws).ws) ++nws;
-                if (nws > 1 && cpt_at(pos + nws) != OUT) { pos += nws - 1; add(pos); continue; }  // \s+(?!\S)
+                if (nws > 1 && cpt_at(pos + nws) != kOutOfRange) { pos += nws - 1; add(pos); continue; }  // \s+(?!\S)
                 if (nws > 0) { pos += nws; add(pos); continue; }                                  // \s+
                 add(++pos);
                 continue;
@@ -472,7 +472,7 @@ public:
                 ++nws;
             }
             if (last_rn > 0) { pos = last_rn; add(pos); continue; }                           // \s*[\r\n]+
-            if (nws > 1 && cpt_at(pos + nws) != OUT) { pos += nws - 1; add(pos); continue; }   // \s+(?!\S)
+            if (nws > 1 && cpt_at(pos + nws) != kOutOfRange) { pos += nws - 1; add(pos); continue; }   // \s+(?!\S)
             if (nws > 0) { pos += nws; add(pos); continue; }                                    // \s+
             add(++pos);
         }
