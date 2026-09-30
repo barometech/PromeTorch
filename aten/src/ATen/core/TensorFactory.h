@@ -53,12 +53,9 @@ inline Tensor make_tensor(
     c10::IntArrayRef sizes,
     const TensorOptions& options = TensorOptions()
 ) {
-    int64_t numel = 1;
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        numel *= sizes[i];
-    }
-
-    size_t nbytes = numel * c10::elementSize(options.dtype());
+    // A02/R14: checked numel/byte-size (negative dims, int64 and size_t overflow) before
+    // allocating — see c10::checked_storage_nbytes.
+    size_t nbytes = c10::checked_storage_nbytes(sizes, options.dtype());
     c10::Storage storage = c10::Storage::create(nbytes, options.device());
 
     auto impl = std::make_shared<c10::TensorImpl>(
@@ -440,12 +437,17 @@ inline Tensor randint(
     std::uniform_int_distribution<int64_t> dist(low, high - 1);
     auto& gen = Generator::getDefault();
 
-    int64_t* data = result.mutable_data_ptr<int64_t>();
-    int64_t n = result.numel();
-
-    for (int64_t i = 0; i < n; ++i) {
-        data[i] = dist(gen.engine());
-    }
+    // A02: write in the requested dtype. Values were stored through an int64_t* for every
+    // dtype, so randint(..., dtype=Float/Int) wrote 8 bytes per 4-byte element — a heap
+    // out-of-bounds write of numel*4 bytes — and produced garbage values. The RNG is consumed
+    // exactly as before (one draw per element), so Long results are unchanged.
+    PT_DISPATCH_ALL_TYPES(result.dtype(), "randint", [&] {
+        scalar_t* data = result.mutable_data_ptr<scalar_t>();
+        int64_t n = result.numel();
+        for (int64_t i = 0; i < n; ++i) {
+            data[i] = static_cast<scalar_t>(dist(gen.engine()));
+        }
+    });
 
     return result;
 }
@@ -463,17 +465,27 @@ inline Tensor randperm(
     int64_t n,
     const TensorOptions& options = TensorOptions().dtype(c10::ScalarType::Long)
 ) {
-    Tensor result = arange(0, n, 1, options);
-
-    int64_t* data = result.mutable_data_ptr<int64_t>();
+    // A02: shuffle in int64 index space and store in the requested dtype. The shuffle used to
+    // swap int64 values through the result buffer of ANY dtype (heap out-of-bounds write for
+    // Int/Float), and n == 0 raised "invalid range" from arange (PyTorch returns an empty
+    // tensor). The RNG draw sequence is unchanged, so Long results are identical.
+    PT_CHECK_MSG(n >= 0, "randperm: n must be non-negative, got ", n);
+    Tensor result = empty({n}, options);
+    std::vector<int64_t> perm(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) perm[static_cast<size_t>(i)] = i;
     auto& gen = Generator::getDefault();
 
     // Fisher-Yates shuffle
     for (int64_t i = n - 1; i > 0; --i) {
         std::uniform_int_distribution<int64_t> dist(0, i);
         int64_t j = dist(gen.engine());
-        std::swap(data[i], data[j]);
+        std::swap(perm[static_cast<size_t>(i)], perm[static_cast<size_t>(j)]);
     }
+
+    PT_DISPATCH_ALL_TYPES(result.dtype(), "randperm", [&] {
+        scalar_t* data = result.mutable_data_ptr<scalar_t>();
+        for (int64_t i = 0; i < n; ++i) data[i] = static_cast<scalar_t>(perm[static_cast<size_t>(i)]);
+    });
 
     return result;
 }
@@ -581,6 +593,10 @@ inline Tensor multinomial(const Tensor& probs, int64_t num_samples, bool replace
 
     PT_CHECK_MSG(replacement || num_samples <= n_categories,
         "multinomial: cannot sample more than categories without replacement");
+    // A02: PyTorch semantics for degenerate inputs. The kernel below reads row[0] / cdf[0] of the
+    // distribution unconditionally, so an empty distribution was an out-of-bounds (null) access.
+    PT_CHECK_MSG(num_samples > 0, "multinomial: cannot sample n_sample <= 0 samples");
+    PT_CHECK_MSG(n_categories > 0, "multinomial: the number of categories must be positive");
 
     std::vector<int64_t> out_shape;
     if (is_batched) {
@@ -609,9 +625,11 @@ inline Tensor multinomial(const Tensor& probs, int64_t num_samples, bool replace
             }
             // Normalize
             double total = cdf[n_categories - 1];
-            if (total > 0) {
-                for (auto& c : cdf) c /= total;
-            }
+            // A02: an all-zero (or non-finite) row used to be sampled silently from an
+            // unnormalized all-zero CDF; PyTorch rejects it.
+            PT_CHECK_MSG(total > 0 && std::isfinite(total),
+                "multinomial: invalid multinomial distribution (sum of probabilities <= 0)");
+            for (auto& c : cdf) c /= total;
 
             std::vector<bool> used(n_categories, false);
 
