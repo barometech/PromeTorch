@@ -256,9 +256,6 @@ struct Conv2dBackward : public Node {
             }
         }
 
-        // Release saved tensors
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
 
         return {grad_input, grad_weight, grad_bias};
     }
@@ -451,8 +448,6 @@ struct ConvTranspose2dBackward : public Node {
             }
         }
 
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
 
 #ifdef PT_USE_CUDA
         if (grad_on_cuda) {
@@ -595,8 +590,6 @@ struct BatchNorm2dBackward : public Node {
             }
         }
 
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
         saved_mean_.clear();
         saved_var_.clear();
 
@@ -665,7 +658,6 @@ struct MaxPool2dBackward : public Node {
             }
         }
 
-        saved_indices_ = Tensor();
         return {grad_input};
     }
 
@@ -861,8 +853,6 @@ struct LayerNormBackward : public Node {
             }
         }
 
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
 
         return {grad_input, grad_weight, grad_bias};
     }
@@ -993,8 +983,6 @@ struct GroupNormBackward : public Node {
             }
         }
 
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
 
         return {grad_input, grad_weight, grad_bias};
     }

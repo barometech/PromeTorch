@@ -242,10 +242,39 @@ public:
     // ========================================================================
     // Graph traversal state (stored IN node, not in unordered_map)
     // Eliminates hash table overhead during backward pass.
+    // The state belongs to the GraphTask whose id is in graph_task_id_
+    // (0 = no running backward owns it). A nested backward on the same thread
+    // (e.g. gradient checkpointing) that reaches a node owned by the enclosing
+    // task stashes the enclosing state and restores it when it finishes.
     // ========================================================================
     int dependency_count_ = 0;           // how many times this node needs input
     variable_list accumulated_grad_;     // accumulated gradients from multiple paths
-    bool visited_ = false;               // cycle detection / traversal flag
+    bool visited_ = false;               // owned by a running GraphTask
+    uint64_t graph_task_id_ = 0;         // id of the GraphTask that owns this state
+    bool needed_ = true;                 // grad(): node lies on a path to a requested input
+    bool exec_needed_ = true;            // grad(): apply() must run (a child is needed)
+    bool capture_target_ = false;        // grad(): a requested gradient is read at this node
+    uint8_t dfs_state_ = 0;              // grad(): pruning DFS bookkeeping
+
+    // release() was called (retain_graph=false backward or clear_autograd_graph):
+    // saved tensors and next edges are gone, the node must not run again.
+    bool released_ = false;
+
+    struct StashedTraversalState {
+        uint64_t graph_task_id;
+        int dependency_count;
+        variable_list accumulated_grad;
+        bool visited, needed, exec_needed, capture_target;
+        uint8_t dfs_state;
+    };
+    std::vector<StashedTraversalState> traversal_stash_;
+
+    // Hooks registered on a NON-leaf tensor whose grad_fn is this node
+    // (torch::autograd::register_hook / retain_grad). Keyed by the node input
+    // slot == the tensor's output_nr. Run before apply(), in registration order.
+    using TensorPreHookFn = std::function<Tensor(const Tensor&)>;
+    std::vector<std::pair<uint32_t, std::shared_ptr<TensorPreHookFn>>> tensor_pre_hooks_;
+    std::vector<std::pair<uint32_t, std::weak_ptr<c10::TensorImpl>>> retain_grad_targets_;
 
     // Forward-creation stack for AnomalyMode diagnostics.
     // Populated by the op that constructs the node if AnomalyMode is enabled.
@@ -253,9 +282,46 @@ public:
     std::vector<std::string> anomaly_stack_;
 
     void reset_graph_state() {
+        if (!traversal_stash_.empty()) {
+            // Restore the state of the enclosing (outer) GraphTask.
+            StashedTraversalState s = std::move(traversal_stash_.back());
+            traversal_stash_.pop_back();
+            graph_task_id_ = s.graph_task_id;
+            dependency_count_ = s.dependency_count;
+            accumulated_grad_ = std::move(s.accumulated_grad);
+            visited_ = s.visited;
+            needed_ = s.needed;
+            exec_needed_ = s.exec_needed;
+            capture_target_ = s.capture_target;
+            dfs_state_ = s.dfs_state;
+            return;
+        }
         dependency_count_ = 0;
         accumulated_grad_.clear();
         visited_ = false;
+        graph_task_id_ = 0;
+        needed_ = true;
+        exec_needed_ = true;
+        capture_target_ = false;
+        dfs_state_ = 0;
+    }
+
+    // Take ownership of the traversal state for GraphTask `task_id`,
+    // stashing the state of an enclosing task that still owns this node.
+    void claim_graph_state(uint64_t task_id) {
+        if (graph_task_id_ != 0 && graph_task_id_ != task_id) {
+            traversal_stash_.push_back(StashedTraversalState{
+                graph_task_id_, dependency_count_, std::move(accumulated_grad_),
+                visited_, needed_, exec_needed_, capture_target_, dfs_state_});
+        }
+        graph_task_id_ = task_id;
+        dependency_count_ = 0;
+        accumulated_grad_.clear();
+        visited_ = true;
+        needed_ = true;
+        exec_needed_ = true;
+        capture_target_ = false;
+        dfs_state_ = 0;
     }
     Node() : sequence_nr_(sequence_nr_counter_++) {
         g_nodes_created++;
@@ -292,6 +358,21 @@ public:
         return 1;
     }
 
+    // Double-backward (create_graph=true) contract of apply():
+    //   kSupported    - the formula records a complete derivative graph for the
+    //                   gradients it returns (written with dbl:: ops);
+    //   kLinearInGrad - the returned gradients depend only on the incoming
+    //                   gradients (no saved forward values), so a graph is needed
+    //                   only when an incoming gradient carries one;
+    //   kUnsupported  - (default) no complete derivative graph is built.
+    // Under create_graph the engine attaches an error node to gradients whose
+    // derivative graph would be missing/incomplete, so differentiating them
+    // raises instead of silently returning a wrong second derivative.
+    enum class DoubleBackward : uint8_t { kUnsupported = 0, kLinearInGrad = 1, kSupported = 2 };
+    virtual DoubleBackward double_backward() const {
+        return DoubleBackward::kUnsupported;
+    }
+
     // Get next edge at index
     const Edge& next_edge(size_t index) const {
         return next_edges_.at(index);
@@ -322,6 +403,7 @@ public:
         g_nodes_released++;
         next_edges_.clear();
         release_saved_tensors();  // Also clear saved tensors
+        released_ = true;         // a later backward through this node must fail loudly
     }
 
     // Override this in subclasses to release saved tensors
@@ -419,6 +501,16 @@ public:
     size_t num_outputs() const override {
         return 0;  // AccumulateGrad doesn't produce outputs
     }
+
+    // The accumulator of a leaf is shared by every graph that uses the leaf and
+    // holds no saved state, so a finished backward must not mark it released.
+    void release() override {
+        g_nodes_released++;
+    }
+
+    // Returns no gradients; .grad accumulation is graph-recording under
+    // create_graph (see AccumulateGrad::apply).
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================

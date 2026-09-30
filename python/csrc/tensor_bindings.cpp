@@ -160,7 +160,12 @@ void init_tensor_bindings(py::module& m) {
         .def_property("requires_grad",
                       [](const at::Tensor& t) { return t.requires_grad(); },
                       [](at::Tensor& t, bool r) { t.set_requires_grad(r); })  // PyTorch-паритет: сеттер (аудит P2-2)
-        .def_property_readonly("grad", [](const at::Tensor& t) { return t.grad(); })
+        .def_property_readonly("grad", [](const at::Tensor& t) -> py::object {
+            // None when no gradient has been computed (converting an undefined
+            // C++ tensor raised "Check failed: defined()").
+            at::Tensor g = t.grad();
+            return g.defined() ? py::cast(g) : py::none();
+        })
         .def_property_readonly("is_leaf", [](const at::Tensor& t) { return t.is_leaf(); })
 
         // Methods
@@ -315,14 +320,11 @@ void init_tensor_bindings(py::module& m) {
         }, py::arg("gradient") = py::none(),
            py::arg("retain_graph") = false, py::arg("create_graph") = false)
 
-        // retain_grad — keep gradient for non-leaf tensors
+        // retain_grad — keep gradient for non-leaf tensors. The flag alone was
+        // never read by the engine (y.grad stayed None); the C++ helper
+        // registers the capture on y's grad_fn.
         .def("retain_grad", [](at::Tensor& t) {
-            if (!t.defined()) return;
-            auto* meta = t.unsafeGetTensorImpl()->autograd_meta();
-            if (meta) {
-                meta->retains_grad_ = true;
-            }
-            t.set_requires_grad(true);
+            torch::autograd::retain_grad(t);
         })
 
         // is_contiguous уже зарегистрирован как property выше (line 159).

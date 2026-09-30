@@ -2,6 +2,7 @@
 
 #include "torch/csrc/autograd/node.h"
 #include "aten/src/ATen/ATen.h"
+#include "torch/csrc/autograd/functions/grad_ops.h"
 
 namespace torch {
 namespace autograd {
@@ -62,7 +63,6 @@ struct IndexWithTensorBackward : public Node {
             at::native::scatter_add_(grad_self, dim_, index_, grad.contiguous());
         }
 
-        index_ = Tensor();
         return {grad_self};
     }
 
@@ -95,7 +95,6 @@ struct BooleanIndexBackward : public Node {
         Tensor grad_self = at::zeros(self_sizes_, at::TensorOptions().dtype(dtype_));
         at::native::boolean_index_put_(grad_self, mask_, grad);
 
-        mask_ = Tensor();
         return {grad_self};
     }
 
@@ -132,7 +131,7 @@ struct WhereBackward : public Node {
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
-        if (!grad.defined()) { cond_ = Tensor(); return {Tensor(), Tensor()}; }
+        if (!grad.defined()) { return {Tensor(), Tensor()}; }
 
         auto opts = at::TensorOptions().dtype(dtype_).device(grad.device());
         // Zero template broadcast to grad's shape is handled implicitly by
@@ -140,6 +139,10 @@ struct WhereBackward : public Node {
         // with the result shape so where() simply picks branch per element.
         Tensor zero = at::zeros(grad.sizes().vec(), opts);
 
+        if (dbl::on()) {
+            return {dbl::reduce_to(where_autograd(cond_, grad, zero), x_sizes_),
+                    dbl::reduce_to(where_autograd(cond_, zero, grad), y_sizes_)};
+        }
         Tensor grad_x_full = at::native::where(cond_, grad, zero);
         Tensor grad_y_full = at::native::where(cond_, zero, grad);
 
@@ -164,11 +167,11 @@ struct WhereBackward : public Node {
         Tensor grad_x = maybe_reduce(grad_x_full, x_sizes_);
         Tensor grad_y = maybe_reduce(grad_y_full, y_sizes_);
 
-        cond_ = Tensor();
         return {grad_x, grad_y};
     }
 
     std::string name() const override { return "WhereBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -188,18 +191,19 @@ struct MaskedFillBackward : public Node {
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
-        if (!grad.defined()) { mask_ = Tensor(); return {Tensor()}; }
+        if (!grad.defined()) { return {Tensor()}; }
 
         // Zero template same shape/dtype/device as grad.
         Tensor zero = at::zeros(grad.sizes().vec(),
             at::TensorOptions().dtype(grad.dtype()).device(grad.device()));
         // where(mask, 0, grad_out): mask==true → 0, mask==false → grad
+        if (dbl::on()) return {masked_fill_autograd(grad, mask_, Scalar(0.0))};
         Tensor grad_input = at::native::where(mask_, zero, grad);
-        mask_ = Tensor();
         return {grad_input};
     }
 
     std::string name() const override { return "MaskedFillBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -227,7 +231,7 @@ struct ScatterAddBackward : public Node {
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
-        if (!grad.defined()) { index_ = Tensor(); return {Tensor(), Tensor()}; }
+        if (!grad.defined()) { return {Tensor(), Tensor()}; }
 
         Tensor grad_self, grad_src;
 
@@ -243,7 +247,6 @@ struct ScatterAddBackward : public Node {
             grad_src = at::native::gather(grad.contiguous(), dim_, index_);
         }
 
-        index_ = Tensor();
         return {grad_self, grad_src};
     }
 
@@ -270,19 +273,20 @@ struct GatherBackward : public Node {
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
-        if (!grad.defined()) { index_ = Tensor(); return {Tensor()}; }
+        if (!grad.defined()) { return {Tensor()}; }
 
         Tensor grad_self = at::zeros(self_sizes_,
             at::TensorOptions().dtype(dtype_).device(grad.device()));
         // grad must be contiguous for scatter_add_ sequential src read.
         Tensor grad_c = grad.is_contiguous() ? grad : grad.contiguous();
+        if (dbl::on()) return {scatter_add_autograd(grad_self, dim_, index_, grad_c)};
         at::native::scatter_add_(grad_self, dim_, index_, grad_c);
 
-        index_ = Tensor();
         return {grad_self};
     }
 
     std::string name() const override { return "GatherBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 } // namespace autograd

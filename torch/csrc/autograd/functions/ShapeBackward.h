@@ -2,6 +2,7 @@
 
 #include "torch/csrc/autograd/node.h"
 #include "aten/src/ATen/ATen.h"
+#include "torch/csrc/autograd/functions/grad_ops.h"
 
 namespace torch {
 namespace autograd {
@@ -22,10 +23,11 @@ struct ViewBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.reshape(input_sizes_)};
+        return {dbl::reshape(grad, input_sizes_)};
     }
 
     std::string name() const override { return "ViewBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 struct ReshapeBackward : public Node {
@@ -37,10 +39,11 @@ struct ReshapeBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.reshape(input_sizes_)};
+        return {dbl::reshape(grad, input_sizes_)};
     }
 
     std::string name() const override { return "ReshapeBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -56,10 +59,11 @@ struct FlattenBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.reshape(input_sizes_)};
+        return {dbl::reshape(grad, input_sizes_)};
     }
 
     std::string name() const override { return "FlattenBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -75,10 +79,11 @@ struct SqueezeBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.reshape(input_sizes_)};
+        return {dbl::reshape(grad, input_sizes_)};
     }
 
     std::string name() const override { return "SqueezeBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 struct SqueezeDimBackward : public Node {
@@ -89,10 +94,11 @@ struct SqueezeDimBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.unsqueeze(dim_)};
+        return {dbl::unsqueeze(grad, dim_)};
     }
 
     std::string name() const override { return "SqueezeDimBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -107,10 +113,11 @@ struct UnsqueezeBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.squeeze(dim_)};
+        return {dbl::squeeze(grad, dim_)};
     }
 
     std::string name() const override { return "UnsqueezeBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -137,6 +144,7 @@ struct PermuteBackward : public Node {
     }
 
     std::string name() const override { return "PermuteBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kLinearInGrad; }
 };
 
 // ============================================================================
@@ -154,6 +162,7 @@ struct ExpandBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        if (dbl::on()) return {dbl::reduce_to(grad, input_sizes_)};
         Tensor result = grad;
 
         // Handle leading dimensions that were added
@@ -172,6 +181,7 @@ struct ExpandBackward : public Node {
     }
 
     std::string name() const override { return "ExpandBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -232,6 +242,7 @@ struct RepeatBackward : public Node {
     }
 
     std::string name() const override { return "RepeatBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kLinearInGrad; }
 };
 
 // ============================================================================
@@ -257,7 +268,8 @@ struct CatBackward : public Node {
         variable_list result;
         int64_t start = 0;
         for (int64_t size : split_sizes_) {
-            result.push_back(grad.narrow(dim_, start, size));
+            result.push_back(dbl::on() ? narrow_autograd(grad, dim_, start, size)
+                                       : grad.narrow(dim_, start, size));
             start += size;
         }
 
@@ -265,6 +277,7 @@ struct CatBackward : public Node {
     }
 
     std::string name() const override { return "CatBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
     size_t num_outputs() const override {
         return split_sizes_.size();
@@ -293,13 +306,15 @@ struct StackBackward : public Node {
         // Select along stack dimension for each input
         variable_list result;
         for (size_t i = 0; i < num_inputs_; ++i) {
-            result.push_back(grad.select(dim_, static_cast<int64_t>(i)));
+            result.push_back(dbl::on() ? select_autograd(grad, dim_, static_cast<int64_t>(i))
+                                       : grad.select(dim_, static_cast<int64_t>(i)));
         }
 
         return result;
     }
 
     std::string name() const override { return "StackBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
     size_t num_outputs() const override {
         return num_inputs_;
@@ -335,6 +350,7 @@ struct SplitBackward : public Node {
     }
 
     std::string name() const override { return "SplitBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kLinearInGrad; }
 };
 
 // ============================================================================
@@ -354,6 +370,12 @@ struct SelectBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        if (dbl::on()) {
+            const int64_t n = static_cast<int64_t>(input_sizes_.size());
+            const int64_t d = dim_ < 0 ? dim_ + n : dim_;
+            const int64_t idx = index_ < 0 ? index_ + input_sizes_[d] : index_;
+            return {dbl::pad_along(dbl::unsqueeze(grad, d), d, idx, input_sizes_[d] - idx - 1)};
+        }
         // Create zero tensor of original shape
         Tensor result = at::zeros(input_sizes_);
 
@@ -368,6 +390,7 @@ struct SelectBackward : public Node {
     }
 
     std::string name() const override { return "SelectBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -386,6 +409,11 @@ struct NarrowBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        if (dbl::on()) {
+            const int64_t n = static_cast<int64_t>(input_sizes_.size());
+            const int64_t d = dim_ < 0 ? dim_ + n : dim_;
+            return {dbl::pad_along(grad, d, start_, input_sizes_[d] - start_ - grad.size(d))};
+        }
         // Create zero tensor of original shape
         Tensor result = at::zeros(input_sizes_);
 
@@ -396,6 +424,7 @@ struct NarrowBackward : public Node {
     }
 
     std::string name() const override { return "NarrowBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -438,6 +467,7 @@ struct SliceBackward : public Node {
     }
 
     std::string name() const override { return "SliceBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kLinearInGrad; }
 };
 
 // ============================================================================
@@ -448,10 +478,11 @@ struct TBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.t()};
+        return {dbl::t(grad)};
     }
 
     std::string name() const override { return "TBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -465,6 +496,7 @@ struct ContiguousBackward : public Node {
     }
 
     std::string name() const override { return "ContiguousBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -478,6 +510,7 @@ struct DetachBackward : public Node {
     }
 
     std::string name() const override { return "DetachBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -492,10 +525,12 @@ struct FlipBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
+        if (dbl::on()) return {flip_autograd(grad, dims_)};
         return {at::native::flip(grad, dims_)};
     }
 
     std::string name() const override { return "FlipBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -515,10 +550,12 @@ struct RollBackward : public Node {
 
         std::vector<int64_t> neg_shifts;
         for (auto s : shifts_) neg_shifts.push_back(-s);
+        if (dbl::on()) return {roll_autograd(grad, neg_shifts, dims_)};
         return {at::native::roll(grad, neg_shifts, dims_)};
     }
 
     std::string name() const override { return "RollBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -551,12 +588,14 @@ struct RepeatInterleaveBackward : public Node {
             }
         }
 
+        if (dbl::on()) return {dbl::sum(dbl::reshape(grad, new_shape), dim_ + 1, false)};
         Tensor reshaped = grad.reshape(new_shape);
         Tensor result = reshaped.sum(dim_ + 1);
         return {result};
     }
 
     std::string name() const override { return "RepeatInterleaveBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 } // namespace autograd

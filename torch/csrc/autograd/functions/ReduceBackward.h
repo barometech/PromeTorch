@@ -2,6 +2,7 @@
 
 #include "torch/csrc/autograd/node.h"
 #include "aten/src/ATen/ATen.h"
+#include "torch/csrc/autograd/functions/grad_ops.h"
 
 namespace torch {
 namespace autograd {
@@ -24,6 +25,8 @@ struct SumBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        // create_graph: keep the graph of grad (item() would cut it)
+        if (dbl::on()) return {dbl::expand_like(grad, input_sizes_)};
         // Expand scalar gradient to input shape
         Tensor result = at::full(input_sizes_, grad.item());
 #ifdef PT_USE_CUDA
@@ -35,6 +38,7 @@ struct SumBackward : public Node {
     }
 
     std::string name() const override { return "SumBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Sum along dimension: gradient is broadcast along reduced dimension
@@ -50,6 +54,10 @@ struct SumDimBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        if (dbl::on()) {
+            Tensor r = keepdim_ ? grad : dbl::unsqueeze(grad, dim_);
+            return {dbl::expand_like(r, input_sizes_)};
+        }
         Tensor result = grad;
 
         // If keepdim was false, unsqueeze to add the dimension back
@@ -62,6 +70,7 @@ struct SumDimBackward : public Node {
     }
 
     std::string name() const override { return "SumDimBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -85,6 +94,9 @@ struct MeanBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        if (dbl::on()) {
+            return {dbl::div(dbl::expand_like(grad, input_sizes_), Scalar(static_cast<double>(numel_)))};
+        }
         // Gradient is 1/numel at each position
         double scale = 1.0 / static_cast<double>(numel_);
         Tensor result = at::full(input_sizes_, Scalar(grad.item().toDouble() * scale));
@@ -97,6 +109,7 @@ struct MeanBackward : public Node {
     }
 
     std::string name() const override { return "MeanBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Mean along dimension
@@ -119,6 +132,10 @@ struct MeanDimBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        if (dbl::on()) {
+            Tensor r = keepdim_ ? grad : dbl::unsqueeze(grad, dim_);
+            return {dbl::div(dbl::expand_like(r, input_sizes_), Scalar(static_cast<double>(dim_size_)))};
+        }
         Tensor result = grad;
 
         // If keepdim was false, unsqueeze to add the dimension back
@@ -132,6 +149,7 @@ struct MeanDimBackward : public Node {
     }
 
     std::string name() const override { return "MeanDimBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -168,9 +186,6 @@ struct MaxBackward : public Node {
         Tensor result = at::zeros(self_.sizes());
         auto grad_result = at::native::where(mask, at::full(self_.sizes(), Scalar(grad.item().toDouble() / num_maxes)), result);
 
-        // Release saved tensors
-        self_ = Tensor();
-        result_ = Tensor();
 
         return {grad_result};
     }
@@ -210,9 +225,6 @@ struct MaxDimBackward : public Node {
         Tensor result = at::zeros(self_.sizes());
         auto grad_result = at::native::scatter(result, dim_, indices_expanded, grad_expanded);
 
-        // Release saved tensors
-        self_ = Tensor();
-        indices_ = Tensor();
 
         return {grad_result};
     }
@@ -247,9 +259,6 @@ struct MinBackward : public Node {
         Tensor result = at::zeros(self_.sizes());
         auto grad_result = at::native::where(mask, at::full(self_.sizes(), Scalar(grad.item().toDouble() / num_mins)), result);
 
-        // Release saved tensors
-        self_ = Tensor();
-        result_ = Tensor();
 
         return {grad_result};
     }
@@ -287,9 +296,6 @@ struct MinDimBackward : public Node {
         Tensor result = at::zeros(self_.sizes());
         auto grad_result = at::native::scatter(result, dim_, indices_expanded, grad_expanded);
 
-        // Release saved tensors
-        self_ = Tensor();
-        indices_ = Tensor();
 
         return {grad_result};
     }
@@ -334,9 +340,6 @@ struct ProdBackward : public Node {
             grad_data[i] = grad_scalar * prod_others;
         }
 
-        // Release saved tensors
-        self_ = Tensor();
-        result_ = Tensor();
 
         return {grad_input};
     }
@@ -374,8 +377,6 @@ struct VarBackward : public Node {
         // d/dx = 2 * (x - mean) / denom * grad
         Tensor grad_input = diff.mul(Scalar(2.0 / denom * grad.item().toDouble()));
 
-        // Release saved tensor
-        self_ = Tensor();
 
         return {grad_input};
     }
@@ -414,9 +415,6 @@ struct StdBackward : public Node {
         // d/dx = (x - mean) / (denom * std) * grad
         Tensor grad_input = diff.mul(Scalar(grad.item().toDouble() / (denom * std_val)));
 
-        // Release saved tensors
-        self_ = Tensor();
-        result_ = Tensor();
 
         return {grad_input};
     }
@@ -467,9 +465,6 @@ struct NormBackward : public Node {
                                .mul(Scalar(grad.item().toDouble() / norm_pow));
         }
 
-        // Release saved tensors
-        self_ = Tensor();
-        result_ = Tensor();
 
         return {grad_input};
     }
@@ -509,7 +504,6 @@ struct NormDimBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) {
-            self_ = Tensor(); result_ = Tensor();
             return {Tensor()};
         }
 
@@ -604,7 +598,6 @@ struct NormDimBackward : public Node {
             }
         });
 
-        self_ = Tensor(); result_ = Tensor();
         return {grad_in};
     }
 
@@ -682,8 +675,6 @@ struct CumprodBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) {
-            self_ = Tensor();
-            result_ = Tensor();
             return {Tensor()};
         }
 
@@ -736,8 +727,6 @@ struct CumprodBackward : public Node {
         });
 
         Tensor result = rev_cumsum.div(self_safe);
-        self_ = Tensor();
-        result_ = Tensor();
         return {result};
     }
     std::string name() const override { return "CumprodBackward"; }
@@ -759,7 +748,6 @@ struct SortBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) {
-            indices_ = Tensor();
             return {Tensor()};
         }
 
@@ -795,7 +783,6 @@ struct SortBackward : public Node {
             }
         });
 
-        indices_ = Tensor();
         return {result};
     }
     std::string name() const override { return "SortBackward"; }
@@ -817,7 +804,6 @@ struct TopkBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) {
-            indices_ = Tensor();
             return {Tensor()};
         }
 
@@ -853,7 +839,6 @@ struct TopkBackward : public Node {
             }
         });
 
-        indices_ = Tensor();
         return {result};
     }
     std::string name() const override { return "TopkBackward"; }
@@ -897,8 +882,6 @@ struct LogSumExpBackward : public Node {
         Tensor expanded_lse = lse.expand(self_.sizes());
         Tensor sm = at::native::exp(at::native::sub(self_, expanded_lse));
         Tensor gi = at::native::mul(sm, g.expand(self_.sizes()));
-        self_ = Tensor();
-        result_ = Tensor();
         return {gi};
     }
 

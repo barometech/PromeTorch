@@ -79,8 +79,7 @@ inline variable_list AccumulateGrad::apply(variable_list&& grads) {
         return {};
     }
 
-    auto& grad = grads[0];
-    if (!grad.defined()) {
+    if (grads.empty() || !grads[0].defined()) {
         return {};
     }
 
@@ -90,12 +89,11 @@ inline variable_list AccumulateGrad::apply(variable_list&& grads) {
         return {};
     }
 
-    // CRITICAL: Make gradient contiguous before storing!
-    // Backward ops like TBackward return transposed views (non-contiguous).
-    // CUDA element-wise ops (add, sub, mul_scalar) read data_ptr sequentially
-    // and ignore strides, so non-contiguous gradients produce wrong results
-    // in gradient accumulation and SGD updates.
-    Tensor grad_contig = grad.is_contiguous() ? grad : grad.contiguous();
+    // Take the engine's (only) reference: the engine moves the gradient
+    // buffer into apply(), so a use_count > 1 below means somebody else —
+    // another gradient slot, another leaf's .grad, the caller's grad_output —
+    // still observes this tensor.
+    Tensor new_grad = std::move(grads[0]);
 
     // Run pre-accumulate grad_hooks_ (PyTorch tensor.register_hook() semantics):
     // hooks see the incoming gradient and may return a replacement gradient
@@ -104,19 +102,55 @@ inline variable_list AccumulateGrad::apply(variable_list&& grads) {
         auto* maybe_impl = raw_meta->is_autograd_meta_impl_
                             ? static_cast<AutogradMetaImpl*>(raw_meta) : nullptr;
         if (maybe_impl && !maybe_impl->grad_hooks_.empty()) {
-            Tensor hooked = run_grad_hooks(maybe_impl, grad_contig);
+            Tensor hooked = run_grad_hooks(maybe_impl, new_grad);
             if (hooked.defined()) {
-                grad_contig = hooked.is_contiguous() ? hooked : hooked.contiguous();
+                new_grad = std::move(hooked);
             }
         }
     }
 
+    // create_graph=true runs apply() with GradMode enabled: .grad must keep
+    // the derivative graph and must never be updated in place.
+    const bool grad_mode = GradMode::is_enabled();
+
     // Accumulate gradient (using base class grad_ field)
     if (!raw_meta->grad_) {
-        // First gradient — zero-copy move, no allocation, no memcpy.
-        // grad_contig is already contiguous, just transfer ownership.
-        raw_meta->grad_ = grad_contig.getIntrusivePtr();
+        // CRITICAL: store a contiguous gradient.
+        // Backward ops like TBackward return transposed views (non-contiguous).
+        // CUDA element-wise ops (add, sub, mul_scalar) read data_ptr sequentially
+        // and ignore strides, so non-contiguous gradients produce wrong results
+        // in gradient accumulation and SGD updates.
+        //
+        // Steal the buffer (zero-copy) only when nobody else can observe it;
+        // later backward calls accumulate into .grad IN PLACE, so storing a
+        // shared buffer made those updates leak into the other owner (audit
+        // A03, E07: caller's grad_output tensor and sibling gradients mutated).
+        if (grad_mode && new_grad.requires_grad()) {
+            // create_graph: keep the derivative graph. Sharing the buffer is
+            // safe: a .grad that requires grad is never updated in place
+            // (see the branches below).
+            raw_meta->grad_ = new_grad.getIntrusivePtr();
+        } else if (new_grad.is_contiguous() && detail::exclusively_owned(new_grad)) {
+            raw_meta->grad_ = new_grad.getIntrusivePtr();
+        } else {
+            Tensor copy = new_grad.is_contiguous() ? new_grad.clone() : new_grad.contiguous();
+            if (!detail::exclusively_owned(copy)) copy = copy.clone();
+            raw_meta->grad_ = copy.getIntrusivePtr();
+        }
+    } else if (grad_mode) {
+        // Double backward: out-of-place, graph-recording sum (TensorAddBackward).
+        // hot::add_inplace here kept only the first contribution's graph and
+        // silently dropped the others' second derivatives (audit A03, E06).
+        Tensor existing_grad(raw_meta->grad_);
+        raw_meta->grad_ = existing_grad.add(new_grad).getIntrusivePtr();
+    } else if (Tensor(raw_meta->grad_).requires_grad()) {
+        // .grad still carries a derivative graph from an earlier
+        // create_graph=true backward: do not mutate a graph tensor in place.
+        Tensor existing_grad(raw_meta->grad_);
+        Tensor summed = existing_grad.detach().add(new_grad);
+        raw_meta->grad_ = summed.getIntrusivePtr();
     } else {
+        Tensor grad_contig = new_grad.is_contiguous() ? new_grad : new_grad.contiguous();
         // In-place accumulate using hot::add_inplace — bypasses Tensor dispatch.
         // Eliminates: operator overload resolution, type checking, temporary creation.
         // On Elbrus E2K, each avoided Tensor op = ~3 malloc syscalls saved.
