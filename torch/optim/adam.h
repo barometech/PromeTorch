@@ -95,8 +95,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
             double beta1 = group.resolve_beta1(options_.beta1);
             double beta2 = group.resolve_beta2(options_.beta2);
             double eps = group.resolve_eps(options_.eps);
@@ -285,8 +285,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
             double beta1 = group.resolve_beta1(options_.beta1);
             double beta2 = group.resolve_beta2(options_.beta2);
             double eps = group.resolve_eps(options_.eps);

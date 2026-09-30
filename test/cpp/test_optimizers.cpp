@@ -10,9 +10,17 @@
 //   4. zero_grad correctness
 
 #include "torch/optim/optim.h"
+#include "torch/optim/adamkiller.h"
 #include "torch/nn/parameter.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 using namespace torch;
 using namespace torch::optim;
@@ -1131,4 +1139,255 @@ TEST(OptimizersFactory, MakeAdamax) {
     optimizer.step();
 
     EXPECT_GT(param.data().data_ptr<float>()[0], 1.0f);
+}
+
+// ============================================================================
+// A06 audit regression tests (baseline 1fe1c4a)
+// ============================================================================
+// Each test pins a contract that the baseline violated silently. References are
+// independent FP64 closed-form computations (no PromeTorch code) unless the
+// contract itself is an equivalence of two configurations.
+// Float32 parameters vs FP64 reference, <= 12 steps, |x| <= ~3, lr <= 0.1:
+// |err| <= 2e-6 + 2e-5 * |ref| (a few float32 ulps per step, fixed up front).
+
+namespace a06 {
+
+constexpr double kAtol = 2e-6;
+constexpr double kRtol = 2e-5;
+
+Tensor make_vec(const std::vector<float>& v) {
+    Tensor t = at::zeros({static_cast<int64_t>(v.size())});
+    float* p = t.mutable_data_ptr<float>();
+    for (size_t i = 0; i < v.size(); ++i) p[i] = v[i];
+    return t;
+}
+
+std::vector<float> to_vec(const Tensor& t) {
+    Tensor c = t.contiguous();
+    const float* p = c.data_ptr<float>();
+    return std::vector<float>(p, p + c.numel());
+}
+
+// Deterministic values in [-1, 1] (LCG; independent of std::rand state).
+std::vector<float> det_vals(int64_t n, uint32_t seed) {
+    std::vector<float> v(static_cast<size_t>(n));
+    uint32_t s = 2166136261u ^ (seed * 16777619u);
+    for (auto& x : v) {
+        s = s * 1664525u + 1013904223u;
+        x = static_cast<float>((s >> 8) & 0xFFFFu) / 32767.5f - 1.0f;
+    }
+    return v;
+}
+
+void expect_close(const std::vector<float>& got, const std::vector<double>& ref, const std::string& what) {
+    ASSERT_EQ(got.size(), ref.size()) << what;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i])) << what << " [" << i << "] is not finite";
+        EXPECT_NEAR(got[i], ref[i], kAtol + kRtol * std::fabs(ref[i])) << what << " [" << i << "]";
+    }
+}
+
+// FP64 Adam / AdamW (optionally AMSGrad) with its own per-element step counter.
+struct AdamRef {
+    std::vector<double> w, m, v, vmax;
+    int64_t t = 0;
+    explicit AdamRef(const std::vector<float>& init)
+        : w(init.begin(), init.end()), m(init.size(), 0.0), v(init.size(), 0.0), vmax(init.size(), 0.0) {}
+    void step(const std::vector<float>& g, double lr, double b1, double b2, double eps, double wd,
+              bool decoupled, bool amsgrad) {
+        ++t;
+        const double bc1 = 1.0 - std::pow(b1, static_cast<double>(t));
+        const double bc2 = 1.0 - std::pow(b2, static_cast<double>(t));
+        for (size_t i = 0; i < w.size(); ++i) {
+            double gi = g[i];
+            if (decoupled) w[i] *= (1.0 - lr * wd); else gi += wd * w[i];
+            m[i] = b1 * m[i] + (1.0 - b1) * gi;
+            v[i] = b2 * v[i] + (1.0 - b2) * gi * gi;
+            double vv = v[i];
+            if (amsgrad) { vmax[i] = std::max(vmax[i], v[i]); vv = vmax[i]; }
+            w[i] -= lr / bc1 * m[i] / (std::sqrt(vv) / std::sqrt(bc2) + eps);
+        }
+    }
+};
+
+// Gradients for one step; a missing entry means "undefined gradient this step".
+using GradPlan = std::vector<std::vector<std::pair<int, std::vector<float>>>>;
+
+void apply_grads(const std::vector<nn::Parameter*>& ps, const std::vector<std::pair<int, std::vector<float>>>& gs) {
+    for (auto* p : ps) p->set_grad(Tensor());
+    for (auto& g : gs) ps[static_cast<size_t>(g.first)]->set_grad(make_vec(g.second));
+}
+
+// Runs an Adam-family optimizer (one param group) over a plan where the two
+// parameters receive gradients at different steps, comparing each step to two
+// independent FP64 references with their own step counters.
+template <class Opt, class Opts>
+void check_per_param_step(Opts opts, bool decoupled, int64_t n, const std::string& tag) {
+    const double lr = opts.lr, b1 = opts.beta1, b2 = opts.beta2, eps = opts.eps, wd = opts.weight_decay;
+    const bool ams = opts.amsgrad;
+    std::vector<float> ip = n == 1 ? std::vector<float>{0.5f} : det_vals(n, 1);
+    std::vector<float> iq = n == 1 ? std::vector<float>{-0.3f} : det_vals(n, 2);
+    nn::Parameter p(make_vec(ip)), q(make_vec(iq));
+    std::vector<nn::Parameter*> ps{&p, &q};
+    Opt opt(ps, opts);
+    AdamRef rp(ip), rq(iq);
+    // step1: p only; step2: both; step3: q only; step4: both; step5: p only; step6: both
+    GradPlan plan(6);
+    for (int s = 0; s < 6; ++s) {
+        const bool has_p = (s != 2), has_q = (s != 0 && s != 4);
+        if (has_p) plan[s].push_back({0, n == 1 ? std::vector<float>{s == 0 ? 0.7f : -0.2f} : det_vals(n, 100 + s)});
+        if (has_q) plan[s].push_back({1, n == 1 ? std::vector<float>{s == 1 ? 0.4f : 0.9f} : det_vals(n, 200 + s)});
+    }
+    for (int s = 0; s < 6; ++s) {
+        apply_grads(ps, plan[s]);
+        opt.step();
+        for (auto& g : plan[s]) (g.first == 0 ? rp : rq).step(g.second, lr, b1, b2, eps, wd, decoupled, ams);
+        expect_close(to_vec(p.data()), rp.w, tag + " p after step " + std::to_string(s + 1));
+        expect_close(to_vec(q.data()), rq.w, tag + " q after step " + std::to_string(s + 1));
+        auto* sp = opt.template get_state<AdamParamState>(&p);
+        auto* sq = opt.template get_state<AdamParamState>(&q);
+        ASSERT_NE(sp, nullptr);
+        EXPECT_EQ(sp->step, rp.t) << tag;
+        if (rq.t > 0) { ASSERT_NE(sq, nullptr); EXPECT_EQ(sq->step, rq.t) << tag; }
+    }
+}
+
+// One factory per optimizer that accepts ParamGroups (weight_decay option given).
+using GroupFactory = std::function<std::unique_ptr<Optimizer>(std::vector<ParamGroup>)>;
+
+std::vector<std::pair<std::string, GroupFactory>> group_factories(double wd) {
+    std::vector<std::pair<std::string, GroupFactory>> f;
+    f.push_back({"SGD", [wd](std::vector<ParamGroup> g) {
+        SGDOptions o(0.1); o.momentum = 0.9; o.weight_decay = wd;
+        return std::unique_ptr<Optimizer>(new SGD(std::move(g), o)); }});
+    f.push_back({"Adam", [wd](std::vector<ParamGroup> g) {
+        AdamOptions o(0.05); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new Adam(std::move(g), o)); }});
+    f.push_back({"AdamW", [wd](std::vector<ParamGroup> g) {
+        AdamWOptions o(0.05); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new AdamW(std::move(g), o)); }});
+    f.push_back({"RMSprop", [wd](std::vector<ParamGroup> g) {
+        RMSpropOptions o(0.01); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new RMSprop(std::move(g), o)); }});
+    f.push_back({"Adagrad", [wd](std::vector<ParamGroup> g) {
+        AdagradOptions o(0.1); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new Adagrad(std::move(g), o)); }});
+    f.push_back({"Adadelta", [wd](std::vector<ParamGroup> g) {
+        AdadeltaOptions o(1.0); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new Adadelta(std::move(g), o)); }});
+    f.push_back({"Adamax", [wd](std::vector<ParamGroup> g) {
+        AdamaxOptions o(0.02); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new Adamax(std::move(g), o)); }});
+    f.push_back({"ASGD", [wd](std::vector<ParamGroup> g) {
+        ASGDOptions o(0.05); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new ASGD(std::move(g), o)); }});
+    f.push_back({"NAdam", [wd](std::vector<ParamGroup> g) {
+        NAdamOptions o(0.02); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new NAdam(std::move(g), o)); }});
+    f.push_back({"RAdam", [wd](std::vector<ParamGroup> g) {
+        RAdamOptions o(0.05); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new RAdam(std::move(g), o)); }});
+    f.push_back({"Lion", [wd](std::vector<ParamGroup> g) {
+        LionOptions o(0.01); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new Lion(std::move(g), o)); }});
+    f.push_back({"SophiaG", [wd](std::vector<ParamGroup> g) {
+        SophiaGOptions o(0.05); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new SophiaG(std::move(g), o)); }});
+    f.push_back({"LAMB", [wd](std::vector<ParamGroup> g) {
+        LAMBOptions o(0.01); o.weight_decay = wd; return std::unique_ptr<Optimizer>(new LAMB(std::move(g), o)); }});
+    f.push_back({"Adafactor", [wd](std::vector<ParamGroup> g) {
+        AdafactorOptions o; o.weight_decay = wd; return std::unique_ptr<Optimizer>(new Adafactor(std::move(g), o)); }});
+    return f;
+}
+
+void drive(Optimizer& opt, const std::vector<nn::Parameter*>& ps, int steps, uint32_t seed) {
+    for (int s = 0; s < steps; ++s) {
+        for (size_t i = 0; i < ps.size(); ++i) {
+            ps[i]->set_grad(make_vec(det_vals(ps[i]->numel(), seed + 100u * static_cast<uint32_t>(s) +
+                                                               static_cast<uint32_t>(i))));
+        }
+        opt.step();
+    }
+}
+
+}  // namespace a06
+
+// ParamGroup contract (optimizer.h): lr is concrete and honored as-is, so lr = 0
+// freezes the group even when options.lr > 0. Baseline: `group.lr > 0 ? group.lr
+// : options.lr` in every optimizer -> the lr=0 group trained with options.lr.
+// (Adafactor excluded: lr <= 0 documents its relative-step schedule.)
+TEST(OptimizersA06, GroupLrZeroFreezesGroup) {
+    for (auto& nf : a06::group_factories(0.1)) {
+        if (nf.first == "Adafactor") continue;
+        const auto init_f = a06::det_vals(9, 1), init_l = a06::det_vals(9, 2);
+        nn::Parameter frozen(a06::make_vec(init_f)), live(a06::make_vec(init_l));
+        std::vector<ParamGroup> groups;
+        groups.emplace_back(std::vector<nn::Parameter*>{&frozen}, 0.0);
+        groups.emplace_back(std::vector<nn::Parameter*>{&live}, 0.05);
+        auto opt = nf.second(std::move(groups));
+        a06::drive(*opt, {&frozen, &live}, 3, 7);
+        EXPECT_EQ(a06::to_vec(frozen.data()), init_f) << nf.first << ": lr=0 group was updated";
+        EXPECT_NE(a06::to_vec(live.data()), init_l) << nf.first << ": lr>0 group did not move";
+    }
+    // AdamKiller has no ParamGroup constructor; the default group's lr is public.
+    const auto init = a06::det_vals(9, 3);
+    nn::Parameter k(a06::make_vec(init));
+    AdamKiller ak(std::vector<nn::Parameter*>{&k}, AdamKillerOptions(0.01));
+    ak.param_groups()[0].lr = 0.0;
+    a06::drive(ak, {&k}, 3, 9);
+    EXPECT_EQ(a06::to_vec(k.data()), init) << "AdamKiller: lr=0 group was updated";
+}
+
+// ParamGroup weight_decay = 0 must mean "no weight decay" even when options carry a
+// non-zero default (standard "no decay for biases / norms" group). Contract checked as
+// an equivalence: {group wd = 0, options wd = 0.1} == {group wd unset, options wd = 0}.
+// Baseline: `group.weight_decay > 0 ? ... : options.weight_decay` applied 0.1.
+TEST(OptimizersA06, GroupWeightDecayZeroHonored) {
+    auto with = a06::group_factories(0.1), without = a06::group_factories(0.0);
+    for (size_t k = 0; k < with.size(); ++k) {
+        const auto init = a06::det_vals(9, 4);
+        nn::Parameter a(a06::make_vec(init)), b(a06::make_vec(init));
+        std::vector<ParamGroup> ga, gb;
+        ga.emplace_back(std::vector<nn::Parameter*>{&a}, 0.05);
+        ga.back().weight_decay = 0.0;
+        gb.emplace_back(std::vector<nn::Parameter*>{&b}, 0.05);
+        auto oa = with[k].second(std::move(ga));
+        auto ob = without[k].second(std::move(gb));
+        a06::drive(*oa, {&a}, 4, 11);
+        a06::drive(*ob, {&b}, 4, 11);
+        EXPECT_EQ(a06::to_vec(a.data()), a06::to_vec(b.data())) << with[k].first << ": group wd=0 not honored";
+    }
+}
+
+// A group that does not set weight_decay inherits options.weight_decay (unchanged
+// behaviour; guards the sentinel default), and the decay really is applied.
+TEST(OptimizersA06, GroupWeightDecayInheritedWhenUnset) {
+    auto with = a06::group_factories(0.1), without = a06::group_factories(0.0);
+    for (size_t k = 0; k < with.size(); ++k) {
+        const auto init = a06::det_vals(9, 5);
+        nn::Parameter a(a06::make_vec(init)), b(a06::make_vec(init)), c(a06::make_vec(init));
+        std::vector<ParamGroup> ga, gb, gc;
+        ga.emplace_back(std::vector<nn::Parameter*>{&a}, 0.05);            // unset -> options (0.1)
+        gb.emplace_back(std::vector<nn::Parameter*>{&b}, 0.05);
+        gb.back().weight_decay = 0.1;                                       // explicit 0.1
+        gc.emplace_back(std::vector<nn::Parameter*>{&c}, 0.05);            // options wd = 0
+        auto oa = with[k].second(std::move(ga));
+        auto ob = without[k].second(std::move(gb));
+        auto oc = without[k].second(std::move(gc));
+        a06::drive(*oa, {&a}, 3, 13);
+        a06::drive(*ob, {&b}, 3, 13);
+        a06::drive(*oc, {&c}, 3, 13);
+        EXPECT_EQ(a06::to_vec(a.data()), a06::to_vec(b.data())) << with[k].first;
+        EXPECT_NE(a06::to_vec(a.data()), a06::to_vec(c.data())) << with[k].first << ": decay had no effect";
+    }
+}
+
+// LBFGS must use the (single) group's lr so that set_lr()/LR schedulers act on it.
+// Baseline used options_.lr, so set_lr(0) still moved the parameters.
+TEST(OptimizersA06, LBFGSUsesGroupLearningRate) {
+    const std::vector<float> init{1.0f, -2.0f, 0.5f};
+    nn::Parameter x(a06::make_vec(init));
+    LBFGS opt(std::vector<nn::Parameter*>{&x}, LBFGSOptions(1.0));
+    opt.set_lr(0.0);
+    auto closure = [&]() -> float {
+        opt.zero_grad();
+        const float* v = x.data().data_ptr<float>();
+        float loss = 0.0f;
+        std::vector<float> g(3);
+        for (int i = 0; i < 3; ++i) { g[i] = 2.0f * v[i]; loss += v[i] * v[i]; }
+        x.set_grad(a06::make_vec(g));
+        return loss;
+    };
+    closure();  // gradient defined before the first step (independent of LBFGSFreshParameters)
+    opt.step(closure);
+    EXPECT_EQ(a06::to_vec(x.data()), init);
 }

@@ -165,7 +165,9 @@ public:
             float step_size = (n_iter == 0 && s_history.empty())
                 ? std::min(1.0f, 1.0f / grad_norm)
                 : 1.0f;
-            step_size *= static_cast<float>(options_.lr);
+            // The group lr (not options_.lr) so that set_lr()/LR schedulers take effect.
+            step_size *= static_cast<float>(param_groups_.empty()
+                ? options_.lr : param_groups_[0].resolve_lr(options_.lr));
 
             // Save state before line search
             prev_x = x_flat;

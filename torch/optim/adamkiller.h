@@ -91,8 +91,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double base_lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double base_lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
@@ -232,7 +232,7 @@ public:
                     // LARS-style trust ratio: scale = weight_norm / (grad_norm + wd * weight_norm)
                     // This prevents lr from exploding when gradients are small
                     if (effective_grad_norm > 1e-8 && weight_norm > 1e-8) {
-                        double denominator = effective_grad_norm + options_.weight_decay * weight_norm;
+                        double denominator = effective_grad_norm + wd * weight_norm;
                         double trust_ratio = weight_norm / denominator;
 
                         // Clamp trust ratio to reasonable range

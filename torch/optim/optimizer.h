@@ -26,11 +26,14 @@ using nn::Parameter;
 // (e.g. lower LR for backbone, higher LR for classifier head).
 //
 // Inheritance semantics:
-//   - `lr` and `weight_decay` always have concrete defaults.
-//   - `momentum`, `betas`, `eps`, `amsgrad` default to "inherit" sentinels
-//     (NaN for doubles, -1 for amsgrad) — when the optimizer sees a sentinel
-//     it falls back to its own options_. This preserves backwards-compat
-//     while allowing per-group overrides.
+//   - `lr` is always concrete and is honored as-is by every optimizer,
+//     including lr = 0 (the group is frozen). The single-vector optimizer
+//     constructors copy options.lr into their default group.
+//   - `weight_decay`, `momentum`, `betas`, `eps`, `amsgrad` default to
+//     "inherit" sentinels (NaN for doubles, -1 for amsgrad) — when the
+//     optimizer sees a sentinel it falls back to its own options_. Any
+//     explicit value, including 0.0 (e.g. the usual "no weight decay for
+//     biases / norms" group), is honored as given.
 //
 // Usage:
 //   std::vector<ParamGroup> groups;
@@ -45,12 +48,13 @@ using nn::Parameter;
 struct ParamGroup {
     std::vector<Parameter*> params;
 
-    // Concrete defaults — always honored by optimizers.
+    // Concrete learning rate — always honored by optimizers (0 = frozen group).
     double lr = 0.01;
-    double weight_decay = 0.0;
 
-    // Per-group overrides for optimizer-specific hyperparameters.
-    // NaN means "inherit from optimizer's default options".
+    // Per-group overrides for optimizer hyperparameters.
+    // NaN means "inherit from optimizer's default options"; explicit values,
+    // including 0.0, are honored.
+    double weight_decay = std::numeric_limits<double>::quiet_NaN();
     double momentum = std::numeric_limits<double>::quiet_NaN();
     double betas[2] = {std::numeric_limits<double>::quiet_NaN(),
                        std::numeric_limits<double>::quiet_NaN()};
@@ -72,6 +76,12 @@ struct ParamGroup {
 
     // Helpers for resolving "inherit" sentinels against an optimizer default.
     static inline bool is_set(double v) { return !std::isnan(v); }
+    inline double resolve_lr(double fallback) const {
+        return is_set(lr) ? lr : fallback;
+    }
+    inline double resolve_weight_decay(double fallback) const {
+        return is_set(weight_decay) ? weight_decay : fallback;
+    }
     inline double resolve_momentum(double fallback) const {
         return is_set(momentum) ? momentum : fallback;
     }
