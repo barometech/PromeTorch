@@ -581,6 +581,16 @@ public:
 
         refresh_numel();
         refresh_contiguous();
+
+        // A02 fix: the trusted_ fast-path promise is "float32, CONTIGUOUS, CPU".
+        // Callers set explicit (possibly non-contiguous, e.g. channels-last) strides
+        // on a tensor created via at::empty() — which pre-marked it trusted. If we keep
+        // trusted_ here, elementwise/linalg fast paths (MathOps is_trusted() branches)
+        // read the buffer linearly and silently ignore the strides. Drop trust whenever
+        // the layout is no longer plain-contiguous.
+        if (!is_contiguous_) {
+            trusted_ = false;
+        }
     }
 
     void resize(IntArrayRef sizes) {
@@ -595,6 +605,11 @@ public:
 
     void set_dtype(ScalarType dtype) {
         dtype_ = dtype;
+        // A02 fix: trusted_ promises float32; a dtype change invalidates that promise
+        // (fast paths would read the buffer as float* regardless of the real dtype).
+        if (dtype != ScalarType::Float) {
+            trusted_ = false;
+        }
     }
 
     size_t itemsize() const {
