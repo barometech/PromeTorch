@@ -25,6 +25,10 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="${PT_BUILD_DIR:-$PROJECT_DIR/build_elbrus}"
 TOOLCHAIN="$PROJECT_DIR/cmake/toolchains/e2k-elbrus.cmake"
 
+# Выбор ISA (-march) и распознавание компилятора Эльбруса — общая логика с
+# cmake/toolchains/e2k-elbrus.cmake; самопроверка: scripts/test_e2k_isa_detect.sh.
+. "$SCRIPT_DIR/e2k_isa_detect.sh"
+
 # Parse CLI flags.
 USE_EML="${PT_USE_EML_BLAS:-ON}"  # default ON; --no-eml выключает.
 for arg in "$@"; do
@@ -116,7 +120,9 @@ check_bin() {
 #   - LCC + lcc++  (Альт под Эльбрус: pkg lcc-c++)
 #   - LCC + l++    (MCST PDK: /opt/mcst/bin/lcc, /opt/mcst/bin/l++)
 #   - gcc-elbrus / g++-elbrus
-#   - system gcc / g++ если поддерживает -march=elbrus-v4
+#   - system gcc / g++, если это LCC (определяет __e2k__): так на E2S
+#     (LCC 1.26.25 стоит как gcc/g++-9). Раньше проверка была пробной
+#     сборкой с -march=elbrus-v4 — компилятор без цели v4 отвергался.
 detect_compiler() {
     # CMake требует FULL PATH в -DCMAKE_CXX_COMPILER, иначе ругается
     # "lcc++ is not a full path and was not found in the PATH" при первом
@@ -134,8 +140,7 @@ detect_compiler() {
         cc="$(command -v gcc-elbrus)"
         cxx="$(command -v g++-elbrus)"
     fi
-    if [ -z "$cxx" ] && command -v gcc >/dev/null 2>&1 && \
-         echo "int main(){return 0;}" | gcc -march=elbrus-v4 -x c - -o /dev/null 2>/dev/null; then
+    if [ -z "$cxx" ] && command -v gcc >/dev/null 2>&1 && e2k_cc_is_e2k gcc; then
         cc="$(command -v gcc)"
         cxx="$(command -v g++)"
     fi
@@ -251,59 +256,29 @@ echo
 #   lcc: error: incorrect argument for "-mtune" switch
 #
 # Стратегия:
-#   - march по умолчанию = ISA версия хоста (elbrus-v4/5/6 — стабильный API)
-#   - mtune по умолчанию = "native" (LCC сам выберет оптимальную модель)
+#   - march = ISA, которую определяет scripts/e2k_isa_detect.sh: ISA по
+#     умолчанию самого компилятора (__iset__ / `cc --version`, имя компилятора
+#     неважно — на E2S LCC стоит как gcc), не выше ISA процессора хоста
+#     (/proc/cpuinfo, lscpu: E2S → v3, E8C/E1C+ → v4, E8C2 → v5,
+#     E16C/E12C/E2C3 → v6). Не определилась — -march не передаём (умолчание
+#     нативного компилятора исполнимо здесь). Фиксированного дефолта нет:
+#     прежний elbrus-v4 на E2S (v3) давал «cannot execute binary file».
+#   - mtune не передаём (LCC сам выберет модель).
 #   - Override через PT_E2K_MARCH / PT_E2K_MTUNE для cross-build.
-detect_e2k_march() {
-    if [ -n "${PT_E2K_MARCH:-}" ]; then
-        echo "$PT_E2K_MARCH"; return
-    fi
-    # LCC version string может содержать ДВА разных формата:
-    #   старый: "lcc:1.29.15:Oct--5-2025:e2k-v4-linux"  (ISA-версия e2k-vN)
-    #   новый:  "lcc:1.29.16:Jan-22-2026:e2k-8c2-linux" (модель e2k-Nc*)
-    # Без матча обоих форматов мы падали на safe-default elbrus-v4 на 8C2,
-    # что давало __iset__=4 → выключало PT_E2K_VNNI → ломало qpmaddubsh →
-    # TP-4 qwen3-4b деградировал 11.4 → 5.0 tok/s (real-world 2026-05-20).
-    if command -v lcc >/dev/null 2>&1; then
-        local t
-        t="$(lcc --version 2>&1 | head -1)"
-        case "$t" in
-            # Формат ISA-версии — наиболее точный
-            *e2k-v6*) echo "elbrus-v6"; return ;;
-            *e2k-v5*) echo "elbrus-v5"; return ;;
-            *e2k-v4*) echo "elbrus-v4"; return ;;
-            *e2k-v3*) echo "elbrus-v3"; return ;;
-            # Формат модели — мапим в ISA: 16C → v6, 8C2/8СВ → v5, 8C → v4
-            *e2k-16c*)                echo "elbrus-v6"; return ;;
-            *e2k-8c2*|*e2k-8cb*)      echo "elbrus-v5"; return ;;
-            *e2k-8c*)                 echo "elbrus-v4"; return ;;
-            *e2k-4c*|*e2k-2c*)        echo "elbrus-v3"; return ;;
-        esac
-    fi
-    # lscpu fallback
-    local model
-    model="$(lscpu 2>/dev/null | awk -F: '/Model name|Имя модели/ {gsub(/^ +/,"",$2); print $2; exit}')"
-    case "$model" in
-        *E16C*|*16С*)            echo "elbrus-v6"; return ;;
-        *E8CB*|*8СВ*|*E8C2*)     echo "elbrus-v5"; return ;;
-        *E8C*|*8С*)              echo "elbrus-v4"; return ;;
-        *E4C*|*4С*|*E2C*|*2С*)   echo "elbrus-v3"; return ;;
-    esac
-    if [ -r /proc/cpuinfo ]; then
-        if grep -qiE "E16C|elbrus-v6"      /proc/cpuinfo; then echo "elbrus-v6"; return; fi
-        if grep -qiE "E8CB|E8C2|elbrus-v5" /proc/cpuinfo; then echo "elbrus-v5"; return; fi
-        if grep -qiE "E8C|elbrus-v4"       /proc/cpuinfo; then echo "elbrus-v4"; return; fi
-        if grep -qiE "E4C|E2C|elbrus-v3"   /proc/cpuinfo; then echo "elbrus-v3"; return; fi
-    fi
-    echo "elbrus-v4"  # safe default — все 8C/8C2/8СВ
-}
-
-export PT_E2K_MARCH="${PT_E2K_MARCH:-$(detect_e2k_march)}"
+PT_E2K_MARCH_EXPLICIT="${PT_E2K_MARCH:-}"
+export PT_E2K_MARCH="${PT_E2K_MARCH:-$(detect_e2k_march "$CC")}"
 # PT_E2K_MTUNE по умолчанию НЕ устанавливается. Если юзер захочет
 # конкретный tuning model — может export'ить вручную. Хардкод
 # -mtune=anything ломал сборку на ряде машин — поэтому только -march.
 echo "[deps] E2K target ISA:"
-echo "       -march=$PT_E2K_MARCH  (ISA version)"
+if [ -n "$PT_E2K_MARCH_EXPLICIT" ]; then
+    echo "       -march=$PT_E2K_MARCH  (явно: PT_E2K_MARCH)"
+elif [ -n "$PT_E2K_MARCH" ]; then
+    echo "       -march=$PT_E2K_MARCH  ($(e2k_detect_explain "$CC"))"
+else
+    echo "       -march НЕ передаём — ISA не определена ($(e2k_detect_explain "$CC"));"
+    echo "       действует умолчание компилятора"
+fi
 if [ -n "${PT_E2K_MTUNE:-}" ]; then
     echo "       -mtune=$PT_E2K_MTUNE  (explicit override)"
 else
@@ -323,6 +298,23 @@ echo
 mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
 
+# Кэш CMake с другим -march (например, от прежнего дефолта elbrus-v4 на E2S)
+# переконфигурировать мало: CMAKE_CXX_FLAGS берутся из кэша (toolchain
+# задаёт их через *_FLAGS_INIT только при первом configure), итоги проб
+# E2K-интринсиков тоже закэшированы. При расхождении — чистый configure.
+if [ -f CMakeCache.txt ]; then
+    if grep -q '^PT_E2K_MARCH:' CMakeCache.txt; then
+        CACHED_MARCH="$(sed -n 's/^PT_E2K_MARCH:[A-Z]*=//p' CMakeCache.txt)"
+    else  # кэш старше этой правки: -march только внутри CMAKE_CXX_FLAGS
+        CACHED_MARCH="$(sed -n 's/^CMAKE_CXX_FLAGS:STRING=.*-march=\([^ ]*\).*$/\1/p' CMakeCache.txt)"
+    fi
+    if [ "$CACHED_MARCH" != "$PT_E2K_MARCH" ]; then
+        echo "[cmake] В кэше -march=${CACHED_MARCH:-<нет>}, нужно ${PT_E2K_MARCH:-<нет>} —"
+        echo "        чистый configure (удаляю $BUILD_DIR/CMakeCache.txt и CMakeFiles/)"
+        rm -rf CMakeCache.txt CMakeFiles
+    fi
+fi
+
 NEED_RECONFIGURE=0
 [ ! -f CMakeCache.txt ] && NEED_RECONFIGURE=1
 [ "${PT_RECONFIGURE:-0}" = "1" ] && NEED_RECONFIGURE=1
@@ -334,6 +326,7 @@ if [ "$NEED_RECONFIGURE" = "1" ]; then
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="$CC" \
         -DCMAKE_CXX_COMPILER="$CXX" \
+        -DPT_E2K_MARCH="$PT_E2K_MARCH" \
         ${PT_E2K_MTUNE:+-DPT_E2K_MTUNE="$PT_E2K_MTUNE"} \
         -DPT_USE_TUDA=ON \
         -DPT_USE_LINQ=OFF \
@@ -346,7 +339,9 @@ if [ "$NEED_RECONFIGURE" = "1" ]; then
 
     echo
     echo "[cmake] Результат поиска зависимостей:"
-    grep -E "EML headers|libnuma found|EML BLAS|NUMA-aware|Found OpenMP|TUDA: " $BUILD_DIR/pt_cmake.log || true
+    # «BLAS (e2k): ...» — итог выбора провайдера (EML / OpenBLAS / TUDA) и
+    # режим (нативная/кросс-сборка); строки «BLAS: ...» — почему так.
+    grep -E "Elbrus toolchain|BLAS|EML headers|libnuma found|NUMA-aware|Found OpenMP|TUDA: " "$BUILD_DIR/pt_cmake.log" || true
     echo
 fi
 

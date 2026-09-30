@@ -17,6 +17,12 @@
 //   - master также участвует в drain (extra worker для small jobs)
 //
 // Ключевые инварианты (предотвращение Round 3 deadlock):
+//   I0. Дескриптор ОДИН на пул, поэтому одновременно его публикует только
+//       один внешний вызывающий: dispatch_mu_ сериализует внешние потоки
+//       (DataLoader-воркеры, OpenMP-потоки vmap, пользовательские потоки).
+//       Без этого два вызывающих перетирали cur_fn_/next_chunk_/done_count_
+//       друг друга: терялись и дублировались чанки, воркеры исполняли
+//       уже разрушенную fn, возможен вечный wait (аудит A16 / R15).
 //   I1. Master НЕ публикует новый descriptor пока все воркеры не ack'нули
 //       предыдущий gen — `slot.ack == prev_gen` для всех слотов.
 //   I2. Воркер всегда перечитывает `state_.n_chunks` ПОСЛЕ observed gen
@@ -25,8 +31,13 @@
 //       не могут случайно claim chunks от prev gen.
 //   I4. `tp_in_parallel` thread_local флаг блокирует nested parallel_for
 //       (превращает его в serial), предотвращая deadlock self-recursion.
+//       Флаг ставится/снимается RAII-guard'ом — исключение его не «залипает».
 //   I5. Watchdog timer — если PT_TP_TIMEOUT_MS установлен, master timeout
-//       на done_count → assert (для отладки, не production).
+//       на done_count → сообщение в stderr (для отладки, не production).
+//   I6. Исключение из fn не выходит за пределы чанка: первое сохраняется,
+//       остальные чанки этого вызова пропускаются, master дожидается ВСЕХ
+//       чанков (ни один воркер больше не держит fn) и только потом
+//       пробрасывает исключение вызывающему — как at::parallel_for.
 //
 // Drop-in replacement для предыдущего ThreadPool.h: API public идентичный.
 // ============================================================================
@@ -38,9 +49,13 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 
 #include "Futex.h"
 
@@ -50,17 +65,110 @@
 #  endif
 #  include <sched.h>
 #  include <pthread.h>
-#  if __has_include(<numa.h>)
-#    include <numa.h>
-#    define C10_HAS_LIBNUMA 1
-#  else
-#    define C10_HAS_LIBNUMA 0
-#  endif
-#else
-#  define C10_HAS_LIBNUMA 0
 #endif
 
 namespace c10 {
+
+namespace detail {
+
+// Список CPU/узлов в формате ядра Linux ("0-3,8-11,15\n").
+// При синтаксической ошибке — пустой вектор (вызывающий считает
+// топологию неизвестной).
+inline std::vector<int> parse_cpu_list(const char* s) {
+    std::vector<int> out;
+    if (!s) return out;
+    const char* p = s;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (*p == '\0') break;
+        if (*p < '0' || *p > '9') return {};
+        char* q = nullptr;
+        const long a = std::strtol(p, &q, 10);
+        long b = a;
+        if (*q == '-') {
+            p = q + 1;
+            if (*p < '0' || *p > '9') return {};
+            b = std::strtol(p, &q, 10);
+        }
+        if (a < 0 || b < a || b > 65535) return {};
+        for (long c = a; c <= b; ++c) out.push_back(static_cast<int>(c));
+        p = q;
+        if (*p == ',') { ++p; continue; }
+        if (*p != '\0' && *p != '\n' && *p != '\r' && *p != ' ' && *p != '\t') return {};
+    }
+    return out;
+}
+
+inline bool read_small_file(const std::string& path, std::string& out) {
+    out.clear();
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char buf[1024];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    std::fclose(f);
+    return true;
+}
+
+// Карта cpu → NUMA-узел из sysfs: <root>/online + <root>/node<N>/cpulist.
+// Пустой результат — топология недоступна (не Linux, /sys не смонтирован).
+// libnuma НЕ нужна: numa_node_of_cpu() в libnuma читает те же файлы.
+inline std::vector<int> read_cpu_to_node_map(const std::string& root) {
+    std::vector<int> map;
+    std::string text;
+    if (!read_small_file(root + "/online", text)) return map;
+    const std::vector<int> nodes = parse_cpu_list(text.c_str());
+    for (int node : nodes) {
+        if (!read_small_file(root + "/node" + std::to_string(node) + "/cpulist", text)) continue;
+        for (int cpu : parse_cpu_list(text.c_str())) {
+            if (cpu >= static_cast<int>(map.size())) map.resize(static_cast<size_t>(cpu) + 1, -1);
+            map[static_cast<size_t>(cpu)] = node;
+        }
+    }
+    return map;
+}
+
+inline const std::vector<int>& system_cpu_to_node_map() {
+#if defined(__linux__) && !defined(_WIN32)
+    static const std::vector<int> m = read_cpu_to_node_map("/sys/devices/system/node");
+#else
+    static const std::vector<int> m;
+#endif
+    return m;
+}
+
+// NUMA-узел CPU. Явный PT_CORES_PER_NODE (эмуляция многоузловой машины)
+// имеет приоритет; иначе реальная топология; неизвестно → 0.
+inline int cpu_numa_node(int cpu, const std::vector<int>& map) {
+    if (cpu < 0) return 0;
+    const char* env = std::getenv("PT_CORES_PER_NODE");
+    if (env && env[0]) {
+        const int v = std::atoi(env);
+        if (v > 0) return cpu / v;
+    }
+    if (cpu < static_cast<int>(map.size()) && map[static_cast<size_t>(cpu)] >= 0) {
+        return map[static_cast<size_t>(cpu)];
+    }
+    return 0;
+}
+
+// CPU, на которых процессу/потоку разрешено исполняться (numactl, taskset,
+// cgroup cpuset сужают этот набор). Пусто — неизвестно (не Linux).
+inline std::vector<int> allowed_cpus() {
+    std::vector<int> v;
+#if defined(__linux__) && !defined(_WIN32)
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &cs)) v.push_back(c);
+        }
+    }
+#endif
+    return v;
+}
+
+}  // namespace detail
 
 // Per-thread NUMA node id. Cached; populated lazily on first call.
 inline thread_local int t_numa_node = -1;
@@ -68,24 +176,12 @@ inline thread_local int t_numa_node = -1;
 inline int current_numa_node() {
     if (t_numa_node >= 0) return t_numa_node;
 #if defined(__linux__) && !defined(_WIN32)
-    int cpu = sched_getcpu();
-    if (cpu < 0) { t_numa_node = 0; return 0; }
-#  if C10_HAS_LIBNUMA
-    if (numa_available() >= 0) {
-        int n = numa_node_of_cpu(cpu);
-        t_numa_node = (n < 0) ? 0 : n;
-        return t_numa_node;
-    }
-#  endif
-    int cores_per = 8;
-    const char* env = std::getenv("PT_CORES_PER_NODE");
-    if (env && env[0]) { int v = std::atoi(env); if (v > 0) cores_per = v; }
-    t_numa_node = cpu / cores_per;
-    return t_numa_node;
+    const int cpu = sched_getcpu();
+    t_numa_node = detail::cpu_numa_node(cpu, detail::system_cpu_to_node_map());
 #else
     t_numa_node = 0;
-    return 0;
 #endif
+    return t_numa_node;
 }
 
 // I4 reentrancy guard. thread_local — каждый воркер свой, master свой.
@@ -94,12 +190,19 @@ inline thread_local bool t_in_parallel = false;
 class ThreadPool {
 public:
     explicit ThreadPool(int num_threads = 0) {
+        allowed_cpus_ = detail::allowed_cpus();
         if (num_threads <= 0) {
             const char* env = std::getenv("PT_NUM_THREADS");
             if (!env || !env[0]) env = std::getenv("OMP_NUM_THREADS");
             if (env && env[0]) {
                 int n = std::atoi(env);
                 if (n > 0) num_threads = n;
+            }
+            if (num_threads <= 0) {
+                // Столько, сколько CPU реально разрешено процессу (numactl /
+                // taskset / cgroup), а не все CPU машины: hardware_concurrency()
+                // под numactl --cpunodebind давал 32 потока на 8 ядер ранга.
+                num_threads = static_cast<int>(allowed_cpus_.size());
             }
             if (num_threads <= 0) {
                 num_threads = static_cast<int>(std::thread::hardware_concurrency());
@@ -122,6 +225,8 @@ public:
     }
 
     ~ThreadPool() {
+        // Дождаться dispatch'а, который ещё исполняет другой поток.
+        std::lock_guard<std::mutex> lk(dispatch_mu_);
         // Сигнал shutdown: stop=true, бамп gen, wake all workers
         stop_.store(1, std::memory_order_release);
         gen_.fetch_add(1, std::memory_order_release);
@@ -137,6 +242,9 @@ public:
     int num_threads() const { return num_workers_; }
 
     // Главный API. Семантика идентична предыдущему ThreadPool::parallel_for.
+    // Потокобезопасен: внешние вызывающие из разных потоков сериализуются (I0).
+    // Исключение из fn пробрасывается вызывающему после завершения всех
+    // чанков этого вызова (I6).
     void parallel_for(int64_t begin, int64_t end,
                       const std::function<void(int64_t, int64_t)>& fn,
                       int64_t min_grain = 1024) {
@@ -166,6 +274,9 @@ public:
         }
         if (n_chunks <= 1) { fn(begin, end); return; }
 
+        // I0: дескриптор один на пул — публикует только один внешний поток.
+        std::lock_guard<std::mutex> dispatch_lock(dispatch_mu_);
+
         // I1: ждём пока все воркеры ack'нули предыдущий gen.
         const uint32_t prev_gen = gen_.load(std::memory_order_relaxed);
         for (int i = 0; i < num_workers_; ++i) {
@@ -189,6 +300,8 @@ public:
         cur_n_chunks_.store(n_chunks, std::memory_order_relaxed);
         next_chunk_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_relaxed);
+        error_flag_.store(false, std::memory_order_relaxed);
+        error_ = nullptr;
 
         // Бампим gen и будим всех — release-store пары с acquire-load
         // в worker_loop'е.
@@ -197,19 +310,20 @@ public:
         futex_wake_all(&gen_);
 
         // Master тоже работает (не ждёт впустую).
-        t_in_parallel = true;
-        for (;;) {
-            const uint32_t k = next_chunk_.fetch_add(1, std::memory_order_acq_rel);
-            if (static_cast<int>(k) >= n_chunks) break;
-            const int64_t s = begin + (int64_t)k * chunk_size;
-            const int64_t e = std::min(s + chunk_size, end);
-            fn(s, e);
-            const uint32_t d = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
-            if (d == static_cast<uint32_t>(n_chunks)) {
-                futex_wake_all(&done_count_);
+        {
+            ParallelRegionGuard in_parallel;
+            for (;;) {
+                const uint32_t k = next_chunk_.fetch_add(1, std::memory_order_acq_rel);
+                if (static_cast<int>(k) >= n_chunks) break;
+                const int64_t s = begin + (int64_t)k * chunk_size;
+                const int64_t e = std::min(s + chunk_size, end);
+                run_chunk(fn, s, e);
+                const uint32_t d = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (d == static_cast<uint32_t>(n_chunks)) {
+                    futex_wake_all(&done_count_);
+                }
             }
         }
-        t_in_parallel = false;
 
         // Ждём пока все chunks dispatched. Spin → futex_wait.
         for (int spin = 0; spin < 1024; ++spin) {
@@ -236,6 +350,19 @@ public:
         // Note: воркеры теперь ack'нут new_gen в своих slot'ах перед тем
         // как уснуть на следующем gen_. Master НЕ ждёт ack здесь —
         // следующий parallel_for сделает это в I1 wait выше.
+
+        // I6: все чанки завершены (done_count_ == n_chunks), fn больше никто
+        // не исполняет — теперь можно пробросить исключение.
+        if (error_flag_.load(std::memory_order_acquire)) {
+            std::exception_ptr ep;
+            {
+                std::lock_guard<std::mutex> g(error_mu_);
+                ep = error_;
+                error_ = nullptr;
+            }
+            error_flag_.store(false, std::memory_order_relaxed);
+            if (ep) std::rethrow_exception(ep);
+        }
     }
 
     void parallel_for(int64_t n, const std::function<void(int64_t, int64_t)>& fn) {
@@ -248,17 +375,36 @@ private:
         uint32_t pad[15];  // pad до 64 байт
     };
 
+    // I4: t_in_parallel на время drain'а; снимается и при исключении.
+    struct ParallelRegionGuard {
+        bool prev;
+        ParallelRegionGuard() : prev(t_in_parallel) { t_in_parallel = true; }
+        ~ParallelRegionGuard() { t_in_parallel = prev; }
+    };
+
+    // I6: исполнение одного чанка. После первой ошибки остальные чанки
+    // пропускаются (результат вызова всё равно недействителен).
+    void run_chunk(const std::function<void(int64_t, int64_t)>& fn,
+                   int64_t s, int64_t e) noexcept {
+        if (error_flag_.load(std::memory_order_relaxed)) return;
+        try {
+            fn(s, e);
+        } catch (...) {
+            std::lock_guard<std::mutex> g(error_mu_);
+            if (!error_) error_ = std::current_exception();
+            error_flag_.store(true, std::memory_order_release);
+        }
+    }
+
     void worker_loop(int worker_id) {
 #if defined(__linux__) && !defined(_WIN32)
-        // Pin доступен через PT_PIN_THREADS=1, но для TP-режима
-        // (numactl --cpunodebind) НЕ устанавливается — иначе воркеры
-        // ranks 1-3 пытаются pin'нуться вне их cpuset → kernel клампит
-        // их на одно ядро (см. scripts/run_tp_elbrus.sh guard).
+        // PT_PIN_THREADS=1: воркер i закрепляется на i-м CPU из РАЗРЕШЁННОГО
+        // процессу набора (sched_getaffinity), а не на абсолютном CPU i.
+        // Раньше под numactl --cpunodebind=N воркеры рангов 1..3 уезжали на
+        // CPU узла 0 (1.4 tok/s в TP-4, bisect 2026-04-30).
         const char* pin = std::getenv("PT_PIN_THREADS");
-        if (pin && pin[0] == '1') {
-            int ncpu = static_cast<int>(std::thread::hardware_concurrency());
-            if (ncpu <= 0) ncpu = 1;
-            int cpu = worker_id % ncpu;
+        if (pin && pin[0] == '1' && !allowed_cpus_.empty()) {
+            const int cpu = allowed_cpus_[static_cast<size_t>(worker_id) % allowed_cpus_.size()];
             cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(cpu, &cs);
             pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
         }
@@ -284,19 +430,20 @@ private:
 
             // Drain chunks. master также drain'ит — race на next_chunk_
             // отрабатывается atomic fetch_add.
-            t_in_parallel = true;
-            for (;;) {
-                const uint32_t k = next_chunk_.fetch_add(1, std::memory_order_acq_rel);
-                if (static_cast<int>(k) >= n_chunks) break;
-                const int64_t s = cur_begin_ + (int64_t)k * cur_chunk_;
-                const int64_t e = std::min(s + cur_chunk_, cur_end_);
-                (*cur_fn_)(s, e);
-                const uint32_t d = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (d == static_cast<uint32_t>(n_chunks)) {
-                    futex_wake_all(&done_count_);
+            {
+                ParallelRegionGuard in_parallel;
+                for (;;) {
+                    const uint32_t k = next_chunk_.fetch_add(1, std::memory_order_acq_rel);
+                    if (static_cast<int>(k) >= n_chunks) break;
+                    const int64_t s = cur_begin_ + (int64_t)k * cur_chunk_;
+                    const int64_t e = std::min(s + cur_chunk_, cur_end_);
+                    run_chunk(*cur_fn_, s, e);
+                    const uint32_t d = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    if (d == static_cast<uint32_t>(n_chunks)) {
+                        futex_wake_all(&done_count_);
+                    }
                 }
             }
-            t_in_parallel = false;
 
             // Ack текущий gen → master разрешит следующий dispatch
             slots_[worker_id].ack.store(observed_gen, std::memory_order_release);
@@ -305,10 +452,14 @@ private:
 
     int num_workers_ = 0;
     uint32_t watchdog_ms_ = 0;
+    std::vector<int> allowed_cpus_;   // affinity процесса на момент создания
 
     // Workers
     std::vector<std::thread>  workers_;
     std::unique_ptr<Slot[]>   slots_;
+
+    // I0: один внешний dispatch за раз.
+    std::mutex dispatch_mu_;
 
     // Synchronization
     std::atomic<uint32_t> gen_{0};
@@ -316,6 +467,11 @@ private:
     std::atomic<uint32_t> done_count_{0};
     std::atomic<int>      cur_n_chunks_{0};
     std::atomic<uint32_t> stop_{0};
+    std::atomic<bool>     error_flag_{false};
+
+    // I6: первое исключение текущего dispatch'а.
+    std::mutex         error_mu_;
+    std::exception_ptr error_;
 
     // Descriptor (master-written under wait_workers_idle protection)
     const std::function<void(int64_t,int64_t)>* cur_fn_ = nullptr;

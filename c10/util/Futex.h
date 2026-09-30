@@ -19,6 +19,7 @@
 #  include <linux/futex.h>
 #  include <sys/syscall.h>
 #  include <unistd.h>
+#  include <cerrno>
 #  include <climits>
 #elif defined(_WIN32)
 #  ifndef NOMINMAX
@@ -55,7 +56,9 @@ inline void futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) {
 #endif
 }
 
-// Sleep до timeout_ms или wake. Returns true если wake'нулся раньше timeout.
+// Sleep до timeout_ms или wake. Returns false ТОЛЬКО при истёкшем таймауте;
+// true — разбудили, значение уже не expected (EAGAIN) или прервал сигнал
+// (EINTR). Раньше EAGAIN/EINTR считались таймаутом → ложные «watchdog fire».
 inline bool futex_wait_timed(std::atomic<uint32_t>* addr,
                               uint32_t expected,
                               uint32_t timeout_ms) {
@@ -68,7 +71,7 @@ inline bool futex_wait_timed(std::atomic<uint32_t>* addr,
                         FUTEX_WAIT,
                         expected,
                         &ts, nullptr, 0);
-    return rc == 0;  // 0 = woken, -1 = timeout/error
+    return rc == 0 || errno != ETIMEDOUT;
 #elif defined(_WIN32)
     uint32_t cmp = expected;
     return WaitOnAddress(reinterpret_cast<volatile void*>(addr),
