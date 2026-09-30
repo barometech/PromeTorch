@@ -81,19 +81,25 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "Adadelta");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
                 auto* state = get_or_create_state<AdadeltaParamState>(param);
                 state->step++;
 
-                // Initialize state
+                // Initialize state (parameter dtype)
                 if (!state->square_avg.defined()) {
-                    state->square_avg = at::zeros(param->sizes());
-                    state->acc_delta = at::zeros(param->sizes());
+                    state->square_avg = detail::zeros_state(*param);
+                    state->acc_delta = detail::zeros_state(*param);
                 }
+                detail::check_state_buffer(state->square_avg, *param, "Adadelta", "square_avg");
+                detail::check_state_buffer(state->acc_delta, *param, "Adadelta", "acc_delta");
 
                 // Weight decay
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 // square_avg = rho * square_avg + (1-rho) * g^2
@@ -114,7 +120,8 @@ public:
                 state->acc_delta.addcmul_(delta, delta, at::Scalar(1.0 - rho));
 
                 // param -= lr * delta
-                param->data().sub_(delta, at::Scalar(lr));
+                pdata.sub_(delta, at::Scalar(lr));
+                pw.commit();
             }
         }
     }

@@ -11,11 +11,13 @@
 
 #include "torch/optim/optim.h"
 #include "torch/optim/adamkiller.h"
+#include "torch/optim/ema.h"
 #include "torch/nn/parameter.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -1513,4 +1515,239 @@ TEST(OptimizersA06, AdamWAmsgradUsesMaxSecondMoment) {
         ASSERT_TRUE(st->max_exp_avg_sq.defined());
         a06::expect_close(a06::to_vec(st->max_exp_avg_sq), ref.vmax, "max_exp_avg_sq");
     }
+}
+
+namespace a06 {
+
+using ParamFactory = std::function<std::unique_ptr<Optimizer>(std::vector<nn::Parameter*>)>;
+
+// Every step()-driven optimizer through its (params, options) constructor.
+std::vector<std::pair<std::string, ParamFactory>> param_factories() {
+    std::vector<std::pair<std::string, ParamFactory>> f;
+    for (auto& g : group_factories(0.01)) {
+        auto make_group = g.second;
+        f.push_back({g.first, [make_group](std::vector<nn::Parameter*> ps) {
+            std::vector<ParamGroup> groups;
+            groups.emplace_back(std::move(ps), 0.05);
+            return make_group(std::move(groups));
+        }});
+    }
+    f.push_back({"AdamKiller", [](std::vector<nn::Parameter*> ps) {
+        return std::unique_ptr<Optimizer>(new AdamKiller(std::move(ps), AdamKillerOptions(0.01))); }});
+    return f;
+}
+
+Tensor make_double(const std::vector<float>& v) {
+    return make_vec(v).to(c10::ScalarType::Double);
+}
+
+std::vector<double> to_dvec(const Tensor& t) {
+    Tensor c = t.contiguous().to(c10::ScalarType::Double);
+    const double* p = c.data_ptr<double>();
+    return std::vector<double>(p, p + c.numel());
+}
+
+// logical [r, c] values held by a transposed (non-contiguous) view of a [c, r] buffer
+Tensor make_transposed_view(const std::vector<float>& v, int64_t r, int64_t c) {
+    Tensor store = at::zeros({c, r});
+    float* p = store.mutable_data_ptr<float>();
+    for (int64_t i = 0; i < r; ++i)
+        for (int64_t j = 0; j < c; ++j) p[j * r + i] = v[static_cast<size_t>(i * c + j)];
+    return store.t();
+}
+
+}  // namespace a06
+
+// Float64 parameters (reachable via Module::double()) must be updated in FP64.
+// Baseline: state was created as float32 and the fused / raw-pointer paths read the
+// double buffers as float -> NaN or garbage in every optimizer except SGD.
+// (1) Adam, AdamW, AdamW+AMSGrad, SGD+momentum against the FP64 closed form (1e-12).
+TEST(OptimizersA06, DoubleParametersMatchFP64Reference) {
+    const auto init = a06::det_vals(45, 41);
+    {
+        nn::Parameter p(a06::make_double(init));
+        AdamOptions o(0.05); o.weight_decay = 0.01;
+        Adam opt(std::vector<nn::Parameter*>{&p}, o);
+        a06::AdamRef ref(init);
+        for (int s = 0; s < 5; ++s) {
+            const auto g = a06::det_vals(45, 500 + static_cast<uint32_t>(s));
+            p.set_grad(a06::make_double(g));
+            opt.step();
+            ref.step(g, 0.05, 0.9, 0.999, 1e-8, 0.01, false, false);
+        }
+        const auto got = a06::to_dvec(p.data());
+        for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], ref.w[i], 1e-12) << "Adam double [" << i << "]";
+    }
+    for (bool ams : {false, true}) {
+        nn::Parameter p(a06::make_double(init));
+        AdamWOptions o(0.05); o.weight_decay = 0.1; o.amsgrad = ams;
+        AdamW opt(std::vector<nn::Parameter*>{&p}, o);
+        a06::AdamRef ref(init);
+        for (int s = 0; s < 5; ++s) {
+            auto g = a06::det_vals(45, 600 + static_cast<uint32_t>(s));
+            if (s > 0) for (auto& x : g) x *= 0.1f;
+            p.set_grad(a06::make_double(g));
+            opt.step();
+            ref.step(g, 0.05, 0.9, 0.999, 1e-8, 0.1, true, ams);
+        }
+        const auto got = a06::to_dvec(p.data());
+        for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], ref.w[i], 1e-12) << "AdamW double ams=" << ams;
+    }
+    {
+        nn::Parameter p(a06::make_double(init));
+        SGDOptions o(0.05); o.momentum = 0.9; o.weight_decay = 0.01;
+        SGD opt(std::vector<nn::Parameter*>{&p}, o);
+        a06::SGDRef ref(init);
+        for (int s = 0; s < 5; ++s) {
+            const auto g = a06::det_vals(45, 700 + static_cast<uint32_t>(s));
+            p.set_grad(a06::make_double(g));
+            opt.step();
+            ref.step(g, 0.05, 0.9, 0.0, 0.01, false);
+        }
+        const auto got = a06::to_dvec(p.data());
+        for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], ref.w[i], 1e-12) << "SGD double [" << i << "]";
+    }
+}
+
+// (2) Every optimizer: a Float64 run either matches the Float32 run of the same inputs
+// to float32 precision, or (float32-only optimizers) is rejected with an exception.
+TEST(OptimizersA06, DoubleParametersAllOptimizers) {
+    for (auto& nf : a06::param_factories()) {
+        const auto init = a06::det_vals(12, 43);
+        nn::Parameter pf(a06::make_vec(init)), pd(a06::make_double(init));
+        auto of = nf.second({&pf});
+        auto od = nf.second({&pd});
+        bool rejected = false;
+        for (int s = 0; s < 4 && !rejected; ++s) {
+            const auto g = a06::det_vals(12, 800 + static_cast<uint32_t>(s));
+            pf.set_grad(a06::make_vec(g));
+            pd.set_grad(a06::make_double(g));
+            of->step();
+            try {
+                od->step();
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+        }
+        if (rejected) {
+            EXPECT_EQ(nf.first, "AdamKiller") << nf.first << " rejected float64 parameters";
+            continue;
+        }
+        const auto f = a06::to_vec(pf.data());
+        const auto d = a06::to_dvec(pd.data());
+        for (size_t i = 0; i < f.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(d[i])) << nf.first << " float64 update is not finite";
+            EXPECT_NEAR(d[i], f[i], 1e-5 + 1e-5 * std::fabs(f[i])) << nf.first << " [" << i << "]";
+        }
+    }
+}
+
+// Unsupported parameter dtypes must be rejected explicitly. Baseline Adam ran its fused
+// float32 kernel over a Float16 buffer (heap-buffer-overflow under ASan; see
+// audit logs baseline_asan_misc_half_adam.log).
+TEST(OptimizersA06, UnsupportedParameterDtypeRejected) {
+    for (auto& nf : a06::param_factories()) {
+        nn::Parameter p(at::zeros({64}, at::TensorOptions().dtype(c10::ScalarType::Half)));
+        p.set_grad(at::zeros({64}, at::TensorOptions().dtype(c10::ScalarType::Half)));
+        auto opt = nf.second({&p});
+        EXPECT_THROW(opt->step(), std::exception) << nf.first << " accepted a Float16 parameter";
+    }
+    nn::Parameter p(at::zeros({4}, at::TensorOptions().dtype(c10::ScalarType::Half)));
+    p.set_grad(at::zeros({4}, at::TensorOptions().dtype(c10::ScalarType::Half)));
+    LBFGS lbfgs(std::vector<nn::Parameter*>{&p}, LBFGSOptions(1.0));
+    EXPECT_THROW(lbfgs.step([]() { return 0.0f; }), std::exception) << "LBFGS accepted a Float16 parameter";
+}
+
+// A gradient whose dtype or shape differs from its parameter must be rejected: the fused
+// kernels index the gradient with the parameter's numel (baseline: silent reinterpretation
+// of a float64 gradient / out-of-bounds read of a smaller gradient).
+TEST(OptimizersA06, GradientDtypeOrShapeMismatchRejected) {
+    for (auto& nf : a06::param_factories()) {
+        {
+            nn::Parameter p(a06::make_vec(a06::det_vals(16, 1)));
+            p.set_grad(a06::make_double(a06::det_vals(16, 2)));
+            auto opt = nf.second({&p});
+            EXPECT_THROW(opt->step(), std::exception) << nf.first << ": float64 grad for float32 param";
+        }
+        {
+            nn::Parameter p(a06::make_vec(a06::det_vals(16, 3)));
+            p.set_grad(a06::make_vec(a06::det_vals(8, 4)));
+            auto opt = nf.second({&p});
+            EXPECT_THROW(opt->step(), std::exception) << nf.first << ": 8-element grad for 16-element param";
+        }
+    }
+}
+
+// Optimizer state loaded from another model (load_optimizer_state) must be rejected
+// before any kernel indexes it. Baseline Adam ran a 4096-element step on 2048-element
+// exp_avg / exp_avg_sq buffers (heap-buffer-overflow under ASan,
+// baseline_asan_misc_state_mismatch.log).
+TEST(OptimizersA06, MismatchedLoadedStateRejected) {
+    const std::string path = ::testing::TempDir() + "a06_mismatched_state.ptor";
+    for (auto& nf : a06::param_factories()) {
+        {
+            nn::Parameter small(at::ones({2048}));
+            auto opt = nf.second({&small});
+            small.set_grad(at::ones({2048}));
+            opt->step();
+            opt->save_optimizer_state(path);
+        }
+        nn::Parameter big(at::ones({4096}));
+        auto opt = nf.second({&big});
+        big.set_grad(at::ones({4096}));
+        bool loaded_state = false;
+        try {
+            opt->load_optimizer_state(path);
+            loaded_state = !opt->state_dict().param_states.empty();
+        } catch (const std::exception&) {
+            continue;  // rejected at load time: fine
+        }
+        if (!loaded_state) continue;  // nothing to mismatch (optimizer keeps no state)
+        EXPECT_THROW(opt->step(), std::exception) << nf.first << " stepped with mismatched loaded state";
+    }
+    std::remove(path.c_str());
+}
+
+// A non-contiguous parameter (transposed view) and a non-contiguous gradient must be
+// updated element-for-element like their contiguous copies. Baseline: fused kernels and
+// several in-place ops walked the physical buffer, mixing elements (8 of 16 optimizers
+// wrong for a transposed parameter, 9 of 16 for a transposed gradient, RMSprop -> NaN).
+TEST(OptimizersA06, NonContiguousParameterAndGradient) {
+    const int64_t r = 5, c = 9;
+    for (auto& nf : a06::param_factories()) {
+        for (int mode = 1; mode <= 2; ++mode) {
+            const auto init = a06::det_vals(r * c, 51);
+            nn::Parameter ref_p(a06::make_vec(init).reshape({r, c}).contiguous());
+            nn::Parameter nc_p(mode == 1 ? a06::make_transposed_view(init, r, c)
+                                         : a06::make_vec(init).reshape({r, c}).contiguous());
+            ASSERT_EQ(nc_p.data().is_contiguous(), mode != 1);
+            auto o_ref = nf.second({&ref_p});
+            auto o_nc = nf.second({&nc_p});
+            for (int s = 0; s < 3; ++s) {
+                const auto g = a06::det_vals(r * c, 900 + static_cast<uint32_t>(s));
+                ref_p.set_grad(a06::make_vec(g).reshape({r, c}).contiguous());
+                nc_p.set_grad(mode == 2 ? a06::make_transposed_view(g, r, c)
+                                        : a06::make_vec(g).reshape({r, c}).contiguous());
+                o_ref->step();
+                o_nc->step();
+            }
+            // Fused CPU kernels (contiguous) and the per-parameter tensor path
+            // (non-contiguous) round differently: compare to float32 tolerance.
+            const auto want = a06::to_vec(ref_p.data());
+            a06::expect_close(a06::to_vec(nc_p.data()), std::vector<double>(want.begin(), want.end()),
+                              nf.first + (mode == 1 ? ": transposed parameter" : ": transposed gradient"));
+        }
+    }
+}
+
+// EMA of float64 parameters: shadow = decay * shadow + (1 - decay) * w in FP64.
+// Baseline read both buffers as float32 (garbage).
+TEST(OptimizersA06, EMAFloat64Parameters) {
+    nn::Parameter p(a06::make_double({1.0f, -2.0f, 0.5f}));
+    EMA ema(std::vector<nn::Parameter*>{&p}, 0.5f);
+    p.data().copy_(a06::make_double({3.0f, 0.0f, -0.5f}));
+    ema.update();
+    const auto sh = a06::to_dvec(ema.shadow().at(&p));
+    const std::vector<double> expect{2.0, -1.0, 0.0};
+    for (size_t i = 0; i < 3; ++i) EXPECT_NEAR(sh[i], expect[i], 1e-12) << i;
 }

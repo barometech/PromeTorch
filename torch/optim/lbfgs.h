@@ -81,7 +81,11 @@ public:
         // Gather all parameters into a flat vector for L-BFGS
         auto params = all_params_with_grad();
         int64_t total_numel = 0;
-        for (auto* p : params) total_numel += p->numel();
+        for (auto* p : params) {
+            // The flat work vectors are float32: float32 CPU parameters only.
+            detail::check_param_grad(*p, p->grad(), "LBFGS", /*supports_double=*/false);
+            total_numel += p->numel();
+        }
 
         if (total_numel == 0) return 0.0f;
 

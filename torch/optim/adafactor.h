@@ -111,6 +111,11 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "Adafactor");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
+                const auto state_opts = at::TensorOptions().dtype(param->data().dtype());
 
                 auto* state = get_or_create_state<AdafactorParamState>(param);
                 state->step++;
@@ -121,27 +126,38 @@ public:
                 bool factored = (ndim >= 2);
 
                 if (factored) {
+                    std::vector<int64_t> row_shape(sizes.begin(), sizes.end() - 1);
+                    std::vector<int64_t> col_shape(sizes.begin(), sizes.end());
+                    col_shape.erase(col_shape.end() - 2);
                     if (!state->exp_avg_sq_row.defined()) {
-                        std::vector<int64_t> row_shape(sizes.begin(), sizes.end() - 1);
-                        std::vector<int64_t> col_shape(sizes.begin(), sizes.end());
-                        col_shape.erase(col_shape.end() - 2);
-                        state->exp_avg_sq_row = at::zeros(row_shape);
-                        state->exp_avg_sq_col = at::zeros(col_shape);
+                        state->exp_avg_sq_row = at::zeros(row_shape, state_opts);
+                        state->exp_avg_sq_col = at::zeros(col_shape, state_opts);
                     }
+                    PT_CHECK_MSG(state->exp_avg_sq_col.defined() &&
+                                     state->exp_avg_sq_row.sizes() == c10::IntArrayRef(row_shape) &&
+                                     state->exp_avg_sq_col.sizes() == c10::IntArrayRef(col_shape) &&
+                                     state->exp_avg_sq_row.dtype() == param->data().dtype() &&
+                                     state->exp_avg_sq_col.dtype() == param->data().dtype(),
+                                 "Adafactor: factored second-moment state does not match its parameter; "
+                                 "was it loaded from a different model?");
                 } else {
                     if (!state->exp_avg_sq.defined()) {
-                        state->exp_avg_sq = at::zeros(param->sizes());
+                        state->exp_avg_sq = detail::zeros_state(*param);
                     }
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "Adafactor", "exp_avg_sq");
                 }
                 if (beta1 > 0.0 && !state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                }
+                if (beta1 > 0.0) {
+                    detail::check_state_buffer(state->exp_avg, *param, "Adafactor", "exp_avg");
                 }
 
                 // Parameter RMS for scale_parameter / lr_t
                 double rms_p = 0.0;
                 {
-                    Tensor norm_p = param->data().norm(at::Scalar(2));
-                    double n = static_cast<double>(norm_p.data_ptr<float>()[0]);
+                    Tensor norm_p = pdata.norm(at::Scalar(2));
+                    double n = detail::scalar_value(norm_p);
                     int64_t numel = param->numel();
                     rms_p = numel > 0 ? n / std::sqrt(static_cast<double>(numel)) : 0.0;
                 }
@@ -197,7 +213,7 @@ public:
                 // Clip update by RMS / clip_threshold
                 {
                     Tensor norm_u = update.norm(at::Scalar(2));
-                    double n = static_cast<double>(norm_u.data_ptr<float>()[0]);
+                    double n = detail::scalar_value(norm_u);
                     int64_t numel = param->numel();
                     double rms_u = numel > 0 ? n / std::sqrt(static_cast<double>(numel)) : 0.0;
                     double scale = std::max(1.0, rms_u / clip_threshold);
@@ -214,11 +230,12 @@ public:
 
                 // Decoupled weight decay
                 if (wd != 0.0) {
-                    param->data().mul_(at::Scalar(1.0 - lr_t * wd));
+                    pdata.mul_(at::Scalar(1.0 - lr_t * wd));
                 }
 
                 // p -= lr_t * update
-                param->data().sub_(update, at::Scalar(lr_t));
+                pdata.sub_(update, at::Scalar(lr_t));
+                pw.commit();
             }
         }
     }

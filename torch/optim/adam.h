@@ -119,6 +119,8 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "Adam", /*supports_double=*/true,
+                                         /*supports_cuda=*/true);
 
                 // Get or create state
                 auto* state = get_or_create_state<AdamParamState>(param);
@@ -126,12 +128,12 @@ public:
                 // Increment step counter
                 state->step++;
 
-                // Initialize moment buffers
+                // Initialize moment buffers (parameter dtype)
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
                     if (amsgrad) {
-                        state->max_exp_avg_sq = at::zeros(param->sizes());
+                        state->max_exp_avg_sq = detail::zeros_state(*param);
                     }
 #ifdef PT_USE_CUDA
                     if (param->data().is_cuda()) {
@@ -151,6 +153,24 @@ public:
 #endif
                 if (is_cuda) {
                     step_cuda(param, grad, state, lr, wd, beta1, beta2, eps, amsgrad);
+                    continue;
+                }
+
+                // The fused kernel indexes parameter, gradient and state buffers with
+                // the parameter's numel: validate the (possibly loaded) state first.
+                if (amsgrad && !state->max_exp_avg_sq.defined()) {
+                    state->max_exp_avg_sq = detail::zeros_state(*param);
+                }
+                detail::check_state_buffer(state->exp_avg, *param, "Adam", "exp_avg");
+                detail::check_state_buffer(state->exp_avg_sq, *param, "Adam", "exp_avg_sq");
+                if (amsgrad) {
+                    detail::check_state_buffer(state->max_exp_avg_sq, *param, "Adam", "max_exp_avg_sq");
+                }
+
+                // Float64 or non-contiguous parameters: per-parameter tensor ops
+                if (param->data().dtype() != c10::ScalarType::Float ||
+                    !param->data().is_contiguous()) {
+                    step_tensor_ops(param, grad, state, lr, wd, beta1, beta2, eps, amsgrad);
                     continue;
                 }
 
@@ -204,6 +224,32 @@ private:
         }
         buckets.push_back(AdamStepBucket{step, {}, {}});
         return buckets.back();
+    }
+
+    // CPU per-parameter update with dtype-dispatched tensor ops (Float64 or
+    // non-contiguous parameters); same math as the fused kernel.
+    static void step_tensor_ops(Parameter* param, const Tensor& grad_in, AdamParamState* state,
+                                double lr, double wd, double beta1, double beta2, double eps,
+                                bool amsgrad) {
+        detail::ContiguousParam pw(*param);
+        Tensor& p = pw.get();
+        Tensor g = grad_in.contiguous();
+        if (wd != 0.0) g = g.add(p, at::Scalar(wd));
+        state->exp_avg.mul_(at::Scalar(beta1));
+        state->exp_avg.add_(g, at::Scalar(1.0 - beta1));
+        state->exp_avg_sq.mul_(at::Scalar(beta2));
+        state->exp_avg_sq.addcmul_(g, g, at::Scalar(1.0 - beta2));
+        Tensor second_moment = state->exp_avg_sq;
+        if (amsgrad) {
+            state->max_exp_avg_sq = at::maximum(state->max_exp_avg_sq, state->exp_avg_sq);
+            second_moment = state->max_exp_avg_sq;
+        }
+        const double bc1 = 1.0 - std::pow(beta1, static_cast<double>(state->step));
+        const double bc2 = 1.0 - std::pow(beta2, static_cast<double>(state->step));
+        Tensor denom = second_moment.sqrt().div(at::Scalar(std::sqrt(bc2)));
+        denom.add_(at::Scalar(eps));
+        p.addcdiv_(state->exp_avg, denom, at::Scalar(-lr / bc1));
+        pw.commit();
     }
 
 private:
@@ -324,6 +370,8 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "AdamW", /*supports_double=*/true,
+                                         /*supports_cuda=*/true);
 
                 // Get or create state
                 auto* state = get_or_create_state<AdamParamState>(param);
@@ -331,12 +379,12 @@ public:
                 // Increment step counter
                 state->step++;
 
-                // Initialize moment buffers
+                // Initialize moment buffers (parameter dtype)
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
                     if (amsgrad) {
-                        state->max_exp_avg_sq = at::zeros(param->sizes());
+                        state->max_exp_avg_sq = detail::zeros_state(*param);
                     }
 #ifdef PT_USE_CUDA
                     if (param->data().is_cuda()) {
@@ -354,13 +402,29 @@ public:
 #ifdef PT_USE_CUDA
                 is_cuda = param->data().is_cuda();
 #endif
-                if (is_cuda || amsgrad ||
-                    param->data().dtype() != c10::ScalarType::Float) {
-                    // Fallback: original per-parameter path
-                    if (wd != 0.0) {
-                        param->data().mul_(at::Scalar(1.0 - lr * wd));
+                if (!is_cuda) {
+                    // Validate (possibly loaded) state before any kernel indexes it.
+                    if (amsgrad && !state->max_exp_avg_sq.defined()) {
+                        state->max_exp_avg_sq = detail::zeros_state(*param);
                     }
-                    Tensor grad_cpu = grad;
+                    detail::check_state_buffer(state->exp_avg, *param, "AdamW", "exp_avg");
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "AdamW", "exp_avg_sq");
+                    if (amsgrad) {
+                        detail::check_state_buffer(state->max_exp_avg_sq, *param, "AdamW", "max_exp_avg_sq");
+                    }
+                }
+                if (is_cuda || amsgrad ||
+                    param->data().dtype() != c10::ScalarType::Float ||
+                    !param->data().is_contiguous()) {
+                    // Fallback: per-parameter path. On CPU it works on a contiguous
+                    // tensor (written back for non-contiguous parameters).
+                    std::unique_ptr<detail::ContiguousParam> pw;
+                    if (!is_cuda) pw.reset(new detail::ContiguousParam(*param));
+                    Tensor pdata = pw ? pw->get() : param->data();
+                    if (wd != 0.0) {
+                        pdata.mul_(at::Scalar(1.0 - lr * wd));
+                    }
+                    Tensor grad_cpu = is_cuda ? grad : grad.contiguous();
                     Tensor exp_avg_cpu = state->exp_avg;
                     Tensor exp_avg_sq_cpu = state->exp_avg_sq;
 #ifdef PT_USE_CUDA
@@ -400,7 +464,7 @@ public:
                     Tensor denom = second_moment.sqrt().div(at::Scalar(std::sqrt(bc2)));
                     denom.add_(at::Scalar(eps));
                     double step_size = lr / bc1;
-                    Tensor param_cpu = param->data();
+                    Tensor param_cpu = pdata;
 #ifdef PT_USE_CUDA
                     if (is_cuda) param_cpu = at::to_cpu(param->data());
 #endif
@@ -408,6 +472,7 @@ public:
 #ifdef PT_USE_CUDA
                     if (is_cuda) at::cuda_ops::copy_(param->data(), at::to_cuda(param_cpu));
 #endif
+                    if (pw) pw->commit();
                     continue;
                 }
 

@@ -100,6 +100,73 @@ struct ParamGroup {
 };
 
 // ============================================================================
+// Per-parameter guards shared by the optimizers
+// ============================================================================
+// The fused CPU kernels and several ATen in-place ops used by the optimizers
+// read parameter / gradient / state buffers as raw contiguous arrays of the
+// parameter's numel. These helpers make every step either operate on buffers
+// that satisfy that contract or fail with an explicit error, instead of
+// reinterpreting other dtypes as float or indexing past a smaller buffer.
+namespace detail {
+
+// dtype / shape / device of the parameter and its gradient.
+//   supports_double: the update runs through dtype-dispatched tensor ops;
+//   supports_cuda:   the optimizer has a CUDA code path.
+inline void check_param_grad(const Parameter& p, const Tensor& grad, const char* opt,
+                             bool supports_double = true, bool supports_cuda = false) {
+    const c10::ScalarType dt = p.data().dtype();
+    PT_CHECK_MSG(dt == c10::ScalarType::Float || (supports_double && dt == c10::ScalarType::Double),
+                 opt, ": unsupported parameter dtype ", c10::toString(dt),
+                 supports_double ? " (supported: Float, Double)" : " (supported: Float)");
+    PT_CHECK_MSG(grad.dtype() == dt, opt, ": gradient dtype ", c10::toString(grad.dtype()),
+                 " does not match parameter dtype ", c10::toString(dt));
+    PT_CHECK_MSG(grad.sizes() == p.data().sizes(), opt,
+                 ": gradient shape does not match parameter shape");
+    PT_CHECK_MSG(supports_cuda || !p.data().is_cuda(), opt,
+                 ": CUDA parameters are not supported by this optimizer");
+}
+
+// Zero-initialized state buffer with the parameter's shape and dtype (CPU;
+// CUDA-capable optimizers move it with at::to_cuda as before).
+inline Tensor zeros_state(const Parameter& p) {
+    return at::zeros(p.sizes(), at::TensorOptions().dtype(p.data().dtype()));
+}
+
+// An element-wise state buffer must match its parameter in shape and dtype and
+// be contiguous (e.g. after load_optimizer_state of another model's checkpoint).
+inline void check_state_buffer(const Tensor& t, const Parameter& p, const char* opt, const char* name) {
+    PT_CHECK_MSG(t.defined() && t.sizes() == p.data().sizes() && t.dtype() == p.data().dtype() &&
+                     t.is_contiguous(),
+                 opt, ": optimizer state '", name,
+                 "' does not match its parameter (shape/dtype/layout); was it loaded from a different model?");
+}
+
+// Value of a one-element tensor of any dtype (Tensor::item() dispatches on dtype).
+inline double scalar_value(const Tensor& t) {
+    return t.item().toDouble();
+}
+
+// Contiguous working tensor for one parameter update. A non-contiguous parameter
+// (e.g. a transposed view) is updated on a contiguous copy which commit() writes
+// back with the stride-aware copy_; contiguous parameters are used in place.
+class ContiguousParam {
+public:
+    explicit ContiguousParam(Parameter& p)
+        : p_(p), in_place_(p.data().is_contiguous()),
+          work_(in_place_ ? p.data() : p.data().contiguous()) {}
+    Tensor& get() { return work_; }
+    void commit() {
+        if (!in_place_) p_.data().copy_(work_);
+    }
+private:
+    Parameter& p_;
+    bool in_place_;
+    Tensor work_;
+};
+
+}  // namespace detail
+
+// ============================================================================
 // OptimizerState - Per-parameter state storage
 // ============================================================================
 

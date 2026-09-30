@@ -92,18 +92,24 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "SophiaG");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
                 auto* state = get_or_create_state<SophiaGParamState>(param);
                 state->step++;
 
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->hessian = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->hessian = detail::zeros_state(*param);
                 }
+                detail::check_state_buffer(state->exp_avg, *param, "SophiaG", "exp_avg");
+                detail::check_state_buffer(state->hessian, *param, "SophiaG", "hessian");
 
                 // Decoupled weight decay
                 if (wd != 0.0) {
-                    param->data().mul_(at::Scalar(1.0 - lr * wd));
+                    pdata.mul_(at::Scalar(1.0 - lr * wd));
                 }
 
                 // m = beta1 * m + (1 - beta1) * g
@@ -119,7 +125,8 @@ public:
                 Tensor ratio = state->exp_avg.div(denom).clamp(at::Scalar(-rho), at::Scalar(rho));
 
                 // p -= lr * ratio
-                param->data().sub_(ratio, at::Scalar(lr));
+                pdata.sub_(ratio, at::Scalar(lr));
+                pw.commit();
             }
         }
     }

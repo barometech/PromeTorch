@@ -93,19 +93,25 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "NAdam");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
                 auto* state = get_or_create_state<NAdamParamState>(param);
                 state->step++;
 
-                // Initialize moments
+                // Initialize moments (parameter dtype)
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
                 }
+                detail::check_state_buffer(state->exp_avg, *param, "NAdam", "exp_avg");
+                detail::check_state_buffer(state->exp_avg_sq, *param, "NAdam", "exp_avg_sq");
 
                 // Weight decay (L2)
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 int64_t t = state->step;
@@ -137,7 +143,8 @@ public:
 
                 // param -= lr * m_hat / (sqrt(v_hat) + eps)
                 Tensor denom = v_hat.sqrt().add(at::Scalar(eps));
-                param->data().addcdiv_(m_hat, denom, at::Scalar(-lr));
+                pdata.addcdiv_(m_hat, denom, at::Scalar(-lr));
+                pw.commit();
             }
         }
     }

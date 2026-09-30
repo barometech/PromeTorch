@@ -98,24 +98,35 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "RMSprop");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
                 // Apply weight decay
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 // Get or create state
                 auto* state = get_or_create_state<RMSpropParamState>(param);
 
-                // Initialize state buffers
+                // Initialize state buffers (parameter dtype)
                 if (!state->square_avg.defined()) {
-                    state->square_avg = at::zeros(param->sizes());
-                    if (momentum > 0) {
-                        state->momentum_buffer = at::zeros(param->sizes());
-                    }
-                    if (centered) {
-                        state->grad_avg = at::zeros(param->sizes());
-                    }
+                    state->square_avg = detail::zeros_state(*param);
+                }
+                if (momentum > 0 && !state->momentum_buffer.defined()) {
+                    state->momentum_buffer = detail::zeros_state(*param);
+                }
+                if (centered && !state->grad_avg.defined()) {
+                    state->grad_avg = detail::zeros_state(*param);
+                }
+                detail::check_state_buffer(state->square_avg, *param, "RMSprop", "square_avg");
+                if (momentum > 0) {
+                    detail::check_state_buffer(state->momentum_buffer, *param, "RMSprop", "momentum_buffer");
+                }
+                if (centered) {
+                    detail::check_state_buffer(state->grad_avg, *param, "RMSprop", "grad_avg");
                 }
 
                 // Update running average of squared gradients
@@ -144,11 +155,12 @@ public:
                     state->momentum_buffer.addcdiv_(grad, avg, at::Scalar(1.0));
 
                     // p = p - lr * buf
-                    param->data().sub_(state->momentum_buffer, at::Scalar(lr));
+                    pdata.sub_(state->momentum_buffer, at::Scalar(lr));
                 } else {
                     // p = p - lr * g / avg
-                    param->data().addcdiv_(grad, avg, at::Scalar(-lr));
+                    pdata.addcdiv_(grad, avg, at::Scalar(-lr));
                 }
+                pw.commit();
             }
         }
     }

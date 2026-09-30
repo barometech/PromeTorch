@@ -77,18 +77,24 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "Adagrad");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
                 auto* state = get_or_create_state<AdagradParamState>(param);
                 state->step++;
 
-                // Initialize accumulator
+                // Initialize accumulator (parameter dtype)
                 if (!state->sum.defined()) {
-                    state->sum = at::full(param->sizes(), at::Scalar(options_.initial_accumulator_value));
+                    state->sum = at::full(param->sizes(), at::Scalar(options_.initial_accumulator_value),
+                                          at::TensorOptions().dtype(param->data().dtype()));
                 }
+                detail::check_state_buffer(state->sum, *param, "Adagrad", "sum");
 
                 // Weight decay (L2 regularization added to gradient)
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 // Learning rate with decay: clr = lr / (1 + (step-1) * lr_decay)
@@ -99,7 +105,8 @@ public:
 
                 // param -= clr * grad / (sqrt(sum) + eps)
                 Tensor denom = state->sum.sqrt().add(at::Scalar(options_.eps));
-                param->data().addcdiv_(grad, denom, at::Scalar(-clr));
+                pdata.addcdiv_(grad, denom, at::Scalar(-clr));
+                pw.commit();
             }
         }
     }

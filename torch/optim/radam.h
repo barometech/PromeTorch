@@ -86,19 +86,25 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "RAdam");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
                 auto* state = get_or_create_state<RAdamParamState>(param);
                 state->step++;
 
-                // Initialize moments
+                // Initialize moments (parameter dtype)
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
                 }
+                detail::check_state_buffer(state->exp_avg, *param, "RAdam", "exp_avg");
+                detail::check_state_buffer(state->exp_avg_sq, *param, "RAdam", "exp_avg_sq");
 
                 // Weight decay (L2)
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 int64_t t = state->step;
@@ -128,11 +134,12 @@ public:
                     );
                     double step_size = lr * r_t;
                     Tensor denom = state->exp_avg_sq.div(at::Scalar(bias_correction2)).sqrt().add(at::Scalar(eps));
-                    param->data().addcdiv_(m_hat, denom, at::Scalar(-step_size));
+                    pdata.addcdiv_(m_hat, denom, at::Scalar(-step_size));
                 } else {
                     // Variance not tractable: SGD with bias-corrected momentum
-                    param->data().sub_(m_hat, at::Scalar(lr));
+                    pdata.sub_(m_hat, at::Scalar(lr));
                 }
+                pw.commit();
             }
         }
     }

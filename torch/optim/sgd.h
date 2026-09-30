@@ -93,6 +93,9 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                detail::check_param_grad(*param, grad, "SGD", /*supports_double=*/true,
+                                         /*supports_cuda=*/true);
+                const bool is_cuda = param->data().is_cuda();
 
                 // The first momentum step of a parameter initializes the buffer
                 // with the gradient itself (v_1 = g_1: no dampening, no decay of an
@@ -103,14 +106,26 @@ public:
                 if (momentum != 0.0) {
                     auto* st = get_state<SGDParamState>(param);
                     first_momentum_step = (st == nullptr) || !st->momentum_buffer.defined();
+                    // A (possibly loaded) buffer must match its parameter before use.
+                    if (!first_momentum_step && !is_cuda) {
+                        detail::check_state_buffer(st->momentum_buffer, *param, "SGD", "momentum_buffer");
+                    }
                 }
 
-                // Non-float, CUDA or first momentum step: general per-parameter path
-                if (param->data().dtype() != c10::ScalarType::Float ||
-                    param->data().is_cuda() || first_momentum_step) {
+                // Non-float, CUDA, non-contiguous or first momentum step:
+                // general per-parameter path
+                if (param->data().dtype() != c10::ScalarType::Float || is_cuda ||
+                    !param->data().is_contiguous() || first_momentum_step) {
+                    // CPU: contiguous working tensors (written back for views)
+                    std::unique_ptr<detail::ContiguousParam> pw;
+                    if (!is_cuda) {
+                        pw.reset(new detail::ContiguousParam(*param));
+                        grad = grad.contiguous();
+                    }
+                    Tensor pdata = pw ? pw->get() : param->data();
                     // Apply weight decay
                     if (wd != 0.0) {
-                        grad = grad.add(param->data(), at::Scalar(wd));
+                        grad = grad.add(pdata, at::Scalar(wd));
                     }
                     if (momentum != 0.0) {
                         auto* state = get_or_create_state<SGDParamState>(param);
@@ -126,7 +141,8 @@ public:
                             grad = state->momentum_buffer;
                         }
                     }
-                    param->data().sub_(grad, at::Scalar(lr));
+                    pdata.sub_(grad, at::Scalar(lr));
+                    if (pw) pw->commit();
                     continue;
                 }
 

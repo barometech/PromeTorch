@@ -99,6 +99,10 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                // The update below runs raw float32 loops: float32 CPU parameters only.
+                detail::check_param_grad(*param, grad, "AdamKiller", /*supports_double=*/false);
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
 
                 // Get or create state
                 auto* state = get_or_create_state<AdamKillerParamState>(param);
@@ -106,16 +110,24 @@ public:
 
                 // Initialize buffers
                 if (!state->m.defined()) {
-                    state->m = at::zeros(param->sizes());
-                    state->v = at::zeros(param->sizes());
-                    if (options_.use_gradient_prediction) {
-                        state->grad_diff_ema = at::zeros(param->sizes());
-                    }
+                    state->m = detail::zeros_state(*param);
+                    state->v = detail::zeros_state(*param);
+                }
+                if (options_.use_gradient_prediction && !state->grad_diff_ema.defined()) {
+                    state->grad_diff_ema = detail::zeros_state(*param);
+                }
+                detail::check_state_buffer(state->m, *param, "AdamKiller", "m");
+                detail::check_state_buffer(state->v, *param, "AdamKiller", "v");
+                if (state->prev_grad.defined()) {
+                    detail::check_state_buffer(state->prev_grad, *param, "AdamKiller", "prev_grad");
+                }
+                if (state->grad_diff_ema.defined()) {
+                    detail::check_state_buffer(state->grad_diff_ema, *param, "AdamKiller", "grad_diff_ema");
                 }
 
                 // Work on CPU for numerical operations
                 Tensor grad_cpu = grad;
-                Tensor param_cpu = param->data();
+                Tensor param_cpu = pw.get();
                 Tensor m_cpu = state->m;
                 Tensor v_cpu = state->v;
 
@@ -290,6 +302,7 @@ public:
                 for (int64_t i = 0; i < numel; ++i) {
                     param_data[i] -= updates[i] * static_cast<float>(update_scale);
                 }
+                pw.commit();
 
                 // ============================================================
                 // STEP 9: Warm restarts (optional)
