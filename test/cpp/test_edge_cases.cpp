@@ -390,10 +390,22 @@ TEST(A02MemSafety, MmRejectsDtypeMismatch) {
     EXPECT_ANY_THROW(at::native::mm(a, b));               // reads Float as double on base
 }
 
-TEST(A02MemSafety, CatRejectsMixedDtype) {
+// cat with mixed dtypes promotes like PyTorch (float32 + float64 -> float64). The base took
+// the first tensor's dtype and memcpy'd the Double input's 32 bytes into a 16-byte slot
+// (heap OOB write) — an earlier revision of this fix rejected mixed dtypes instead.
+TEST(A02MemSafety, CatPromotesMixedDtype) {
     Tensor a = at::ones({4}, TensorOptions().dtype(c10::ScalarType::Float));
-    Tensor b = at::ones({4}, TensorOptions().dtype(c10::ScalarType::Double));
-    EXPECT_ANY_THROW(at::native::cat({a, b}, 0));         // OOB memcpy write on base
+    Tensor b = at::full({4}, Scalar(2.5), TensorOptions().dtype(c10::ScalarType::Double));
+    Tensor r = at::native::cat({a, b}, 0);
+    ASSERT_EQ(r.dtype(), c10::ScalarType::Double);
+    ASSERT_EQ(r.numel(), 8);
+    const double* rp = r.data_ptr<double>();
+    EXPECT_DOUBLE_EQ(rp[0], 1.0);
+    EXPECT_DOUBLE_EQ(rp[3], 1.0);
+    EXPECT_DOUBLE_EQ(rp[4], 2.5);
+    EXPECT_DOUBLE_EQ(rp[7], 2.5);
+    Tensor s = at::native::stack({a, b}, 0);              // stack goes through cat
+    EXPECT_EQ(s.dtype(), c10::ScalarType::Double);
 }
 
 // ============================================================================

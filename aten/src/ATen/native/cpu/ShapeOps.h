@@ -779,15 +779,18 @@ inline Tensor cat(const std::vector<Tensor>& tensors, int64_t dim = 0) {
     std::vector<int64_t> result_shape(first.sizes().begin(), first.sizes().end());
     int64_t total_dim_size = first.size(dim);
 
+    // A02 fix: the result took the first tensor's dtype and each input was memcpy'd with its
+    // own nbytes, so a wider-dtype input (e.g. Double after Float) wrote past its slot in the
+    // result (heap OOB write). PyTorch promotes: the result has the promoted dtype of all
+    // inputs and every input is converted to it before the copy (float32 + float64 -> float64).
+    c10::ScalarType result_dtype = first.dtype();
+    for (size_t i = 1; i < tensors.size(); ++i) {
+        result_dtype = c10::promoteTypes(result_dtype, tensors[i].dtype());
+    }
+
     for (size_t i = 1; i < tensors.size(); ++i) {
         const Tensor& t = tensors[i];
         PT_CHECK_MSG(t.dim() == ndim, "cat: all tensors must have same number of dimensions");
-        // A02 fix: the result takes the first tensor's dtype and copies each input with
-        // memcpy(dst, src, t.nbytes()). A wider-dtype input (e.g. Double after Float) writes
-        // more bytes than the result slot holds (OOB write). This impl does not promote;
-        // require a uniform dtype.
-        PT_CHECK_MSG(t.dtype() == first.dtype(),
-            "cat: all tensors must have the same dtype");
 
         for (int64_t d = 0; d < ndim; ++d) {
             if (d == dim) {
@@ -801,11 +804,12 @@ inline Tensor cat(const std::vector<Tensor>& tensors, int64_t dim = 0) {
 
     result_shape[dim] = total_dim_size;
 
-    Tensor result = empty(result_shape, TensorOptions().dtype(first.dtype()).device(first.device()));
+    Tensor result = empty(result_shape, TensorOptions().dtype(result_dtype).device(first.device()));
 
     // Copy data
     int64_t offset = 0;
-    for (const Tensor& t : tensors) {
+    for (const Tensor& t_in : tensors) {
+        const Tensor t = (t_in.dtype() == result_dtype) ? t_in : t_in.to(result_dtype);
         // Use narrow to get view into result, then copy
         Tensor dst = result.narrow(dim, offset, t.size(dim));
 
