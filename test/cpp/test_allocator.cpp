@@ -244,3 +244,27 @@ TEST(InefficientStdFunctionContextTest, LambdaCapture) {
 
     EXPECT_TRUE(verified);
 }
+
+// A02: sanitizer-friendly no-pool mode (env PT_NO_POOL=1 / -DPT_NO_POOL=ON). With the pool
+// disabled no allocation may come from the arena or the size-bucket caches, so ASan sees the
+// exact buffer bounds. Base 1fe1c4a has no such switch (every small tensor is arena-served).
+TEST(CPUAllocatorTest, NoPoolModeBypassesArenaAndCaches) {
+    CPUAllocator& a = CPUAllocator::get();
+    const bool prev = CPUAllocator::pool_enabled();
+    CPUAllocator::set_pool_enabled(false);
+    a.reset_stats();
+    {
+        DataPtr small = a.allocate(16);        // would be an arena bump allocation
+        ASSERT_NE(small.get(), nullptr);
+        static_cast<char*>(small.get())[15] = 1;
+    }
+    for (int i = 0; i < 3; ++i) {             // would hit the thread-local cache after #1
+        DataPtr big = a.allocate(8192);
+        ASSERT_NE(big.get(), nullptr);
+    }
+    EXPECT_EQ(a.arena_hits_.load(), 0);
+    EXPECT_EQ(a.tl_cache_hits_.load(), 0);
+    EXPECT_EQ(a.cache_hits_.load(), 0);
+    EXPECT_EQ(a.total_allocs_.load(), 4);
+    CPUAllocator::set_pool_enabled(prev);
+}

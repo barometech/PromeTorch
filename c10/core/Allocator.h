@@ -157,12 +157,35 @@ public:
         return instance;
     }
 
+    // ---- Sanitizer-friendly "no pool" mode (A02) ----
+    // The pooled paths below (16 MB bump arena for <=4 KB, power-of-two size buckets,
+    // thread-local and global free lists) serve tensors from larger blocks and recycle
+    // freed memory, so ASan/UBSan cannot see an out-of-bounds access or a use-after-free on
+    // tensor storage. With the pool disabled every allocation is an exact-size aligned
+    // malloc and every free is an immediate free. Enable with env PT_NO_POOL=1 (read once,
+    // at first use) or at build time with -DPT_NO_POOL=ON (PT_CPU_ALLOCATOR_NO_POOL).
+    // Toggling at runtime is safe: each DataPtr carries its own deleter.
+    static bool pool_enabled() {
+        return !no_pool_flag().load(std::memory_order_relaxed);
+    }
+    static void set_pool_enabled(bool enabled) {
+        no_pool_flag().store(!enabled, std::memory_order_relaxed);
+    }
+
     DataPtr allocate(size_t nbytes) override {
         if (nbytes == 0) {
             return DataPtr(nullptr, nullptr, nullptr, kCPU);
         }
 
         total_allocs_.fetch_add(1, std::memory_order_relaxed);
+
+        if (!pool_enabled()) {
+            void* exact = exact_alloc_impl(nbytes);
+            if (exact == nullptr) {
+                PT_OOM_ERROR("Failed to allocate ", nbytes, " bytes on CPU. Out of memory?");
+            }
+            return DataPtr(exact, nullptr, &CPUAllocator::Delete, kCPU);
+        }
 
         // ---- Fast path: small arena allocation (<= kArenaMaxAlloc) ----
         if (nbytes <= kArenaMaxAlloc) {
@@ -303,6 +326,32 @@ private:
             _aligned_free(ptr);
         #else
             free(ptr);
+        #endif
+    }
+
+    // Exact-size aligned allocation for no-pool mode: unlike aligned_alloc_impl it does not
+    // round small requests up to kAlignment, so a sanitizer tracks the requested size.
+    static void* exact_alloc_impl(size_t nbytes) {
+        void* data = nullptr;
+        #if defined(_MSC_VER)
+            data = _aligned_malloc(nbytes, kAlignment);
+        #else
+            if (posix_memalign(&data, kAlignment, nbytes) != 0) data = nullptr;
+        #endif
+        return data;
+    }
+
+    static std::atomic<bool>& no_pool_flag() {
+        static std::atomic<bool> flag{initial_no_pool()};
+        return flag;
+    }
+
+    static bool initial_no_pool() {
+        #if defined(PT_CPU_ALLOCATOR_NO_POOL)
+            return true;
+        #else
+            const char* e = std::getenv("PT_NO_POOL");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
         #endif
     }
 

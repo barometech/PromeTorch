@@ -37,6 +37,13 @@ option(PT_USE_LINQ "Enable LinQ H1M accelerator (emulator)" OFF)
 option(PT_BUILD_GENERATED_TESTS "Build auto-generated op test suite (partial)" OFF)
 option(PT_BUILD_DEEPSPEED_TESTS "Build DeepSpeed-style self-tests (partial)" OFF)
 option(PT_USE_MPS "Enable Apple Metal Performance Shaders backend (Apple only)" OFF)
+# Sanitizer builds: disable the CPUAllocator pool (arena + size buckets) so every tensor
+# buffer is an exact-size malloc and ASan/UBSan can see out-of-bounds / use-after-free.
+# Runtime equivalent without rebuilding: env PT_NO_POOL=1.
+option(PT_NO_POOL "Disable CPUAllocator pooling (exact-size allocations, for ASan)" OFF)
+if(PT_NO_POOL)
+    add_compile_definitions(PT_CPU_ALLOCATOR_NO_POOL)
+endif()
 
 # ============================================================================
 # C++ Standard
