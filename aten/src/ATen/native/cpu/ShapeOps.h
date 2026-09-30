@@ -476,8 +476,13 @@ inline Tensor contiguous(const Tensor& self) {
 #endif
 
 #ifdef PT_USE_CUDA
-    // Fast path for CUDA transposed 2D tensors - use GPU transpose kernel
-    if (is_cuda && self.dim() == 2 &&
+    // Fast path for CUDA transposed 2D tensors - use GPU transpose kernel.
+    // A02/R07 fix: launch_transpose is a float32 kernel (float* args, 4-byte element stride).
+    // Previously ANY dtype entered here, so Half/BF16 were read past the buffer (OOB) and
+    // Double/Int were transposed with the wrong element size (silent corruption). Restrict the
+    // fast path to Float; every other dtype falls through to the dtype-correct CPU-bounce path
+    // below (PT_DISPATCH_ALL_TYPES stride copy).
+    if (is_cuda && self.dtype() == c10::ScalarType::Float && self.dim() == 2 &&
         self.stride(0) == 1 && self.stride(1) == self.size(0)) {
         // This is a simple 2D transpose: physical [N, K] -> logical [K, N]
         // Use CUDA transpose kernel (no CPU roundtrip!)
@@ -487,9 +492,13 @@ inline Tensor contiguous(const Tensor& self) {
         int64_t phys_rows = logical_cols;  // N
         int64_t phys_cols = logical_rows;  // K
 
-        // Allocate output tensor on CUDA
+        // Allocate output tensor on CUDA.
+        // A02/R07 fix: allocate on self's device index (the allocate(size_t) overload pins
+        // device 0, so a cuda:1 input produced a cuda:0 output and a cross-device kernel
+        // launch). Route through the device-aware overload.
+        int dev_index = self.device().index() >= 0 ? self.device().index() : 0;
         size_t nbytes = static_cast<size_t>(self.numel() * c10::elementSize(self.dtype()));
-        c10::DataPtr data_ptr = c10::cuda::CUDACachingAllocator::get().allocate(nbytes);
+        c10::DataPtr data_ptr = c10::cuda::CUDACachingAllocator::get().allocate(nbytes, dev_index, nullptr);
         c10::Allocator* cuda_alloc = &c10::cuda::CUDACachingAllocator::get();
         c10::Storage storage(nbytes, std::move(data_ptr), cuda_alloc, false);
 
@@ -773,6 +782,12 @@ inline Tensor cat(const std::vector<Tensor>& tensors, int64_t dim = 0) {
     for (size_t i = 1; i < tensors.size(); ++i) {
         const Tensor& t = tensors[i];
         PT_CHECK_MSG(t.dim() == ndim, "cat: all tensors must have same number of dimensions");
+        // A02 fix: the result takes the first tensor's dtype and copies each input with
+        // memcpy(dst, src, t.nbytes()). A wider-dtype input (e.g. Double after Float) writes
+        // more bytes than the result slot holds (OOB write). This impl does not promote;
+        // require a uniform dtype.
+        PT_CHECK_MSG(t.dtype() == first.dtype(),
+            "cat: all tensors must have the same dtype");
 
         for (int64_t d = 0; d < ndim; ++d) {
             if (d == dim) {
