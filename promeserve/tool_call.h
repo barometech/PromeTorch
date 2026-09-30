@@ -551,6 +551,99 @@ public:
         return canon_full.string();
     }
 
+    // ========================================================================
+    // Shell-safety helpers (audit 2026-09-30 A14 / R09).
+    //
+    // Built-in bash_safe/git ранее проверяли только ПЕРВОЕ слово команды и
+    // передавали всю строку в popen()/shell. `ls; touch X`, `$(...)`, `>file`
+    // и абсолютные пути обходили whitelist. Эти helper'ы закрывают:
+    //   * has_shell_metachar    — chaining / substitution / redirection;
+    //   * has_out_of_sandbox_arg — абсолютные пути / traversal / Windows drive.
+    // Исполнение остаётся через shell, но без метасимволов вырваться нельзя,
+    // а команда выполняется с CWD = sandbox root (jail).
+    // ========================================================================
+    static bool has_shell_metachar(const std::string& s) {
+        for (char c : s) {
+            switch (c) {
+                case ';': case '&': case '|': case '`': case '$':
+                case '<': case '>': case '(': case ')': case '{': case '}':
+                case '\n': case '\r': case '\\':
+                    return true;
+                default: break;
+            }
+        }
+        return false;
+    }
+
+    // Скан whitespace-разделённых аргументов (кроме имени команды и флагов):
+    // абсолютный путь / '~' / ".." / Windows-drive => выход из sandbox.
+    static bool has_out_of_sandbox_arg(const std::string& cmd) {
+        std::istringstream iss(cmd);
+        std::string tok;
+        bool first = true;
+        while (iss >> tok) {
+            if (first) { first = false; continue; }  // команда/subcommand
+            if (tok.empty()) continue;
+            if (tok[0] == '-') continue;             // флаги (значения проверяем ниже)
+            if (tok[0] == '/' || tok[0] == '~') return true;
+            if (tok.find("..") != std::string::npos) return true;
+            if (tok.size() >= 2 &&
+                std::isalpha(static_cast<unsigned char>(tok[0])) && tok[1] == ':') return true;
+        }
+        return false;
+    }
+
+    // Извлечь host из http(s) URL (без scheme, userinfo, port, path).
+    static std::string host_from_url(const std::string& url) {
+        auto p = url.find("://");
+        std::string rest = (p == std::string::npos) ? url : url.substr(p + 3);
+        size_t end = rest.find_first_of("/?#");
+        std::string authority = (end == std::string::npos) ? rest : rest.substr(0, end);
+        // userinfo@
+        auto at = authority.rfind('@');
+        if (at != std::string::npos) authority = authority.substr(at + 1);
+        std::string host;
+        if (!authority.empty() && authority[0] == '[') {           // [IPv6]:port
+            auto rb = authority.find(']');
+            host = (rb == std::string::npos) ? authority.substr(1) : authority.substr(1, rb - 1);
+        } else {
+            auto colon = authority.find(':');
+            host = (colon == std::string::npos) ? authority : authority.substr(0, colon);
+        }
+        std::transform(host.begin(), host.end(), host.begin(),
+                       [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+        return host;
+    }
+
+    // SSRF (A14): истинный localhost/private/link-local/unspecified target.
+    // Блокирует прямой первый hop к внутренним адресам (в т.ч. cloud metadata
+    // 169.254.169.254). Note: redirect-follow (curl -L) может обойти — см. отчёт.
+    static bool is_internal_host(const std::string& host_in) {
+        std::string h = host_in;
+        if (h.empty()) return true;
+        if (h == "localhost" || h == "ip6-localhost" || h == "ip6-loopback" ||
+            h == "metadata.google.internal") return true;
+        if (h == "::1" || h == "::" || h == "[::1]" || h == "[::]" ) return true;
+        if (h == "0.0.0.0") return true;
+        // fc00::/7 (ULA), fe80::/10 (link-local) — по префиксу текстовой формы
+        if (h.rfind("fc", 0) == 0 || h.rfind("fd", 0) == 0 ||
+            h.rfind("fe8", 0) == 0 || h.rfind("fe9", 0) == 0 ||
+            h.rfind("fea", 0) == 0 || h.rfind("feb", 0) == 0) return true;
+        // dotted IPv4?
+        unsigned a=0,b=0,c=0,d=0; char extra=0;
+        if (std::sscanf(h.c_str(), "%u.%u.%u.%u%c", &a,&b,&c,&d,&extra) == 4 &&
+            a<256 && b<256 && c<256 && d<256) {
+            if (a == 127) return true;                       // loopback
+            if (a == 10) return true;                        // private
+            if (a == 172 && b >= 16 && b <= 31) return true; // private
+            if (a == 192 && b == 168) return true;           // private
+            if (a == 169 && b == 254) return true;           // link-local / metadata
+            if (a == 100 && b >= 64 && b <= 127) return true;// CGNAT
+            if (a == 0) return true;                         // "this" network
+        }
+        return false;
+    }
+
 private:
     std::map<std::string, ToolDefinition> tools_;
     MCPDispatcher mcp_dispatch_;
@@ -675,11 +768,25 @@ private:
             bool ok = false;
             for (auto& a : allowed) if (first == a) { ok = true; break; }
             if (!ok) return "{\"error\":\"command not in whitelist\"}";
+            // SECURITY (A14/R09): whitelist первого слова НЕ ограничивает shell —
+            // блокируем метасимволы (chaining/substitution/redirection) и
+            // абсолютные/traversal-пути; выполняем с CWD = sandbox root.
+            if (ToolRegistry::has_shell_metachar(cmd))
+                return "{\"error\":\"shell metacharacters denied\"}";
+            if (ToolRegistry::has_out_of_sandbox_arg(cmd))
+                return "{\"error\":\"absolute/traversal path denied (sandbox jail)\"}";
+            std::string root = ToolRegistry::get_tool_root();
+            std::string shell_cmd;
+#ifdef _WIN32
+            shell_cmd = "cd /d \"" + root + "\" && " + cmd + " 2>&1";
+#else
+            shell_cmd = "cd \"" + root + "\" && " + cmd + " 2>&1";
+#endif
             FILE* p =
 #ifdef _WIN32
-                _popen((cmd + " 2>&1").c_str(), "r");
+                _popen(shell_cmd.c_str(), "r");
 #else
-                popen((cmd + " 2>&1").c_str(), "r");
+                popen(shell_cmd.c_str(), "r");
 #endif
             if (!p) return "{\"error\":\"popen failed\"}";
             char buf[256];
@@ -706,6 +813,10 @@ private:
             // Защита: только http(s)
             if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
                 return "{\"error\":\"only http(s) urls allowed\"}";
+            }
+            // SECURITY (A14): SSRF — блок loopback/private/link-local/metadata.
+            if (ToolRegistry::is_internal_host(ToolRegistry::host_from_url(url))) {
+                return "{\"error\":\"fetch to internal/loopback/private address denied\"}";
             }
             // Quote-safe — заменяем " на пусто
             std::string safe;
@@ -854,8 +965,18 @@ private:
                 // Запретим вызовы вне sandbox: cd в TOOL_ROOT.
                 std::string root = ToolRegistry::get_tool_root();
                 // Sanitize: запишем код во временный файл, чтобы избежать
-                // экранирования shell.
-                std::string code_path = root + "/__exec.py";
+                // экранирования shell. Имя УНИКАЛЬНО на вызов — фиксированный
+                // __exec.py допускал race при конкурентных вызовах (один вызов
+                // затирал код другого перед запуском). A14.
+                static std::atomic<uint64_t> exec_seq{0};
+                std::string uniq = std::to_string(
+#ifdef _WIN32
+                    static_cast<long long>(::_getpid())
+#else
+                    static_cast<long long>(::getpid())
+#endif
+                    ) + "_" + std::to_string(exec_seq.fetch_add(1));
+                std::string code_path = root + "/__exec_" + uniq + ".py";
                 {
                     std::ofstream f(code_path, std::ios::binary);
                     if (!f) return "{\"error\":\"cannot write code file\"}";
@@ -869,7 +990,7 @@ private:
                 cmd = "cd \"" + root + "\" && timeout 15 python3 \"" + code_path + "\" 2>&1";
                 FILE* p = popen(cmd.c_str(), "r");
 #endif
-                if (!p) return "{\"error\":\"popen failed\"}";
+                if (!p) { std::remove(code_path.c_str()); return "{\"error\":\"popen failed\"}"; }
                 std::string out;
                 char buf[1024];
                 while (fgets(buf, sizeof(buf), p)) {
@@ -881,6 +1002,7 @@ private:
 #else
                 pclose(p);
 #endif
+                std::remove(code_path.c_str());
                 return "{\"ok\":true,\"stdout\":\"" + tc_json::escape_json(out) + "\"}";
             };
             add(ep);
@@ -911,6 +1033,24 @@ private:
             for (char c : cmd) {
                 if (c == ';' || c == '|' || c == '&' || c == '`' || c == '$' || c == '>') {
                     return "{\"error\":\"shell metacharacters denied\"}";
+                }
+            }
+            // SECURITY (A14): даже без shell-метасимволов `git log --output=/path`
+            // пишет произвольный файл вне sandbox (argument injection). Блокируем
+            // output-redirection флаги и абсолютные пути в аргументах.
+            {
+                std::istringstream iss(cmd);
+                std::string tok;
+                bool first = true;
+                while (iss >> tok) {
+                    if (first) { first = false; continue; }  // subcommand
+                    if (tok.rfind("--output", 0) == 0)
+                        return "{\"error\":\"git output redirection denied\"}";
+                    if (!tok.empty() && (tok[0] == '/' || tok[0] == '~'))
+                        return "{\"error\":\"absolute path denied\"}";
+                    if (tok.size() >= 2 &&
+                        std::isalpha(static_cast<unsigned char>(tok[0])) && tok[1] == ':')
+                        return "{\"error\":\"absolute path denied\"}";
                 }
             }
             std::string full;

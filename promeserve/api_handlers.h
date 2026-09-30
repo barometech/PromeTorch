@@ -197,22 +197,28 @@ struct JsonValue {
     }
 };
 
-// Forward declaration
-inline JsonValue parse_value(const std::string& s, size_t& pos);
+// SECURITY (A14/E24): максимальная глубина вложенности. Без неё
+// `[[[[...` (десятки тысяч уровней) переполняет стек рекурсией parse_value ->
+// parse_array -> parse_value. При превышении значение пропускается
+// итеративным skip_value (без рекурсии) и трактуется как null.
+static constexpr int JSON_MAX_DEPTH = 200;
 
-inline JsonValue parse_object(const std::string& s, size_t& pos) {
+// Forward declaration
+inline JsonValue parse_value(const std::string& s, size_t& pos, int depth = 0);
+
+inline JsonValue parse_object(const std::string& s, size_t& pos, int depth) {
     JsonValue val;
     val.type = JsonValue::OBJECT;
     ++pos; // skip '{'
     pos = skip_ws(s, pos);
     while (pos < s.size() && s[pos] != '}') {
         pos = skip_ws(s, pos);
-        if (s[pos] != '"') break;
+        if (pos >= s.size() || s[pos] != '"') break;
         std::string key = parse_string(s, pos);
         pos = skip_ws(s, pos);
         if (pos < s.size() && s[pos] == ':') ++pos;
         pos = skip_ws(s, pos);
-        val.obj[key] = parse_value(s, pos);
+        val.obj[key] = parse_value(s, pos, depth + 1);
         pos = skip_ws(s, pos);
         if (pos < s.size() && s[pos] == ',') ++pos;
     }
@@ -220,33 +226,42 @@ inline JsonValue parse_object(const std::string& s, size_t& pos) {
     return val;
 }
 
-inline JsonValue parse_array(const std::string& s, size_t& pos) {
+inline JsonValue parse_array(const std::string& s, size_t& pos, int depth) {
     JsonValue val;
     val.type = JsonValue::ARRAY;
     ++pos; // skip '['
     pos = skip_ws(s, pos);
     while (pos < s.size() && s[pos] != ']') {
-        val.arr.push_back(parse_value(s, pos));
+        size_t before = pos;  // progress guard (A14/E24): invalid token не должен
+                              // зациклить парсер и раздуть arr до OOM.
+        val.arr.push_back(parse_value(s, pos, depth + 1));
         pos = skip_ws(s, pos);
-        if (pos < s.size() && s[pos] == ',') ++pos;
-        pos = skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == ',') { ++pos; pos = skip_ws(s, pos); continue; }
+        if (pos < s.size() && s[pos] == ']') break;
+        if (pos <= before) { ++pos; }  // гарантия прогресса на мусоре
     }
     if (pos < s.size()) ++pos; // skip ']'
     return val;
 }
 
-inline JsonValue parse_value(const std::string& s, size_t& pos) {
+inline JsonValue parse_value(const std::string& s, size_t& pos, int depth) {
     pos = skip_ws(s, pos);
     if (pos >= s.size()) return JsonValue{};
+
+    // Ограничение глубины — против stack-overflow на глубоко вложенном JSON.
+    if (depth > JSON_MAX_DEPTH) {
+        skip_value(s, pos);   // итеративно, без рекурсии
+        return JsonValue{};   // NUL
+    }
 
     JsonValue val;
     if (s[pos] == '"') {
         val.type = JsonValue::STRING;
         val.str_val = parse_string(s, pos);
     } else if (s[pos] == '{') {
-        return parse_object(s, pos);
+        return parse_object(s, pos, depth);
     } else if (s[pos] == '[') {
-        return parse_array(s, pos);
+        return parse_array(s, pos, depth);
     } else if (s[pos] == 't' && s.substr(pos, 4) == "true") {
         val.type = JsonValue::BOOL;
         val.bool_val = true;
@@ -258,11 +273,12 @@ inline JsonValue parse_value(const std::string& s, size_t& pos) {
     } else if (s[pos] == 'n' && s.substr(pos, 4) == "null") {
         val.type = JsonValue::NUL;
         pos += 4;
-    } else {
+    } else if (s[pos] == '-' || (s[pos] >= '0' && s[pos] <= '9')) {
         // Number — guard against malformed input (empty/non-numeric → throw).
         // Без try/catch стороннее JSON с битыми числами роняет весь сервер.
         val.type = JsonValue::NUMBER;
         std::string num_str = parse_number(s, pos);
+        if (num_str.empty()) { ++pos; return JsonValue{}; }  // прогресс на мусоре
         try {
             val.num_val = std::stod(num_str);
         } catch (const std::invalid_argument&) {
@@ -270,13 +286,20 @@ inline JsonValue parse_value(const std::string& s, size_t& pos) {
         } catch (const std::out_of_range&) {
             val.num_val = 0.0;
         }
+    } else {
+        // SECURITY (A14/E24): невалидный токен (например '@', 'x', 'tru').
+        // Раньше он уходил в number-ветку, parse_number не двигал pos ->
+        // бесконечный цикл в parse_array (worker hang + OOM). Гарантируем
+        // прогресс: пропускаем один байт и возвращаем NUL.
+        ++pos;
+        return JsonValue{};
     }
     return val;
 }
 
 inline JsonValue parse(const std::string& s) {
     size_t pos = 0;
-    return parse_value(s, pos);
+    return parse_value(s, pos, 0);
 }
 
 }  // namespace json
@@ -440,6 +463,63 @@ public:
     }
 
 private:
+    // ========================================================================
+    // SECURITY (A14/R09): trust-boundary guard для исполняющих/мутирующих
+    // маршрутов (tool execution, MCP reconnect, audit-leak). Закрывает
+    // browser-to-localhost и DNS-rebinding:
+    //   * Origin присутствует и НЕ loopback  -> 403 (cross-site fetch из вкладки);
+    //   * Host не loopback и не PROMESERVE_ALLOW_REMOTE_TOOLS -> 403 (rebinding).
+    // CLI/curl (Origin отсутствует, Host=127.0.0.1) и same-origin Web UI —
+    // проходят. Ответы этих маршрутов идут без ACAO:* (suppress_cors).
+    // ========================================================================
+    static std::string strip_port_and_lower_(std::string h) {
+        if (!h.empty() && h[0] == '[') {                 // [::1]:port
+            auto rb = h.find(']');
+            h = (rb == std::string::npos) ? h.substr(1) : h.substr(1, rb - 1);
+        } else {
+            auto colon = h.find(':');
+            // single-colon host:port (не IPv6 без скобок)
+            if (colon != std::string::npos && h.find(':', colon + 1) == std::string::npos)
+                h = h.substr(0, colon);
+        }
+        std::transform(h.begin(), h.end(), h.begin(),
+                       [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+        return h;
+    }
+    static bool host_is_loopback_(const std::string& hostval) {
+        std::string h = strip_port_and_lower_(hostval);
+        if (h == "localhost" || h == "::1" || h == "ip6-localhost" ||
+            h == "ip6-loopback") return true;
+        return h.rfind("127.", 0) == 0;   // 127.0.0.0/8
+    }
+    static bool origin_is_loopback_(const std::string& origin) {
+        auto p = origin.find("://");
+        if (p == std::string::npos) return false;
+        return host_is_loopback_(origin.substr(p + 3));
+    }
+    // Возвращает true и заполняет `deny`, если запрос надо отклонить.
+    bool deny_nonlocal_(const HttpRequest& req, HttpResponse& deny) {
+        std::string origin = req.get_header("origin", "");
+        if (!origin.empty() && !origin_is_loopback_(origin)) {
+            deny.status = 403;
+            deny.set_json("{\"error\":\"cross-origin request denied (executing route)\"}");
+            deny.suppress_cors = true;
+            return true;
+        }
+        const char* allow_remote = std::getenv("PROMESERVE_ALLOW_REMOTE_TOOLS");
+        bool remote_ok = allow_remote && (allow_remote[0] == '1' || allow_remote[0] == 't' ||
+                                          allow_remote[0] == 'T' || allow_remote[0] == 'y');
+        std::string host = req.get_header("host", "");
+        if (!remote_ok && !host.empty() && !host_is_loopback_(host)) {
+            deny.status = 403;
+            deny.set_json("{\"error\":\"non-loopback Host denied (DNS-rebinding guard); "
+                          "set PROMESERVE_ALLOW_REMOTE_TOOLS=1 to allow\"}");
+            deny.suppress_cors = true;
+            return true;
+        }
+        return false;
+    }
+
     // ========================================================================
     // GET / — serve Web UI (index.html) or health check
     // ========================================================================
@@ -617,6 +697,8 @@ private:
     // ========================================================================
     HttpResponse handle_mcp_reconnect(const HttpRequest& req) {
         HttpResponse resp;
+        if (deny_nonlocal_(req, resp)) return resp;   // A14 trust-boundary guard
+        resp.suppress_cors = true;
         auto body = json::parse(req.body);
         std::string name = body["server"].as_string();
         if (name.empty()) {
@@ -638,6 +720,8 @@ private:
     // ========================================================================
     HttpResponse handle_mcp_call(const HttpRequest& req) {
         HttpResponse resp;
+        if (deny_nonlocal_(req, resp)) return resp;   // A14 trust-boundary guard
+        resp.suppress_cors = true;                     // no ACAO:* on executing route
         auto body = json::parse(req.body);
         std::string name = body["name"].as_string();
         if (name.empty()) {
@@ -664,6 +748,9 @@ private:
     // ========================================================================
     HttpResponse handle_mcp_audit(const HttpRequest& req) {
         HttpResponse resp;
+        if (deny_nonlocal_(req, resp)) return resp;   // A14: audit может утекать
+                                                       // содержимое прошлых tool-вызовов
+        resp.suppress_cors = true;
         int n = 50;
         // Parse query string ?n=NN
         if (!req.query_string.empty()) {
