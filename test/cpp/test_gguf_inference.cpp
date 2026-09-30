@@ -896,6 +896,160 @@ TEST(GgufInference, Deepseek2MlaMoeMatchesReference) {
     std::remove(path.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// 8. Токенизатор (эталон — правила llama.cpp; ожидаемые ID следуют из
+//    конструкции словаря). Словари пишутся тестом, 0 тензоров.
+// ---------------------------------------------------------------------------
+namespace {
+std::string gpt2_byte_str(uint8_t b) {  // GPT-2 bytes_to_unicode
+    uint32_t cp;
+    if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174) cp = b;
+    else if (b <= 32) cp = 0x100u + b;
+    else if (b <= 160) cp = 0x121u + (b - 127u);
+    else cp = 0x143u;
+    std::string s;
+    if (cp < 0x80) s += static_cast<char>(cp);
+    else { s += static_cast<char>(0xC0 | (cp >> 6)); s += static_cast<char>(0x80 | (cp & 0x3F)); }
+    return s;
+}
+
+struct VocabBuilder {
+    std::vector<std::string> toks;
+    std::vector<int32_t> types;
+    std::vector<float> scores;
+    int32_t add(const std::string& t, int32_t type = 1, float score = 0.0f) {
+        toks.push_back(t); types.push_back(type); scores.push_back(score);
+        return static_cast<int32_t>(toks.size() - 1);
+    }
+};
+
+tio::GGUFTokenizer load_tok(GgufWriter& g, const std::string& tag) {
+    const std::string path = temp_path(tag);
+    g.write(path);
+    tio::gguf::GGUFReader r;
+    r.open(path);
+    tio::GGUFTokenizer tok;
+    tok.load(r);
+    std::remove(path.c_str());
+    return tok;
+}
+
+// Byte-level BPE: 256 байтовых токенов + слияния (ранг = порядок).
+struct Bpe {
+    VocabBuilder v;
+    std::vector<std::string> merges;
+    int32_t byte_id[256];
+    Bpe() { for (int b = 0; b < 256; ++b) byte_id[b] = v.add(gpt2_byte_str(static_cast<uint8_t>(b))); }
+    int32_t merge(const std::string& a, const std::string& b) {
+        merges.push_back(a + " " + b);
+        return v.add(a + b);
+    }
+    tio::GGUFTokenizer load(const std::string& pre, const std::string& tag) {
+        GgufWriter g;
+        g.str("general.architecture", "llama");
+        g.str("tokenizer.ggml.model", "gpt2");
+        g.str("tokenizer.ggml.pre", pre);
+        g.str_arr("tokenizer.ggml.tokens", v.toks);
+        g.i32_arr("tokenizer.ggml.token_type", v.types);
+        g.str_arr("tokenizer.ggml.merges", merges);
+        g.u32("tokenizer.ggml.bos_token_id", 0);
+        g.u32("tokenizer.ggml.eos_token_id", 0);
+        return load_tok(g, tag);
+    }
+};
+
+using Ids = std::vector<int32_t>;
+}  // namespace
+
+// Qwen2-претокенизатор: \s*[\r\n]+ держит "\n\n" одним словом (слияние "Ċ Ċ"),
+// [^\r\n\p{L}\p{N}]?\p{L}+ прикрепляет апостроф к буквам ("'all").
+TEST(GgufTokenizer, Qwen2PreTokenizerNewlinesAndPunctuation) {
+    Bpe b;
+    const std::string NL = gpt2_byte_str('\n');
+    const int32_t nl2 = b.merge(NL, NL);
+    const int32_t q_a = b.merge("'", "a");
+    const int32_t q_al = b.merge("'a", "l");
+    const int32_t q_all = b.merge("'al", "l");
+    auto tok = b.load("qwen2", "tok_qwen2");
+    EXPECT_EQ(tok.encode("a\n\nb", false), (Ids{b.byte_id['a'], nl2, b.byte_id['b']}));
+    EXPECT_EQ(tok.encode("y'all", false), (Ids{b.byte_id['y'], q_all}));
+    (void)q_a; (void)q_al;
+}
+
+// LLaMA-3: цифры группами по 3 слева (\p{N}{1,3}), затем BPE внутри группы.
+TEST(GgufTokenizer, Llama3DigitGroupsOfThree) {
+    Bpe b;
+    const int32_t t12 = b.merge("1", "2");
+    const int32_t t34 = b.merge("3", "4");    // ранг выше "12 3": без групп вышло бы 12|34|5
+    const int32_t t123 = b.merge("12", "3");
+    const int32_t t45 = b.merge("4", "5");
+    auto tok = b.load("llama-bpe", "tok_llama3");
+    EXPECT_EQ(tok.encode("12345", false), (Ids{t123, t45}));
+    (void)t12; (void)t34;
+}
+
+// Спецтокены — по token_type (CONTROL/USER_DEFINED), а не по имени "<...>":
+// обычный токен "<unk>" в тексте остаётся текстом.
+TEST(GgufTokenizer, SpecialTokensByTypeNotByName) {
+    Bpe b;
+    const int32_t lt_u = b.merge("<", "u");
+    const int32_t lt_un = b.merge("<u", "n");
+    const int32_t lt_unk = b.merge("<un", "k");
+    const int32_t plain_unk = b.merge("<unk", ">");       // NORMAL-токен "<unk>"
+    const int32_t ctrl = b.v.add("<|im_start|>", 3);      // CONTROL
+    auto tok = b.load("qwen2", "tok_special");
+    const Ids got = tok.encode("<unk><|im_start|>x", false);
+    // Qwen2-претокенизатор делит "<unk>" на "<unk" и ">" (как HF: " <", "unk", ">").
+    EXPECT_EQ(got, (Ids{lt_unk, b.byte_id['>'], ctrl, b.byte_id['x']}));
+    EXPECT_EQ(std::count(got.begin(), got.end(), plain_unk), 0) << "NORMAL token '<unk>' treated as special";
+    (void)lt_u; (void)lt_un;
+}
+
+// Некорректный UTF-8 -> U+FFFD (контракт llama.cpp unicode_cpts_from_utf8).
+TEST(GgufTokenizer, InvalidUtf8BecomesReplacementCharacter) {
+    Bpe b;
+    auto tok = b.load("qwen2", "tok_utf8");
+    EXPECT_EQ(tok.encode("\xff", false), (Ids{b.byte_id[0xEF], b.byte_id[0xBF], b.byte_id[0xBD]}));
+}
+
+// SentencePiece: пробел-префикс, пробелы -> "▁" без схлопывания, '\t' — byte-fallback,
+// слияние по score (llama.cpp llm_tokenizer_spm).
+TEST(GgufTokenizer, SentencePieceKeepsWhitespace) {
+    VocabBuilder v;
+    v.add("<unk>", 2); v.add("<s>", 3); v.add("</s>", 3);
+    int32_t byte_tok[256];
+    for (int i = 0; i < 256; ++i) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", i);
+        byte_tok[i] = v.add(buf, 6);
+    }
+    const std::string U = "\xE2\x96\x81";  // ▁
+    const int32_t sp = v.add(U, 1, -1.0f);
+    v.add(U + U, 1, -20.0f);
+    const int32_t sp_a = v.add(U + "a", 1, -2.0f);
+    const int32_t sp_b = v.add(U + "b", 1, -2.0f);
+    const int32_t sp_h = v.add(U + "h", 1, -3.0f);
+    const int32_t sp_he = v.add(U + "he", 1, -2.9f);
+    v.add(U + "hel", 1, -2.8f);
+    v.add(U + "hell", 1, -2.7f);
+    const int32_t sp_hello = v.add(U + "hello", 1, -2.6f);
+    for (const char* c : {"a", "b", "e", "h", "l", "o"}) v.add(c, 1, -10.0f);
+    GgufWriter g;
+    g.str("general.architecture", "llama");
+    g.str("tokenizer.ggml.model", "llama");
+    g.str_arr("tokenizer.ggml.tokens", v.toks);
+    g.i32_arr("tokenizer.ggml.token_type", v.types);
+    g.f32_arr("tokenizer.ggml.scores", v.scores);
+    g.u32("tokenizer.ggml.bos_token_id", 1);
+    g.u32("tokenizer.ggml.eos_token_id", 2);
+    auto tok = load_tok(g, "tok_spm");
+    EXPECT_EQ(tok.encode(" hello", false), (Ids{sp, sp_hello}));
+    EXPECT_EQ(tok.encode("a  b", false), (Ids{sp_a, sp, sp_b}));
+    const int32_t b_id = tok.encode("xb", false).back();  // "b" как токен словаря
+    EXPECT_EQ(tok.encode("a\tb", false), (Ids{sp_a, byte_tok['\t'], b_id}));
+    (void)sp_h; (void)sp_he;
+}
+
 #ifndef _WIN32
 // ---------------------------------------------------------------------------
 // 7. TP: K-срез attn_output по квант-блокам не совпадал с головами ранга
