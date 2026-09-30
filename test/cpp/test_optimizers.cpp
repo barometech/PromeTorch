@@ -1301,6 +1301,49 @@ void drive(Optimizer& opt, const std::vector<nn::Parameter*>& ps, int steps, uin
 
 }  // namespace a06
 
+// R05 (task card A06): p, q in ONE group; grads step1 p only, step2 both, step3 q only
+// (+3 more steps). Baseline passed the last packed parameter's step count to the fused
+// CPU kernel for the whole group -> p after step 2: 0.340908 instead of 0.356027.
+TEST(OptimizersA06, AdamPerParameterStepCountR05) {
+    a06::check_per_param_step<Adam>(AdamOptions(0.1), false, 1, "Adam scalar");
+    AdamOptions wd(0.1); wd.weight_decay = 0.05;
+    a06::check_per_param_step<Adam>(wd, false, 1, "Adam wd scalar");
+    AdamOptions ams(0.1); ams.amsgrad = true;
+    a06::check_per_param_step<Adam>(ams, false, 1, "Adam amsgrad scalar");
+    AdamWOptions w(0.1); w.weight_decay = 0.01;
+    a06::check_per_param_step<AdamW>(w, true, 1, "AdamW scalar");
+}
+
+// Same pattern on 45-element tensors: fused AVX2 4x8 body + 8-wide tail + scalar tail.
+TEST(OptimizersA06, AdamPerParameterStepCountR05Vector) {
+    a06::check_per_param_step<Adam>(AdamOptions(0.05), false, 45, "Adam vec45");
+    AdamOptions ams(0.05); ams.amsgrad = true; ams.weight_decay = 0.01;
+    a06::check_per_param_step<Adam>(ams, false, 45, "Adam amsgrad+wd vec45");
+    AdamWOptions w(0.05); w.weight_decay = 0.02;
+    a06::check_per_param_step<AdamW>(w, true, 45, "AdamW vec45");
+}
+
+// A parameter appended to an existing group after 3 steps has step count 1 while the
+// others have 4; every parameter must still use its own bias correction.
+TEST(OptimizersA06, AdamParameterAppendedToGroupLater) {
+    nn::Parameter p(a06::make_vec({0.5f})), q(a06::make_vec({-0.3f}));
+    Adam opt(std::vector<nn::Parameter*>{&p}, AdamOptions(0.1));
+    a06::AdamRef rp({0.5f}), rq({-0.3f});
+    for (int s = 0; s < 3; ++s) {
+        p.set_grad(a06::make_vec({0.7f}));
+        opt.step();
+        rp.step({0.7f}, 0.1, 0.9, 0.999, 1e-8, 0.0, false, false);
+    }
+    opt.param_groups()[0].params.push_back(&q);
+    p.set_grad(a06::make_vec({0.7f}));
+    q.set_grad(a06::make_vec({0.4f}));
+    opt.step();
+    rp.step({0.7f}, 0.1, 0.9, 0.999, 1e-8, 0.0, false, false);
+    rq.step({0.4f}, 0.1, 0.9, 0.999, 1e-8, 0.0, false, false);
+    a06::expect_close(a06::to_vec(p.data()), rp.w, "p (4th step)");
+    a06::expect_close(a06::to_vec(q.data()), rq.w, "q (1st step)");
+}
+
 // ParamGroup contract (optimizer.h): lr is concrete and honored as-is, so lr = 0
 // freezes the group even when options.lr > 0. Baseline: `group.lr > 0 ? group.lr
 // : options.lr` in every optimizer -> the lr=0 group trained with options.lr.

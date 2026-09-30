@@ -105,11 +105,14 @@ public:
             // ================================================================
             // Phase 1: Initialize states, handle CUDA params individually
             // ================================================================
-            std::vector<at::native::hot::AdamParamPack> cpu_packs;
-            std::vector<float*> amsgrad_ptrs;  // max_exp_avg_sq pointers
+            // CPU packs are bucketed by the parameter's own step count: the
+            // bias corrections (1 - beta^t) are per parameter, and parameters of
+            // one group may have seen a different number of gradients (skipped /
+            // undefined grads, params appended later, partially loaded state).
+            // Common case: one bucket -> one fused call, as before.
+            std::vector<AdamStepBucket> buckets;
             // Keep contiguous grads alive until fused_adam_multi completes
             std::vector<Tensor> grad_holders;
-            int64_t step_val = 0;
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
@@ -122,7 +125,6 @@ public:
 
                 // Increment step counter
                 state->step++;
-                step_val = state->step;  // All params in group share step count
 
                 // Initialize moment buffers
                 if (!state->exp_avg.defined()) {
@@ -165,26 +167,43 @@ public:
                 pack.exp_avg = state->exp_avg.mutable_data_ptr<float>();
                 pack.exp_avg_sq = state->exp_avg_sq.mutable_data_ptr<float>();
                 pack.numel = param->numel();
-                cpu_packs.push_back(pack);
 
+                AdamStepBucket& bucket = bucket_for(buckets, state->step);
+                bucket.packs.push_back(pack);
                 if (amsgrad) {
-                    amsgrad_ptrs.push_back(state->max_exp_avg_sq.mutable_data_ptr<float>());
+                    bucket.amsgrad_ptrs.push_back(state->max_exp_avg_sq.mutable_data_ptr<float>());
                 }
             }
 
             // ================================================================
-            // Phase 2: Fused multi-parameter Adam step (ONE call for all CPU params)
+            // Phase 2: Fused multi-parameter Adam step (one call per distinct
+            // step count; bias correction computed from that step count)
             // ================================================================
-            if (!cpu_packs.empty()) {
+            for (auto& bucket : buckets) {
                 at::native::hot::fused_adam_multi(
-                    cpu_packs.data(), static_cast<int>(cpu_packs.size()),
+                    bucket.packs.data(), static_cast<int>(bucket.packs.size()),
                     static_cast<float>(lr),
                     static_cast<float>(beta1), static_cast<float>(beta2),
                     static_cast<float>(eps), static_cast<float>(wd),
-                    static_cast<int>(step_val),
-                    amsgrad, amsgrad ? amsgrad_ptrs.data() : nullptr);
+                    static_cast<int>(bucket.step),
+                    amsgrad, amsgrad ? bucket.amsgrad_ptrs.data() : nullptr);
             }
         }
+    }
+
+private:
+    struct AdamStepBucket {
+        int64_t step;
+        std::vector<at::native::hot::AdamParamPack> packs;
+        std::vector<float*> amsgrad_ptrs;  // max_exp_avg_sq pointers (AMSGrad)
+    };
+
+    static AdamStepBucket& bucket_for(std::vector<AdamStepBucket>& buckets, int64_t step) {
+        for (auto& b : buckets) {
+            if (b.step == step) return b;
+        }
+        buckets.push_back(AdamStepBucket{step, {}, {}});
+        return buckets.back();
     }
 
 private:
@@ -295,9 +314,10 @@ public:
             // ================================================================
             // Phase 1: Initialize states, collect CPU float params for fused step
             // ================================================================
-            std::vector<at::native::hot::AdamWParamPack> cpu_packs;
+            // Bucketed by per-parameter step count (see Adam::step): the bias
+            // corrections must use each parameter's own t.
+            std::vector<AdamWStepBucket> buckets;
             std::vector<Tensor> grad_holders;
-            int64_t step_val = 0;
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
@@ -310,7 +330,6 @@ public:
 
                 // Increment step counter
                 state->step++;
-                step_val = state->step;
 
                 // Initialize moment buffers
                 if (!state->exp_avg.defined()) {
@@ -391,23 +410,40 @@ public:
                 pack.exp_avg = state->exp_avg.mutable_data_ptr<float>();
                 pack.exp_avg_sq = state->exp_avg_sq.mutable_data_ptr<float>();
                 pack.numel = param->numel();
-                cpu_packs.push_back(pack);
+                bucket_for(buckets, state->step).packs.push_back(pack);
             }
 
             // ================================================================
-            // Phase 2: Fused multi-parameter AdamW step (ONE call for all CPU params)
-            // Weight decay + moment updates + param update in SINGLE pass per element
+            // Phase 2: Fused multi-parameter AdamW step (one call per distinct
+            // step count). Weight decay + moment updates + param update in a
+            // SINGLE pass per element.
             // ================================================================
-            if (!cpu_packs.empty()) {
+            for (auto& bucket : buckets) {
                 at::native::hot::fused_adamw_multi(
-                    cpu_packs.data(), static_cast<int>(cpu_packs.size()),
+                    bucket.packs.data(), static_cast<int>(bucket.packs.size()),
                     static_cast<float>(lr),
                     static_cast<float>(beta1), static_cast<float>(beta2),
                     static_cast<float>(eps), static_cast<float>(wd),
-                    static_cast<int>(step_val));
+                    static_cast<int>(bucket.step));
             }
         }
     }
+
+private:
+    struct AdamWStepBucket {
+        int64_t step;
+        std::vector<at::native::hot::AdamWParamPack> packs;
+    };
+
+    static AdamWStepBucket& bucket_for(std::vector<AdamWStepBucket>& buckets, int64_t step) {
+        for (auto& b : buckets) {
+            if (b.step == step) return b;
+        }
+        buckets.push_back(AdamWStepBucket{step, {}});
+        return buckets.back();
+    }
+
+public:
 
     // Get options
     AdamWOptions& options() { return options_; }
