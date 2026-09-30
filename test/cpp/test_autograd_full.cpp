@@ -1635,6 +1635,39 @@ TEST(AutogradHooks, RetainGradOnNonLeaf) {
     expect_values(get_grad(x), {8, 16, 24}, 1e-6f, "x.grad = 8x");
 }
 
+TEST(AutogradHooks, ModuleBackwardHookRemovalCoversSubmodules) {
+    // the container hook is installed on every submodule parameter; removing
+    // it used to leave the submodule hooks firing
+    auto seq = std::make_shared<torch::nn::Sequential>();
+    seq->push_back(std::make_shared<torch::nn::Linear>(3, 4));
+    seq->push_back(std::make_shared<torch::nn::Linear>(4, 2));
+    int calls = 0;
+    auto h = seq->register_backward_hook(
+        [&calls](torch::nn::Module&, const std::string&, const Tensor&) { calls++; return Tensor(); });
+    Tensor x = at::ones({2, 3});
+    tensor_backward(sum_autograd(seq->forward(x)));
+    EXPECT_EQ(calls, 4);
+    seq->remove_backward_hook(h);
+    tensor_backward(sum_autograd(seq->forward(x)));
+    EXPECT_EQ(calls, 4) << "hook still fired after remove_backward_hook()";
+}
+
+TEST(AutogradHooks, ModuleBackwardHookNotCalledAfterModuleDestroyed) {
+    // the hook lives on the parameter tensors, which the graph keeps alive; it
+    // captured the module by raw pointer and received a dangling Module&
+    int calls = 0;
+    Tensor y, w_handle;
+    {
+        auto lin = std::make_shared<torch::nn::Linear>(3, 2);
+        lin->register_backward_hook(
+            [&calls](torch::nn::Module&, const std::string&, const Tensor&) { calls++; return Tensor(); });
+        w_handle = lin->parameters()[0]->data();  // user keeps the weight tensor (tying, logging, ...)
+        y = lin->forward(at::ones({1, 3}));
+    }
+    tensor_backward(sum_autograd(y));
+    EXPECT_EQ(calls, 0) << "hook called with a dangling Module& after the module was destroyed";
+}
+
 // ---- Custom autograd Function ------------------------------------------------
 
 namespace a03_regression {
