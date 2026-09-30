@@ -1345,12 +1345,19 @@ if(PT_BUILD_TESTS)
         set_tests_properties(e2k_blas_headers_selftest PROPERTIES
             SKIP_REGULAR_EXPRESSION "SKIP:")
     endif()
-    # Самопроверка toolchain-файла Эльбруса (нативная/кросс-сборка, поиск
-    # компилятора) на подставных хостах и компиляторах; нужен POSIX sh.
+    # Самопроверки сборки Эльбруса на подставных хостах/компиляторах/строках
+    # lscpu и `lcc --version`: toolchain-файл (нативная/кросс-сборка, поиск
+    # компилятора, -march) и выбор ISA в scripts/e2k_isa_detect.sh.
+    # Нужны POSIX sh и bash.
     if(UNIX)
         add_test(NAME e2k_toolchain_selftest
             COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}
                     -P ${CMAKE_SOURCE_DIR}/cmake/tests/e2k_toolchain_selftest.cmake)
+        find_program(PT_BASH_EXECUTABLE bash)
+        if(PT_BASH_EXECUTABLE)
+            add_test(NAME e2k_isa_detect_selftest
+                COMMAND ${PT_BASH_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/test_e2k_isa_detect.sh)
+        endif()
     endif()
 
     # Autograd Test executable

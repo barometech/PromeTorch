@@ -68,23 +68,63 @@ if(NOT CMAKE_CXX_COMPILER)
 endif()
 
 # Elbrus tuning — универсальный target по ISA-версии:
-#   -march=elbrus-v3 — E4C (4-чиповый E4C 4х4, 16 ядер, 750 MHz)
-#   -march=elbrus-v4 — E8C (8 ядер, single chip, 1300 MHz) — safe baseline
+#   -march=elbrus-v3 — Эльбрус-4С (ядро Linux: E2S; 4 чипа × 4 ядра, 750 MHz)
+#   -march=elbrus-v4 — E8C (8 ядер, 1300 MHz), E1C+
 #   -march=elbrus-v5 — E8C2/8СВ (32 cores 4-chip, 1500 MHz, qpmaddubsh+)
-#   -march=elbrus-v6 — E16C (16 cores, 2000 MHz)
+#   -march=elbrus-v6 — E16C (16 cores, 2000 MHz), E12C, E2C3
 # Старые конкретные имена (-march=elbrus-8c) новые версии LCC и gcc-elbrus
-# не понимают: используй -march=elbrus-vN как safe.
+# не понимают: используй -march=elbrus-vN.
 #
-# Override через env PT_E2K_MARCH=elbrus-vN (scripts/build-elbrus.sh
-# auto-detect'ит host CPU и устанавливает корректное значение).
-if(DEFINED ENV{PT_E2K_MARCH})
-    set(_E2K_MARCH "$ENV{PT_E2K_MARCH}")
-else()
-    set(_E2K_MARCH "elbrus-v4")
+# Откуда берётся ISA:
+#   1. -DPT_E2K_MARCH=... (кэш) или env PT_E2K_MARCH — scripts/build-elbrus.sh
+#      передаёт оба (то, что определил scripts/e2k_isa_detect.sh);
+#   2. иначе — тот же scripts/e2k_isa_detect.sh для CMAKE_C_COMPILER: ISA по
+#      умолчанию самого компилятора (__iset__ LCC), при нативной сборке — не
+#      выше ISA процессора хоста;
+#   3. не определилась — -march не передаём (умолчание компилятора).
+# Фиксированную версию не подставляем: прежний дефолт elbrus-v4 на Эльбрус-4С
+# (E2S, ISA v3) давал бинарники «cannot execute binary file» уже на gtest
+# discovery. Пусто (-DPT_E2K_MARCH=) — -march не передавать.
+if(NOT DEFINED PT_E2K_MARCH)
+    if(DEFINED ENV{PT_E2K_MARCH})
+        set(PT_E2K_MARCH "$ENV{PT_E2K_MARCH}")
+    else()
+        set(PT_E2K_MARCH "")
+        set(_PT_E2K_DETECT "${CMAKE_CURRENT_LIST_DIR}/../../scripts/e2k_isa_detect.sh")
+        find_program(_PT_E2K_BASH bash)
+        if(_PT_E2K_BASH AND EXISTS "${_PT_E2K_DETECT}" AND CMAKE_C_COMPILER)
+            set(_PT_E2K_DETECT_ARGS --march)
+            if(NOT _PT_E2K_NATIVE)
+                list(APPEND _PT_E2K_DETECT_ARGS --no-host)  # хост — не целевая машина
+            endif()
+            execute_process(
+                COMMAND ${CMAKE_COMMAND} -E env "CC=${CMAKE_C_COMPILER}"
+                        ${_PT_E2K_BASH} "${_PT_E2K_DETECT}" ${_PT_E2K_DETECT_ARGS}
+                OUTPUT_VARIABLE PT_E2K_MARCH
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+        endif()
+    endif()
+    set(PT_E2K_MARCH "${PT_E2K_MARCH}" CACHE STRING
+        "Elbrus: целевая ISA для -march (elbrus-vN); пусто — -march не передаётся")
 endif()
-set(CMAKE_C_FLAGS_INIT "-march=${_E2K_MARCH} -O3")
-set(CMAKE_CXX_FLAGS_INIT "-march=${_E2K_MARCH} -O3")
-message(STATUS "Elbrus toolchain: -march=${_E2K_MARCH}")
+# try_compile-проекты читают toolchain-файл заново — пусть получают то же значение.
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES PT_E2K_MARCH)
+if(PT_E2K_MARCH)
+    set(_PT_E2K_MARCH_FLAG "-march=${PT_E2K_MARCH} ")
+    set(_PT_E2K_MARCH_NOTE "-march=${PT_E2K_MARCH}")
+else()
+    set(_PT_E2K_MARCH_FLAG "")
+    set(_PT_E2K_MARCH_NOTE "-march не передаётся (умолчание компилятора)")
+endif()
+if(_PT_E2K_NATIVE)
+    set(_PT_E2K_MODE "нативная сборка")
+else()
+    set(_PT_E2K_MODE "кросс-сборка, хост ${_PT_E2K_HOST_CPU}")
+endif()
+set(CMAKE_C_FLAGS_INIT "${_PT_E2K_MARCH_FLAG}-O3")
+set(CMAKE_CXX_FLAGS_INIT "${_PT_E2K_MARCH_FLAG}-O3")
+message(STATUS "Elbrus toolchain: ${_PT_E2K_MARCH_NOTE} (${_PT_E2K_MODE})")
 
 # LCC supports most GCC flags
 # -fwhole — LCC whole-program optimization (optional)
