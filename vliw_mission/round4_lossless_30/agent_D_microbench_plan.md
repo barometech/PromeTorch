@@ -278,7 +278,7 @@ cost and confirms shared-x trick correctness.
 
 ```bash
 # 1. ssh in
-plink -P 8199 -i elbrusssh.ppk -hostkey "SHA256:..." <user>@<elbrus-host>
+plink -P <port> -i <ssh-key>.ppk -hostkey "SHA256:..." <user>@<elbrus-host>
 loginctl enable-linger $USER  # MUST after every reboot
 
 # 2. tmux session

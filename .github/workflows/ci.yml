@@ -75,6 +75,20 @@ jobs:
     - name: Verify STATS.md/json up to date
       run: python scripts/gen_stats.py --check
 
+  # Privacy gate — ключи, пароли, учётки в URL, SSH-команды с портом стенда, публичные IP,
+  # пути C:/Users/<имя>. Приватные адреса и имена проверяются локально по
+  # .privacy-denylist (scripts/git-hooks/pre-push), в CI — только общие шаблоны.
+  privacy-check:
+    name: Privacy check
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Scan tracked files for private data
+      run: python scripts/privacy_check.py --no-denylist
+
   # PromeServe integration tests (tests/promeserve/). Раньше гонялись только
   # вручную через scripts/test_promeserve_tools.sh — самый ценный незакрытый
   # CI-gap (audit 2026-06-02 _cicd). Здесь — без continue-on-error: security

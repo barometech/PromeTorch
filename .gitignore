@@ -146,3 +146,6 @@ data/*.mask
 data/*.docidx
 data/*.gz
 data/sft_corpus.txt
+
+# Локальный список приватных строк для scripts/privacy_check.py — НЕ коммитить
+.privacy-denylist

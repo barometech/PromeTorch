@@ -254,7 +254,7 @@ ELBRUS_REPORT.md                           # Отчёт о производит�
 ## Доступ к серверу
 
 ```bash
-plink.exe -P 8199 -i <ssh-key>.ppk \
+plink.exe -P <port> -i <ssh-key>.ppk \
   -hostkey "<hostkey>" \
   <user>@<elbrus-server>
 ```

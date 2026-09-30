@@ -12,7 +12,7 @@ Demo запускается **через bash orchestrator на test_gguf_infere
 
 ```bash
 # 1. SSH на эльбрус (нужно прямое окно, не batch-mode)
-ssh -p 8199 -i elbrusssh.ppk <user>@<elbrus-host>
+ssh -p <port> -i <ssh-key> <user>@<elbrus-host>
 
 # 2. На эльбрусе, в окне SSH:
 cd ~/prometorch
@@ -21,7 +21,7 @@ bash scripts/html_demo_via_tp4.sh
 
 # 3. На своём компе после завершения:
 mkdir -p screenshots
-scp -P 8199 -i "ELBRUS DATA SSH/elbrusssh.ppk" \
+scp -P <port> -i <ssh-key> \
     '<user>@<elbrus-host>:/tmp/promeserve/*.html' screenshots/
 bash scripts/screenshot_html.bat screenshots
 ```

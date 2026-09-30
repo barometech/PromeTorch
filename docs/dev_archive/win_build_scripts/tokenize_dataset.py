@@ -9,7 +9,7 @@ import sys
 
 SRC = r"C:\Users\USER\Desktop\prometorch\data_local\russian_mega.txt"
 DST = r"C:\Users\USER\Desktop\prometorch\data_local\russian_mega.tokens"
-TOK = r"C:\Users\USER\Desktop\RUKALLAMA V2\TOKENIZER_TESTS\trained_models\rukanizer_100k_v3.model"
+TOK = os.environ.get("PT_TOKENIZER_MODEL", "tokenizer.model")
 
 if not os.path.exists(SRC):
     SRC = r"C:\Users\USER\Desktop\prometorch\PIR\pretrain_cache\..\..\data\russian_mega.txt"  # try
@@ -19,7 +19,7 @@ if not os.path.exists(SRC):
 candidates = [
     r"C:\Users\USER\Desktop\prometorch\data_local\russian_mega.txt",
     r"C:\Users\USER\Desktop\prometorch\data\russian_mega.txt",
-    r"C:\Users\USER\Desktop\RUKALLAMA V2\data\corpus.txt",
+    os.environ.get("PT_CORPUS_TXT", "corpus.txt"),
 ]
 for c in candidates:
     if os.path.exists(c):

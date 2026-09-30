@@ -38,7 +38,7 @@ python3 infer.py "Once upon a time " 300 0.6   # 0.6 = temperature
 ## Сборка на NM Quad сервере
 
 ```bash
-ssh <user>@<nmquad-host> -p 4079
+ssh <user>@<nmquad-host> -p <port>
 cd ~/nanogpt/v1
 export PATH=/usr/local/rc_module_nmc4_toolchain/bin:$PATH
 export NM_QUAD=/usr/local/rc_module/board-nm_quad
