@@ -137,6 +137,12 @@ private:
         std::memcpy(&bits, &f, sizeof(f));
 
         uint16_t sign = (bits >> 16) & 0x8000;
+        // A02 fix: NaN must stay NaN. The exponent test below maps every exp>=31 value to
+        // Inf, so NaN (exp field 0xFF, mantissa != 0) silently became +/-Inf, which also
+        // turns isnan()-based checks (e.g. loss-scaler overflow detection) into isinf.
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+            return static_cast<uint16_t>(sign | 0x7E00);   // quiet NaN
+        }
         int32_t exp = ((bits >> 23) & 0xFF) - 127 + 15;
         uint32_t mantissa = bits & 0x7FFFFF;
 
@@ -258,6 +264,9 @@ struct alignas(2) BFloat16 {
         // Simply truncate lower 16 bits (round towards zero)
         // For better accuracy, could add rounding
         x = static_cast<uint16_t>(bits >> 16);
+        // A02 fix: a NaN whose payload sits only in the low 16 bits truncated to 0x7F80 (+Inf).
+        // Keep it a (quiet) NaN.
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u) x = static_cast<uint16_t>(x | 0x0040);
     }
     PT_HOST_DEVICE BFloat16(double d) { *this = BFloat16(static_cast<float>(d)); }
     PT_HOST_DEVICE BFloat16(int i) { *this = BFloat16(static_cast<float>(i)); }
@@ -269,6 +278,7 @@ struct alignas(2) BFloat16 {
         uint32_t bits;
         std::memcpy(&bits, &f, sizeof(f));
         x = static_cast<uint16_t>(bits >> 16);
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u) x = static_cast<uint16_t>(x | 0x0040);  // A02: NaN stays NaN
         return *this;
     }
 
@@ -328,6 +338,48 @@ inline bool operator==(BFloat16 a, BFloat16 b) { return float(a) == float(b); }
 inline bool operator!=(BFloat16 a, BFloat16 b) { return float(a) != float(b); }
 inline bool operator<(BFloat16 a, BFloat16 b) { return float(a) < float(b); }
 inline bool operator>(BFloat16 a, BFloat16 b) { return float(a) > float(b); }
+
+// ============================================================================
+// A02: IEEE-754 float32 -> binary16 / bfloat16 with round-to-nearest-even — the rounding of
+// PyTorch's c10::Half / c10::BFloat16. Used by Tensor::to() for dtype conversion. NaN becomes a
+// quiet NaN (sign kept), a magnitude past the largest finite value rounds to +/-Inf, and
+// results in the subnormal range are rounded, not flushed. (The Half / BFloat16 constructors
+// above still truncate: they also back the FP16 arithmetic operators, whose rounding is left
+// to the AMP owner.)
+// ============================================================================
+namespace detail {
+
+inline uint16_t fp32_to_fp16_bits_rne(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, sizeof(b));
+    const uint32_t sign = (b >> 16) & 0x8000u;
+    const uint32_t mag = b & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);     // NaN
+    if (mag >= 0x477FF000u) return static_cast<uint16_t>(sign | 0x7C00u);    // |x| >= 65520: Inf
+    if (mag >= 0x38800000u) {                                                // |x| >= 2^-14: normal
+        const uint32_t r = mag - 0x38000000u;                                // re-bias 127 -> 15
+        return static_cast<uint16_t>(sign | ((r + 0x0FFFu + ((r >> 13) & 1u)) >> 13));
+    }
+    if (mag <= 0x33000000u) return static_cast<uint16_t>(sign);             // |x| <= 2^-25: +/-0
+    // Subnormal result: m = |x| / 2^-24, rounded to nearest even (may carry into 2^-14).
+    const uint32_t sig = (mag & 0x7FFFFFu) | 0x800000u;
+    const uint32_t shift = 126u - (mag >> 23);                               // 14..24
+    const uint32_t q = sig >> shift;
+    const uint32_t rem = sig & ((1u << shift) - 1u);
+    const uint32_t half = 1u << (shift - 1u);
+    const uint32_t m = q + ((rem > half || (rem == half && (q & 1u))) ? 1u : 0u);
+    return static_cast<uint16_t>(sign | m);
+}
+
+inline uint16_t fp32_to_bf16_bits_rne(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, sizeof(b));
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u)                                     // NaN
+        return static_cast<uint16_t>(((b >> 16) & 0x8000u) | 0x7FC0u);
+    return static_cast<uint16_t>((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);   // overflow -> Inf
+}
+
+} // namespace detail
 
 // ============================================================================
 // FP8 — 8-bit floating point (NVIDIA FP8 paper: arxiv.org/abs/2209.05433)
@@ -744,6 +796,11 @@ inline ScalarType promoteTypes(ScalarType a, ScalarType b) {
     if (a == ScalarType::Undefined) return b;
     if (b == ScalarType::Undefined) return a;
 
+    // A02 fix (PyTorch 2.6 promotion table): bool is the lowest category — bool + T -> T.
+    // Previously bool + uint8 fell into the same-size/unsigned branch and returned Bool.
+    if (a == ScalarType::Bool) return b;
+    if (b == ScalarType::Bool) return a;
+
     // Complex types dominate
     if (isComplexType(a) && isComplexType(b)) {
         if (a == ScalarType::ComplexDouble || b == ScalarType::ComplexDouble)
@@ -771,6 +828,10 @@ inline ScalarType promoteTypes(ScalarType a, ScalarType b) {
             return ScalarType::Double;
         if (a == ScalarType::Float || b == ScalarType::Float)
             return ScalarType::Float;
+        // A02 fix: Half and BFloat16 have no common 16-bit type; PyTorch promotes to Float.
+        if ((a == ScalarType::Half && b == ScalarType::BFloat16) ||
+            (a == ScalarType::BFloat16 && b == ScalarType::Half))
+            return ScalarType::Float;
         if (a == ScalarType::BFloat16 || b == ScalarType::BFloat16)
             return ScalarType::BFloat16;
         return ScalarType::Half;
@@ -779,6 +840,12 @@ inline ScalarType promoteTypes(ScalarType a, ScalarType b) {
     // Float dominates integral
     if (isFloatingType(a)) return a;
     if (isFloatingType(b)) return b;
+
+    // A02 fix: uint8 + int8 -> int16 (neither 8-bit type holds both ranges; PyTorch table).
+    // Previously the same-size "prefer signed" rule returned int8 and 200u8 + (-1)i8 wrapped.
+    if ((a == ScalarType::Byte && b == ScalarType::Char) ||
+        (a == ScalarType::Char && b == ScalarType::Byte))
+        return ScalarType::Short;
 
     // Both integral - promote to larger type
     // Size-based promotion
@@ -790,6 +857,17 @@ inline ScalarType promoteTypes(ScalarType a, ScalarType b) {
     if (isSignedType(b)) return b;
 
     return a;
+}
+
+// A02: PyTorch c10::canCast semantics for in-place / out= results — an operation may not
+// narrow the *category* of its computed result into the destination: complex -> real,
+// floating -> integral, and non-bool -> bool are refused ("result type Float can't be cast
+// to the desired output type Long").
+inline bool canCast(ScalarType from, ScalarType to) {
+    if (isComplexType(from) && !isComplexType(to)) return false;
+    if (isFloatingType(from) && isIntegralType(to, /*include_bool=*/true)) return false;
+    if (from != ScalarType::Bool && to == ScalarType::Bool) return false;
+    return true;
 }
 
 // ============================================================================
