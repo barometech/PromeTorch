@@ -1194,16 +1194,23 @@ target_link_libraries(torch_extras INTERFACE torch_data)
 if(PT_BUILD_TESTS)
     enable_testing()
 
-    # Download and configure Google Test
+    # Download and configure Google Test.
+    # Закреплено на коммите (а не на подвижном теге): f8d7d77c… = тег v1.14.0.
+    # Офлайн-сборка (Эльбрус/закрытый контур): -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<путь
+    # к распакованному googletest v1.14.0> — сеть тогда не нужна.
     include(FetchContent)
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG v1.14.0
+        GIT_TAG f8d7d77c06936315286eb55f8de22cd23c188571  # v1.14.0
     )
 
     # For Windows: Prevent overriding the parent project's compiler/linker settings
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    # googletest — зависимость тестов, не часть SDK: без этого `cmake --install`
+    # ставил в префикс include/gtest, include/gmock, lib/libgtest*.a и
+    # lib/cmake/GTest (аудит A01: staged install сборки с PT_BUILD_TESTS=ON).
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 
     FetchContent_MakeAvailable(googletest)
 
@@ -1611,12 +1618,13 @@ if(PT_BUILD_PYTHON)
     # Find Python
     find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 
-    # Add pybind11
+    # Add pybind11. Закреплено на коммите: 8a099e44… = тег v2.11.1. Офлайн:
+    # -DFETCHCONTENT_SOURCE_DIR_PYBIND11=<исходники pybind11 v2.11.1>.
     include(FetchContent)
     FetchContent_Declare(
         pybind11
         GIT_REPOSITORY https://github.com/pybind/pybind11.git
-        GIT_TAG v2.11.1
+        GIT_TAG 8a099e44b3d5f85b20f05828d919d2332a8de841  # v2.11.1
     )
     FetchContent_MakeAvailable(pybind11)
 
@@ -1766,6 +1774,11 @@ install(DIRECTORY c10/
 install(DIRECTORY aten/
     DESTINATION include/aten
     FILES_MATCHING PATTERN "*.h"
+    # Код устройства NM Card (NMC4-тулчейн, рядом .abs/.asm) — не хостовые
+    # публичные заголовки: 7 из них не компилируются хостовым компилятором
+    # (нет nmpp.h, nmtype.h, nmblas/...), mymath.h ломает соседние заголовки
+    # макросами (аудит A01, матрица публичных заголовков).
+    PATTERN "nmc_programs" EXCLUDE
 )
 
 install(DIRECTORY torch/
