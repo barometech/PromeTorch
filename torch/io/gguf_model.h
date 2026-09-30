@@ -92,7 +92,11 @@ struct TransformerConfig {
     // промптов (<orig_ctx=4096) короткие факторы — большинство ≈1.0 но не все.
     std::vector<float> rope_factors_short;
     std::vector<float> rope_factors_long;
-    int64_t rope_orig_ctx = 0;          // 0 = LongRoPE disabled.
+    // LLaMA-3.1-style `rope_freqs.weight` (llama.cpp LLM_TENSOR_ROPE_FREQS):
+    // per-frequency делители, действуют на всех позициях и приоритетнее short/long.
+    std::vector<float> rope_freqs;
+    int64_t rope_dim = 0;               // <arch>.rope.dimension_count (0 = не задан → head_dim)
+    int64_t rope_orig_ctx = 0;          // rope.scaling.original_context_length (0 = не задан)
     float rope_attn_factor = 1.0f;      // Phi-3 yarn mscale: cos/sin * factor.
     bool has_post_norm = false;        // Gemma3: post-attention + post-FFN norms
     bool rope_neox = false;            // NeoX-style RoPE (qwen/gemma/phi3); else NORM (llama/mistral)
@@ -110,6 +114,12 @@ struct TransformerConfig {
     int64_t expert_shared_count = 0;   // always-applied shared experts (e.g. 1)
     int64_t leading_dense_block_count = 0; // first N blocks are dense (e.g. 1)
     int64_t expert_feed_forward_length = 0; // per-expert intermediate size
+    int64_t expert_gating_func = 0;    // 0/1 = softmax, 2 = sigmoid (LLAMA_EXPERT_GATING_FUNC_TYPE)
+    float   expert_weights_scale = 0.0f;  // 0 = без масштабирования
+    bool    expert_weights_norm = false;  // нормировать веса выбранных экспертов
+    int64_t expert_group_count = 0;    // group-limited routing (DeepSeek-V3): число групп
+    int64_t expert_group_used_count = 0;  // сколько групп оставлять
+    int64_t q_lora_rank = 0;           // > 0: attn_q_a/attn_q_b (не поддерживается)
 
     // YaRN RoPE (deepseek2): theta scaling with corrected attention factor
     bool   rope_yarn = false;          // rope.scaling.type == "yarn"
@@ -170,6 +180,7 @@ struct TransformerConfig {
         }
         // Phi-3 LongRoPE: original context length после которого long_factor.
         rope_orig_ctx = reader.get_arch_int("rope.scaling.original_context_length", 0);
+        rope_dim = reader.get_arch_int("rope.dimension_count", 0);
         // YaRN/LongRoPE attn_factor (mscale) — multiplies cos/sin (≡ scales Q/K
         // post-rotation by attn_factor → scales attention scores by ~af²).
         // Phi-3.5-mini имеет 1.190238 (=sqrt(1+log(32)/log(4096))).
@@ -234,6 +245,24 @@ struct TransformerConfig {
             leading_dense_block_count  = reader.get_arch_int("leading_dense_block_count", 0);
             expert_feed_forward_length = reader.get_arch_int("expert_feed_forward_length", 0);
             is_moe = expert_count > 0;
+            // Маршрутизация MoE (llama.cpp build_moe_ffn): раньше всегда sigmoid +
+            // нормировка, без exp_probs_b, weights_scale и групп — роутер выбирал
+            // не тех экспертов и с другими весами.
+            expert_gating_func      = reader.get_arch_int("expert_gating_func", 0);
+            expert_weights_scale    = reader.get_arch_float("expert_weights_scale", 0.0f);
+            {
+                // Ключ BOOL: get_int() для BOOL вернул бы значение по умолчанию.
+                const std::string k = architecture + ".expert_weights_norm";
+                if (reader.has_metadata(k)) {
+                    const auto& v = reader.get_metadata(k);
+                    expert_weights_norm = (v.type == gguf::GGUFValueType::BOOL)
+                        ? v.as_bool() : (reader.get_int(k, 0) != 0);
+                }
+            }
+            expert_group_count      = reader.get_arch_int("expert_group_count", 0);
+            expert_group_used_count = reader.get_arch_int("expert_group_used_count", 0);
+            q_lora_rank             = reader.get_arch_int("attention.q_lora_rank", 0);
+            if (rope_dim > 0 && kv_lora_rank > 0) key_length_rope = rope_dim;
 
             // YaRN parameters
             std::string scale_type = reader.get_string(architecture + ".rope.scaling.type", "");
@@ -246,6 +275,7 @@ struct TransformerConfig {
                     reader.get_arch_float("rope.scaling.yarn_log_multiplier", 0.0f);
                 yarn_orig_ctx    = reader.get_arch_int(
                     "rope.scaling.original_context_length", 0);
+                if (yarn_orig_ctx <= 0) yarn_orig_ctx = context_length;  // как n_ctx_orig_yarn в llama.cpp
             }
 
             // For deepseek2 MLA the metadata fields mean:
@@ -279,20 +309,24 @@ struct TransformerConfig {
         if (force_global) return true;
         return ((layer_idx + 1) % swa_pattern) == 0;
     }
-    // Phi-3 LongRoPE selector. seq_len ≤ original_context → short, иначе long.
-    // nullptr если LongRoPE не применяется для этой модели.
+    // Per-frequency факторы RoPE, выбор как в llama.cpp (llama_model::get_rope_factors):
+    // rope_freqs (LLaMA-3.1) — всегда; иначе long, если КОНТЕКСТ (ёмкость KV-кэша,
+    // аналог n_ctx) больше original_context_length (по умолчанию context_length),
+    // иначе short. nullptr → обычный RoPE.
+    // Раньше: rope_freqs не поддерживался, а short/long выбирались по ТЕКУЩЕЙ длине
+    // последовательности — после перехода через orig_ctx новые позиции вращались
+    // long-факторами, а K в кэше оставались повёрнутыми short-факторами.
     // PT_NO_LONGROPE=1 — bisect helper: вернуть nullptr независимо от config.
-    const float* rope_factors_for(int64_t seq_len) const {
+    const float* rope_factors_for(int64_t ctx_len) const {
         static const bool disable = []{
             const char* e = std::getenv("PT_NO_LONGROPE");
             return e && e[0] == '1';
         }();
         if (disable) return nullptr;
-        if (rope_orig_ctx <= 0) return nullptr;
-        if (seq_len <= rope_orig_ctx) {
-            return rope_factors_short.empty() ? nullptr : rope_factors_short.data();
-        }
-        return rope_factors_long.empty() ? nullptr : rope_factors_long.data();
+        if (!rope_freqs.empty()) return rope_freqs.data();
+        const int64_t orig = rope_orig_ctx > 0 ? rope_orig_ctx : context_length;
+        const std::vector<float>& f = (ctx_len > orig) ? rope_factors_long : rope_factors_short;
+        return f.empty() ? nullptr : f.data();
     }
     float layer_rope_freq_base(int64_t layer_idx) const {
         return layer_is_global(layer_idx) ? rope_freq_base : rope_swa_freq_base;
@@ -438,6 +472,9 @@ struct TransformerLayer {
     QuantizedWeight q_ffn_gate_shexp;
     QuantizedWeight q_ffn_up_shexp;
     QuantizedWeight q_ffn_down_shexp;
+    // Смещение выбора экспертов (DeepSeek-V3 / GigaChat3 `exp_probs_b.bias`, F32 [n_experts]):
+    // добавляется к вероятностям только для top-k, но не к весам экспертов.
+    Tensor ffn_exp_probs_b;
 };
 
 // ============================================================================
@@ -461,6 +498,24 @@ struct KVCache {
     void reset() {
         seq_len = 0;
         // Don't deallocate — reuse buffers
+    }
+
+    // Сколько позиций ещё можно записать без выхода за буфер [max_seq, kv_dim].
+    int64_t remaining() const { return allocated ? (max_seq - seq_len) : 0; }
+
+    // Проверка ёмкости ДО записи K/V. Раньше decode-пути писали по смещению
+    // seq_len * kv_dim без проверки (запись за пределы кучи при prompt+generation
+    // > max_seq), а append() «обрезал» запись и оставлял seq_len за границей.
+    void check_capacity(int64_t num_new, const char* where) const {
+        if (!allocated) {
+            throw std::runtime_error(std::string(where) +
+                ": KV cache is not allocated (call kv_cache.allocate() first)");
+        }
+        if (num_new < 0 || seq_len < 0 || seq_len + num_new > max_seq) {
+            throw std::runtime_error(std::string(where) + ": KV cache overflow: seq_len=" +
+                std::to_string(seq_len) + " + new=" + std::to_string(num_new) +
+                " > max_seq=" + std::to_string(max_seq));
+        }
     }
 
     void allocate(int64_t num_layers, int64_t max_seq_len, int64_t kv_dim, bool use_cuda) {
@@ -508,13 +563,13 @@ struct KVCache {
     void append(int64_t layer_idx, const Tensor& new_k, const Tensor& new_v, bool use_cuda) {
         int64_t num_new = new_k.size(0);
         int64_t kv_dim = new_k.size(1);
-        (void)kv_dim;
-        // Bounds check: prevent writing past allocated cache
-        if (seq_len + num_new > max_seq) {
-            std::cerr << "[KVCache] ERROR: seq_len(" << seq_len << ") + num_new(" << num_new
-                      << ") > max_seq(" << max_seq << "). Truncating." << std::endl;
-            num_new = max_seq - seq_len;
-            if (num_new <= 0) return;
+        // Раньше здесь была «обрезка» (печать ошибки + запись части строк), после
+        // которой вызывающий forward() всё равно считал внимание по seq_len+num_new
+        // строкам (чтение за буфером) и сдвигал seq_len за max_seq. Теперь — отказ.
+        check_capacity(num_new, "KVCache::append");
+        if (kv_dim != kv_dim_ || new_v.size(0) != num_new || new_v.size(1) != kv_dim_) {
+            throw std::runtime_error("KVCache::append: K/V row width mismatch (got " +
+                std::to_string(kv_dim) + ", cache kv_dim=" + std::to_string(kv_dim_) + ")");
         }
 #ifdef PT_USE_CUDA
         if (use_cuda) {
@@ -654,9 +709,43 @@ struct CPUScratchPool {
     float* up_buf = nullptr;      // [intermediate]
     float* down_buf = nullptr;    // [H]
     float* logits_buf = nullptr;  // [vocab_size]
-    float* scores_buf = nullptr;  // [max_seq] for attention scores
+    float* scores_buf = nullptr;  // [scores_heads * scores_stride] attention scores (total_seq > 4096)
+    int64_t scores_heads = 0;     // сколько голов помещается (у каждой своя строка)
+    int64_t scores_stride = 0;    // floats на голову
 
     bool allocated = false;
+
+    static float* alloc_floats_(int64_t n) {
+#ifdef _WIN32
+        return static_cast<float*>(_aligned_malloc(n * sizeof(float), 64));
+#else
+        void* ptr = nullptr;
+        if (posix_memalign(&ptr, 64, n * sizeof(float)) != 0) ptr = nullptr;
+        return static_cast<float*>(ptr);
+#endif
+    }
+    static void free_floats_(float*& p) {
+        if (!p) return;
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        free(p);
+#endif
+        p = nullptr;
+    }
+
+    // Буфер scores для внимания с total_seq > 4096: РАЗДЕЛЬНАЯ строка на каждую
+    // голову. Раньше все потоки parallel_for по головам писали в один общий
+    // scores_buf (гонка данных -> неверное внимание), а его размер фиксировался
+    // по max_seq первого вызова (переполнение после перевыделения KV большего размера).
+    void ensure_scores(int64_t n_heads, int64_t cap) {
+        if (scores_buf && scores_heads >= n_heads && scores_stride >= cap) return;
+        free_floats_(scores_buf);
+        scores_buf = alloc_floats_(n_heads * cap);
+        if (!scores_buf) throw std::runtime_error("CPUScratchPool: scores allocation failed");
+        scores_heads = n_heads;
+        scores_stride = cap;
+    }
 
     void allocate(const TransformerConfig& config, int64_t max_seq) {
         int64_t H = config.hidden_size;
@@ -693,6 +782,8 @@ struct CPUScratchPool {
         down_buf = alloc(H);
         logits_buf = alloc(V);
         scores_buf = alloc(max_seq);
+        scores_heads = 1;
+        scores_stride = max_seq;
 
         allocated = true;
 
@@ -1828,6 +1919,50 @@ public:
     // Load time: ~0s (OS pages in on demand). RAM: only accessed pages.
     // ========================================================================
 
+    // Полный интервал данных тензора внутри mmap-файла с checked-арифметикой:
+    // [data_offset + info.offset, +nbytes) обязан целиком лежать в файле.
+    // Раньше брался только указатель на начало (MmapHandle::at_offset проверяет
+    // лишь offset < size), а размер — через GGUFTensorInfo::data_bytes(), где
+    // измерения перемножаются без контроля переполнения: усечённый/повреждённый
+    // GGUF давал указатель, чтение из которого выходило за отображение файла.
+    const void* mmap_tensor_span_(const gguf::GGUFReader& reader,
+                                  const gguf::GGUFTensorInfo& info,
+                                  uint64_t& nbytes_out) const {
+        auto fail = [&](const std::string& why) -> std::runtime_error {
+            return std::runtime_error("GGUF tensor '" + info.name + "': " + why);
+        };
+        const int64_t bs = gguf::ggml_block_size(info.type);
+        const int64_t ts = gguf::ggml_type_block_bytes(info.type);
+        if (bs <= 0 || ts <= 0) throw fail("unsupported tensor type");
+        if (info.dims.empty() || info.dims.size() > 4) throw fail("invalid number of dimensions");
+        uint64_t n = 1;
+        for (uint64_t d : info.dims) {
+            if (d == 0) throw fail("zero-sized dimension");
+            if (n > std::numeric_limits<uint64_t>::max() / d) throw fail("element count overflow");
+            n *= d;
+        }
+        if (info.dims[0] % static_cast<uint64_t>(bs) != 0) {
+            throw fail("row length " + std::to_string(info.dims[0]) +
+                       " is not a multiple of the type block size " + std::to_string(bs));
+        }
+        const uint64_t nblocks = n / static_cast<uint64_t>(bs);
+        if (nblocks > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(ts)) {
+            throw fail("byte size overflow");
+        }
+        const uint64_t nbytes = nblocks * static_cast<uint64_t>(ts);
+        const uint64_t base = reader.data_offset;
+        if (info.offset > std::numeric_limits<uint64_t>::max() - base) throw fail("offset overflow");
+        const uint64_t start = base + info.offset;
+        if (nbytes > std::numeric_limits<uint64_t>::max() - start) throw fail("end offset overflow");
+        const uint64_t end = start + nbytes;
+        if (!mmap_handle_.is_open() || end > static_cast<uint64_t>(mmap_handle_.size())) {
+            throw fail("data [" + std::to_string(start) + ", " + std::to_string(end) +
+                       ") lies outside the file (size " + std::to_string(mmap_handle_.size()) + ")");
+        }
+        nbytes_out = nbytes;
+        return mmap_handle_.at_offset(start);
+    }
+
     void load_quantized_mmap(gguf::GGUFReader& reader) {
         if (gguf_file_path_.empty()) {
             std::cerr << "[mmap] No GGUF file path stored — falling back to read" << std::endl;
@@ -1861,41 +1996,39 @@ public:
             else if (type == gguf::GGML_TYPE_Q5_K) block_bytes = 176;
             else if (type == gguf::GGML_TYPE_Q8_0) { block_bytes = 34; group_size = 32; }
             else if (type == gguf::GGML_TYPE_Q5_0) { block_bytes = 22; group_size = 32; }
-            else if (type == gguf::GGML_TYPE_F16) {
-                // FP16 weight — upload raw bytes to GPU for cuBLAS HGEMV
-                auto shape = info.shape();
-                qw.rows = shape[0];
-                qw.cols = shape[1];
-                qw.row_stride_bytes = qw.cols * 2;  // FP16: 2 bytes per element
-                qw.total_bytes = info.data_bytes();
-                qw.quant_type = type;
-                uint64_t abs_offset = reader.data_offset + info.offset;
-                qw.cpu_data = const_cast<void*>(mmap_handle_.at_offset(abs_offset));
-                qw.mmap_owned = true;
-                qw.valid = (qw.cpu_data != nullptr);
-                return;
-            }
-            else return;
+            // FP16 / FP32 / BF16 веса — построчно без блоков (FP16 также грузится на GPU для cuBLAS HGEMV).
+            // FP32/BF16 раньше не отображались вовсе: вес оставался невалидным и decode-путь
+            // молча пропускал соответствующий GEMV (мусор/NaN на F32/BF16-моделях и F32-роутере MoE).
+            else if (type == gguf::GGML_TYPE_F16)  { block_bytes = 2; group_size = 1; }
+            else if (type == gguf::GGML_TYPE_F32)  { block_bytes = 4; group_size = 1; }
+            else if (type == gguf::GGML_TYPE_BF16) { block_bytes = 2; group_size = 1; }
+            else return;  // тип без CPU-GEMV: вес невалиден -> FP32-fallback или явная ошибка
+
+            uint64_t nbytes = 0;
+            const void* ptr = mmap_tensor_span_(reader, info, nbytes);  // бросает при выходе за файл
 
             auto shape = info.shape();
             // shape() returns reversed dims: GGUF [ne0, ne1, ne2] -> [ne2, ne1, ne0].
             // 2D tensor: shape = [rows, cols] (output, input).
             // 3D tensor: shape = [n_slices, rows_per_slice, cols_per_slice].
             //   rows = ne[1] = output dim per slice; cols = ne[0] = input dim.
+            // (Раньше F16-ветка брала rows=shape[0], cols=shape[1] и для 3D-тензоров.)
             if (shape.size() >= 3) {
                 qw.rows = shape[1];     // output dim per slice
                 qw.cols = shape[2];     // input dim per slice (innermost, contiguous)
-            } else {
+            } else if (shape.size() == 2) {
                 qw.rows = shape[0];
                 qw.cols = shape[1];
+            } else {
+                qw.rows = 1;
+                qw.cols = shape[0];
             }
             qw.row_stride_bytes = (qw.cols / group_size) * block_bytes;
-            qw.total_bytes = info.data_bytes();
+            qw.total_bytes = static_cast<int64_t>(nbytes);
             qw.quant_type = type;
 
             // ZERO-COPY: point directly into mmap'd region
-            uint64_t abs_offset = reader.data_offset + info.offset;
-            qw.cpu_data = const_cast<void*>(mmap_handle_.at_offset(abs_offset));
+            qw.cpu_data = const_cast<void*>(ptr);
             qw.mmap_owned = true;  // Don't free — it's part of mmap
             qw.valid = (qw.cpu_data != nullptr);
         };
@@ -1914,6 +2047,14 @@ public:
                                     const std::vector<int64_t>& row_split_counts,
                                     const std::vector<QuantizedWeight*>& outs) {
             if (!merged.valid) return;
+            // Разрез обязан совпадать с числом строк объединённого тензора: иначе
+            // memcpy ниже читает за пределами его данных в mmap (аудит A13).
+            int64_t rows_needed = 0;
+            for (int64_t r : row_split_counts) rows_needed += r;
+            if (rows_needed != merged.rows) {
+                throw std::runtime_error("GGUF: merged tensor has " + std::to_string(merged.rows) +
+                    " rows, but the model config expects " + std::to_string(rows_needed));
+            }
             int64_t row_off = 0;
             for (size_t i = 0; i < outs.size(); ++i) {
                 int64_t n_rows = row_split_counts[i];
@@ -1955,6 +2096,24 @@ public:
                         reader.load_tensor(prefix + "attn_kv_a_norm.weight");
                 }
                 map_quant_mmap(prefix + "attn_k_b.weight", layer.q_attn_k_b);
+                // attn_k_b читается построчной деквантизацией (транспонированный
+                // GEMV), GEMV-ядро не нужно — отображаем сырые байты любого типа.
+                if (!layer.q_attn_k_b.valid && reader.has_tensor(prefix + "attn_k_b.weight")) {
+                    const auto& info = reader.get_tensor_info(prefix + "attn_k_b.weight");
+                    uint64_t nbytes = 0;
+                    const void* ptr = mmap_tensor_span_(reader, info, nbytes);
+                    auto shape = info.shape();
+                    QuantizedWeight& kb = layer.q_attn_k_b;
+                    kb.rows = shape.size() >= 3 ? shape[1] : (shape.size() == 2 ? shape[0] : 1);
+                    kb.cols = shape.back();
+                    kb.row_stride_bytes = kb.cols / gguf::ggml_block_size(info.type) *
+                                          gguf::ggml_type_block_bytes(info.type);
+                    kb.total_bytes = static_cast<int64_t>(nbytes);
+                    kb.quant_type = info.type;
+                    kb.cpu_data = const_cast<void*>(ptr);
+                    kb.mmap_owned = true;
+                    kb.valid = true;
+                }
                 map_quant_mmap(prefix + "attn_v_b.weight", layer.q_attn_v_b);
                 map_quant_mmap(prefix + "attn_output.weight", layer.q_attn_output);
 
@@ -2119,6 +2278,144 @@ public:
     // Load from GGUF file path
     // ========================================================================
 
+    // Ширина строки KV-кэша для этой модели (для kv_cache.allocate у вызывающих):
+    // llama-семейство — n_kv_heads*head_dim; MLA (deepseek2) — max(n_heads*key_length_mla,
+    // n_heads*value_length_mla).
+    int64_t kv_cache_row_width() const {
+        if (config.is_mla) {
+            return std::max(config.num_heads * config.key_length_mla,
+                            config.num_heads * config.value_length_mla);
+        }
+        return config.num_kv_heads * config.head_dim;
+    }
+
+    // Архитектуры, чей forward реализован и сверен с llama.cpp (аудит A13).
+    // Раньше любая иная архитектура (qwen3moe, gemma2, gpt2, falcon, ...)
+    // молча исполнялась как «generic LLaMA» — неверные логиты без ошибки.
+    static bool is_supported_architecture(const std::string& arch) {
+        return arch == "llama" || arch == "qwen2" || arch == "qwen3" ||
+               arch == "gemma3" || arch == "phi3" || arch == "deepseek2";
+    }
+
+    void check_supported_model_(const gguf::GGUFReader& reader) const {
+        if (!is_supported_architecture(config.architecture)) {
+            throw std::runtime_error("GGUF: unsupported architecture '" + config.architecture +
+                "' (supported: llama, qwen2, qwen3, gemma3, phi3, deepseek2)");
+        }
+        if (config.architecture != "deepseek2" && reader.get_arch_int("expert_count", 0) > 0) {
+            throw std::runtime_error("GGUF: mixture-of-experts is not supported for architecture '" +
+                                     config.architecture + "'");
+        }
+        if (config.architecture == "deepseek2") {
+            if (config.q_lora_rank > 0) {
+                throw std::runtime_error("GGUF: deepseek2 with q_lora_rank > 0 (attn_q_a/attn_q_b) is not supported");
+            }
+            if (config.kv_lora_rank <= 0 || config.key_length_mla <= config.key_length_rope ||
+                config.key_length_rope <= 0 || config.key_length_rope % 2 != 0 ||
+                config.value_length_mla <= 0) {
+                throw std::runtime_error("GGUF: deepseek2 MLA dimensions are missing or inconsistent");
+            }
+            if (config.expert_count > 0 &&
+                (config.expert_used_count <= 0 || config.expert_used_count > config.expert_count ||
+                 config.expert_feed_forward_length <= 0)) {
+                throw std::runtime_error("GGUF: deepseek2 MoE dimensions are inconsistent");
+            }
+            if (config.expert_gating_func > 2) {
+                throw std::runtime_error("GGUF: unsupported expert_gating_func " +
+                                         std::to_string(config.expert_gating_func));
+            }
+            if (config.expert_group_count > 1 &&
+                (config.expert_count % config.expert_group_count != 0 ||
+                 config.expert_group_used_count <= 0 ||
+                 config.expert_group_used_count > config.expert_group_count)) {
+                throw std::runtime_error("GGUF: deepseek2 expert grouping is inconsistent");
+            }
+        }
+        if (config.architecture == "gemma3" || config.architecture == "gemma2") {
+            if (reader.get_arch_float("attn_logit_softcapping", 0.0f) != 0.0f ||
+                reader.get_arch_float("final_logit_softcapping", 0.0f) != 0.0f) {
+                throw std::runtime_error("GGUF: logit soft-capping is not supported");
+            }
+        }
+    }
+
+    // Согласованность метаданных и тензоров до первого forward: иначе GEMV/attention
+    // читают и пишут по размерам из config, а не по реальным размерам тензоров.
+    void validate_loaded_model_() const {
+        const auto& c = config;
+        auto fail = [](const std::string& m) { throw std::runtime_error("GGUF: " + m); };
+        if (c.hidden_size <= 0 || c.num_layers <= 0 || c.num_heads <= 0 ||
+            c.num_kv_heads <= 0 || c.head_dim <= 0 || c.vocab_size <= 0) {
+            fail("invalid model dimensions in metadata");
+        }
+        if (c.num_heads % c.num_kv_heads != 0) fail("head_count is not a multiple of head_count_kv");
+        const int64_t H = c.hidden_size, V = c.vocab_size;
+        auto shape_str = [](int64_t r, int64_t k) {
+            return "[" + std::to_string(r) + ", " + std::to_string(k) + "]";
+        };
+        auto check_vec = [&](const Tensor& t, int64_t n, const std::string& name) {
+            if (!t.defined() || t.numel() != n) {
+                fail(name + ": expected " + std::to_string(n) + " elements" +
+                     (t.defined() ? (", got " + std::to_string(t.numel())) : std::string(", tensor missing")));
+            }
+        };
+        auto check_w = [&](const QuantizedWeight& q, const Tensor& t, int64_t rows, int64_t cols,
+                           const std::string& name) {
+            if (q.valid) {
+                if (q.rows != rows || q.cols != cols) {
+                    fail(name + ": shape " + shape_str(q.rows, q.cols) + " does not match config " +
+                         shape_str(rows, cols));
+                }
+            } else if (t.defined()) {
+                if (t.dim() != 2 || t.size(0) != rows || t.size(1) != cols) {
+                    fail(name + ": shape does not match config " + shape_str(rows, cols));
+                }
+            } else {
+                fail(name + ": tensor missing");
+            }
+        };
+        if (!token_embedding.defined() || token_embedding.dim() != 2 ||
+            token_embedding.size(0) != V || token_embedding.size(1) != H) {
+            fail("token_embd.weight: shape does not match [vocab, embedding_length] " + shape_str(V, H));
+        }
+        check_vec(output_norm, H, "output_norm.weight");
+        check_w(q_output_weight, output_weight, V, H, "output.weight");
+        if (c.is_mla) return;  // MLA/MoE-раскладка deepseek2 проверяется своим путём
+        if (c.rope_dim > 0 && c.rope_dim != c.head_dim) {
+            fail("partial rotary embeddings (rope.dimension_count=" + std::to_string(c.rope_dim) +
+                 " != head_dim=" + std::to_string(c.head_dim) + ") are not supported");
+        }
+        if (c.intermediate_size <= 0) fail("invalid feed_forward_length");
+        const int64_t q_dim = c.num_heads * c.head_dim;
+        const int64_t kv_dim = c.num_kv_heads * c.head_dim;
+        const int64_t inter = c.intermediate_size;
+        if (static_cast<int64_t>(layers.size()) != c.num_layers) fail("layer count mismatch");
+        for (int64_t i = 0; i < c.num_layers; ++i) {
+            const auto& L = layers[i];
+            const std::string p = "blk." + std::to_string(i) + ".";
+            check_vec(L.attn_norm, H, p + "attn_norm.weight");
+            check_vec(L.ffn_norm, H, p + "ffn_norm.weight");
+            check_w(L.q_attn_q, L.attn_q, q_dim, H, p + "attn_q");
+            check_w(L.q_attn_k, L.attn_k, kv_dim, H, p + "attn_k");
+            check_w(L.q_attn_v, L.attn_v, kv_dim, H, p + "attn_v");
+            check_w(L.q_attn_output, L.attn_output, H, q_dim, p + "attn_output");
+            check_w(L.q_ffn_gate, L.ffn_gate, inter, H, p + "ffn_gate");
+            check_w(L.q_ffn_up, L.ffn_up, inter, H, p + "ffn_up");
+            check_w(L.q_ffn_down, L.ffn_down, H, inter, p + "ffn_down");
+            if (L.attn_q_norm.defined() || L.attn_k_norm.defined()) {
+                check_vec(L.attn_q_norm, c.head_dim, p + "attn_q_norm.weight");
+                check_vec(L.attn_k_norm, c.head_dim, p + "attn_k_norm.weight");
+            }
+            if (L.attn_q_bias.defined() || L.attn_k_bias.defined() || L.attn_v_bias.defined()) {
+                check_vec(L.attn_q_bias, q_dim, p + "attn_q.bias");
+                check_vec(L.attn_k_bias, kv_dim, p + "attn_k.bias");
+                check_vec(L.attn_v_bias, kv_dim, p + "attn_v.bias");
+            }
+            if (L.post_attention_norm.defined()) check_vec(L.post_attention_norm, H, p + "post_attention_norm.weight");
+            if (L.post_ffw_norm.defined()) check_vec(L.post_ffw_norm, H, p + "post_ffw_norm.weight");
+        }
+    }
+
     void load(const std::string& gguf_path) {
         // Round 4 (Agent C): auto-detect PT8 vs GGUF by magic bytes. Set
         // PT_FORMAT_AUTO=0 to force the GGUF path even when the file's
@@ -2140,6 +2437,7 @@ public:
 
         // Parse config from metadata
         config.parse(reader);
+        check_supported_model_(reader);
 
         // Load tokenizer
         tokenizer.load(reader);
@@ -2160,6 +2458,7 @@ public:
         // mmap: ~0ms load time, lazy paging, shared across processes
         // fallback: malloc + memcpy (~9s for 2.5GB)
         load_quantized_mmap(reader);
+        validate_loaded_model_();
 
         // Optional: replicate hot weights across NUMA nodes (PT_NUMA_REPLICATE=1).
         // Each worker thread then reads from its local DDR controller at full
@@ -2594,6 +2893,12 @@ public:
     Tensor forward(const std::vector<int64_t>& tokens, bool use_cache = false) {
         int64_t seq_len = static_cast<int64_t>(tokens.size());
         int64_t H = config.hidden_size;
+        if (seq_len == 0) {
+            throw std::runtime_error("GGUFModel::forward: empty token sequence");
+        }
+        if (use_cache) {
+            kv_cache.check_capacity(seq_len, "GGUFModel::forward");
+        }
 
         // 1. Token embedding lookup
         PROF_BEGIN(profiler, "embedding");
@@ -2657,6 +2962,11 @@ public:
 
 #ifdef PT_USE_CUDA
     Tensor forward_decode(int64_t token_id) {
+        kv_cache.check_capacity(1, "GGUFModel::forward_decode");
+        if (token_id < 0 || token_id >= config.vocab_size) {
+            throw std::runtime_error("GGUFModel::forward_decode: token id out of range: " +
+                                     std::to_string(token_id));
+        }
         // Phase 5: prefill завершён — освободить FP16-temp буферы (dequant вес +
         // x), чтобы не фрагментировать VRAM перед decode-scratch (иначе −7% decode).
         if (prefill_w_fp16_) { cudaFree(prefill_w_fp16_); prefill_w_fp16_ = nullptr; prefill_w_fp16_cap_ = 0; }
@@ -3363,10 +3673,95 @@ public:
     // =====================================================================
     Tensor forward_decode_cpu_deepseek2(int64_t token_id);
 
+    // GEMV одного веса на CPU-decode: квантованный/сырой вес из mmap, иначе
+    // FP32-копия из load_weights(), иначе — явная ошибка. Раньше при невалидном
+    // квантованном весе (тип без CPU-ядра: Q4_0, Q4_1, Q2_K, Q3_K, ...) GEMV
+    // просто пропускался и в буфере оставались данные предыдущего слоя/токена.
+    void decode_gemv_(const QuantizedWeight& qw, const Tensor& w_fp32,
+                      const float* x, float* y, int64_t K, int64_t N,
+                      const torch::io::ReplicatedWeight* numa, const char* what) const {
+        if (use_quant_gemv_ && qw.valid && qw.cpu_data) {
+            cpu_quant::cpu_quant_gemv(qw.quant_type, qw.cpu_data, x, y, K, N,
+                                      qw.row_stride_bytes, numa);
+            return;
+        }
+        if (w_fp32.defined() && w_fp32.dim() == 2 &&
+            w_fp32.size(0) == N && w_fp32.size(1) == K) {
+            cpu_quant::f32_gemv(w_fp32.data_ptr<float>(), x, y, K, N,
+                                K * static_cast<int64_t>(sizeof(float)));
+            return;
+        }
+        throw std::runtime_error(std::string("GGUFModel: weight '") + what +
+            "' is unavailable on the CPU decode path (unsupported GGML type or missing tensor)");
+    }
+
     Tensor forward_decode_cpu(int64_t token_id) {
+        if (token_id < 0 || token_id >= config.vocab_size) {
+            throw std::runtime_error("GGUFModel::forward_decode_cpu: token id out of range: " +
+                                     std::to_string(token_id));
+        }
         if (config.is_mla) {
             return forward_decode_cpu_deepseek2(token_id);
         }
+        const float* x_final = decode_layers_cpu_(token_id);
+        const int64_t H = config.hidden_size;
+        auto& sp = cpu_scratch_;
+
+        // 4. Output projection -> logits (into scratch logits_buf)
+        //    Use sparse GEMV for output projection if available
+        if (use_quant_gemv_ && q_output_weight.valid && q_output_weight.cpu_data) {
+            // LM head is 208 MB/token Q4_K read per decoded step. Agent 2
+            // measured ~12% of serial budget spent on cross-chip fetch when
+            // it lived on one first-touch NUMA node. Pick local replica;
+            // falls back to original pointer when replication disabled.
+            int _node = c10::current_numa_node();
+            const void* w_out = q_output_weight.numa_replica.get(_node);
+            if (!w_out) w_out = q_output_weight.cpu_data;
+            if (use_sparse_gemv_ && sparse_output_.valid && q_output_weight.is_q4k()) {
+                sparse_q4k_gemv(w_out, x_final, sp.logits_buf,
+                                H, q_output_weight.rows, q_output_weight.row_stride_bytes,
+                                sparse_output_);
+            } else {
+                // Round2 agent_5 item 3b: pass &numa_replica so each worker
+                // picks its LOCAL copy at chunk-start. Previously we passed
+                // only the pre-resolved master-thread pointer, causing
+                // workers on other NUMA nodes to cross-chip-fetch the
+                // 608 KB vocab stride.
+                cpu_quant::cpu_quant_gemv(q_output_weight.quant_type,
+                    q_output_weight.cpu_data,
+                    x_final, sp.logits_buf,
+                    H, q_output_weight.rows, q_output_weight.row_stride_bytes,
+                    &q_output_weight.numa_replica);
+            }
+        } else if (output_weight.defined()) {
+            // Float32 fallback — AVX2 + threaded GEMV
+            cpu_quant::f32_gemv(output_weight.data_ptr<float>(), x_final, sp.logits_buf,
+                                H, config.vocab_size, H * static_cast<int64_t>(sizeof(float)));
+        } else {
+            throw std::runtime_error("GGUFModel: output projection weight is unavailable on the CPU decode path");
+        }
+
+        // Wrap logits in a Tensor (zero-copy view of scratch buffer)
+        // We must copy because Tensor might outlive this decode call
+        Tensor logits = at::empty({1, config.vocab_size});
+        std::memcpy(logits.mutable_data_ptr<float>(), sp.logits_buf,
+                     config.vocab_size * sizeof(float));
+
+        kv_cache.seq_len += 1;
+        return logits;
+    }
+
+    // Все слои decode-шага (CPU, non-MLA) + финальный RMSNorm; K/V текущего
+    // токена записываются в кэш на позицию kv_cache.seq_len (сам seq_len двигает
+    // вызывающий). Возвращает нормализованный hidden [H] в scratch-буфере.
+    // Общий для forward_decode_cpu и forward_decode_cpu_speculative: раньше
+    // спекулятивный путь дублировал слои с собственным интерливным RoPE (неверно
+    // для NeoX-архитектур), без SWA, rope-факторов и FP32-фолбэка весов.
+    float* decode_layers_cpu_(int64_t token_id) {
+        if (config.is_mla) {
+            throw std::runtime_error("GGUFModel::decode_layers_cpu_: MLA models use forward_decode_cpu_deepseek2");
+        }
+        kv_cache.check_capacity(1, "GGUFModel::forward_decode_cpu");
         sec_timers_.init();
         int64_t H = config.hidden_size;
         int64_t q_dim = config.num_heads * config.head_dim;
@@ -3538,18 +3933,9 @@ public:
                 }
 
                 // Q, K, V projections
-                if (layer.q_attn_q.valid && layer.q_attn_q.cpu_data) {
-                    cpu_quant::cpu_quant_gemv(layer.q_attn_q.quant_type, layer.q_attn_q.cpu_data,
-                        x_normed, sp.q_buf, H, layer.q_attn_q.rows, layer.q_attn_q.row_stride_bytes);
-                }
-                if (layer.q_attn_k.valid && layer.q_attn_k.cpu_data) {
-                    cpu_quant::cpu_quant_gemv(layer.q_attn_k.quant_type, layer.q_attn_k.cpu_data,
-                        x_normed, sp.k_buf, H, layer.q_attn_k.rows, layer.q_attn_k.row_stride_bytes);
-                }
-                if (layer.q_attn_v.valid && layer.q_attn_v.cpu_data) {
-                    cpu_quant::cpu_quant_gemv(layer.q_attn_v.quant_type, layer.q_attn_v.cpu_data,
-                        x_normed, sp.v_buf, H, layer.q_attn_v.rows, layer.q_attn_v.row_stride_bytes);
-                }
+                decode_gemv_(layer.q_attn_q, layer.attn_q, x_normed, sp.q_buf, H, q_dim, nullptr, "attn_q");
+                decode_gemv_(layer.q_attn_k, layer.attn_k, x_normed, sp.k_buf, H, kv_dim, nullptr, "attn_k");
+                decode_gemv_(layer.q_attn_v, layer.attn_v, x_normed, sp.v_buf, H, kv_dim, nullptr, "attn_v");
 
                 if (H > 8192) std::free(x_normed);
             }
@@ -3603,7 +3989,7 @@ public:
                     past_len, head_dim,
                     config.layer_rope_freq_base(i),
                     config.layer_rope_scale(i),
-                    config.rope_factors_for(past_len + 1),
+                    config.rope_factors_for(kv_cache.max_seq),
                     config.rope_attn_factor);
                 if (config.rope_neox) {
                     at::native::hot::rope_apply_fused_neox(sp.q_buf, sp.k_buf,
@@ -3650,6 +4036,7 @@ public:
                 }
 
                 if (sec_timers_.on) sec_timers_.qkv_ms += _elapsed_ms();
+                if (total_seq > 4096) sp.ensure_scores(n_heads, kv_cache.max_seq);
                 // Parallel over heads
                 c10::get_thread_pool().parallel_for(0, n_heads, [&](int64_t h_start, int64_t h_end) {
                 for (int64_t h = h_start; h < h_end; ++h) {
@@ -3657,9 +4044,10 @@ public:
                     const float* q_head = sp.q_buf + h * head_dim;
                     float* out_head = sp.attn_buf + h * head_dim;
 
-                    // Thread-local scores buffer
+                    // Scores: стековый буфер до 4096, иначе — своя строка на голову.
                     float local_scores[4096];
-                    float* scores = (total_seq <= 4096) ? local_scores : sp.scores_buf;
+                    float* scores = (total_seq <= 4096) ? local_scores
+                                                        : (sp.scores_buf + h * sp.scores_stride);
 
                     // Use sliding window attention if enabled and context exceeds window
                     if (sliding_window_.enabled && total_seq > sliding_window_.window_size) {
@@ -3782,20 +4170,8 @@ public:
             if (sec_timers_.on) sec_timers_.attn_ms += _elapsed_ms();
 
             // -- Output projection: attn_buf @ W_o -> h_buf --
-            if (use_quant_gemv_ && layer.q_attn_output.valid && layer.q_attn_output.cpu_data) {
-                cpu_quant::cpu_quant_gemv(layer.q_attn_output.quant_type, layer.q_attn_output.cpu_data,
-                    sp.attn_buf, sp.h_buf, q_dim, layer.q_attn_output.rows, layer.q_attn_output.row_stride_bytes,
-                    &layer.q_attn_output.numa_replica);
-            } else if (layer.attn_output.defined()) {
-                // Float32 fallback
-                const float* w = layer.attn_output.data_ptr<float>();
-                int64_t N_out = layer.attn_output.size(0);
-                for (int64_t n = 0; n < N_out; ++n) {
-                    float dot = 0.0f;
-                    for (int64_t k = 0; k < q_dim; ++k) dot += sp.attn_buf[k] * w[n * q_dim + k];
-                    sp.h_buf[n] = dot;
-                }
-            }
+            decode_gemv_(layer.q_attn_output, layer.attn_output, sp.attn_buf, sp.h_buf, q_dim, H,
+                         &layer.q_attn_output.numa_replica, "attn_output");
 
             // Gemma3 post-attention norm: applied AFTER output projection,
             // BEFORE residual add. llama.cpp `gemma3.cpp` order:
@@ -3853,12 +4229,8 @@ public:
                     float w = add_one ? (1.0f + gamma[j]) : gamma[j];
                     x_normed2[j] = sp.x_buf[cur][j] * rms * w;
                 }
-                if (layer.q_ffn_gate.valid && layer.q_ffn_gate.cpu_data)
-                    cpu_quant::cpu_quant_gemv(layer.q_ffn_gate.quant_type, layer.q_ffn_gate.cpu_data,
-                        x_normed2, sp.gate_buf, H, layer.q_ffn_gate.rows, layer.q_ffn_gate.row_stride_bytes);
-                if (layer.q_ffn_up.valid && layer.q_ffn_up.cpu_data)
-                    cpu_quant::cpu_quant_gemv(layer.q_ffn_up.quant_type, layer.q_ffn_up.cpu_data,
-                        x_normed2, sp.up_buf, H, layer.q_ffn_up.rows, layer.q_ffn_up.row_stride_bytes);
+                decode_gemv_(layer.q_ffn_gate, layer.ffn_gate, x_normed2, sp.gate_buf, H, inter, nullptr, "ffn_gate");
+                decode_gemv_(layer.q_ffn_up,   layer.ffn_up,   x_normed2, sp.up_buf,   H, inter, nullptr, "ffn_up");
                 if (H > 8192) std::free(x_normed2);
             }
 
@@ -3914,17 +4286,15 @@ public:
 
             // -- Down projection: gate_buf @ W_down -> h_buf --
             // Use sparse GEMV if available for this layer
-            if (use_quant_gemv_ && layer.q_ffn_down.valid && layer.q_ffn_down.cpu_data) {
-                if (use_sparse_gemv_ && i * 3 + 2 < (int64_t)sparse_ffn_.size() &&
-                    sparse_ffn_[i * 3 + 2].valid && layer.q_ffn_down.is_q4k()) {
-                    sparse_q4k_gemv(layer.q_ffn_down.cpu_data, sp.gate_buf, sp.h_buf,
-                                    inter, layer.q_ffn_down.rows, layer.q_ffn_down.row_stride_bytes,
-                                    sparse_ffn_[i * 3 + 2]);
-                } else {
-                    cpu_quant::cpu_quant_gemv(layer.q_ffn_down.quant_type, layer.q_ffn_down.cpu_data,
-                        sp.gate_buf, sp.h_buf, inter, layer.q_ffn_down.rows, layer.q_ffn_down.row_stride_bytes,
-                        &layer.q_ffn_down.numa_replica);
-                }
+            if (use_quant_gemv_ && layer.q_ffn_down.valid && layer.q_ffn_down.cpu_data &&
+                use_sparse_gemv_ && i * 3 + 2 < (int64_t)sparse_ffn_.size() &&
+                sparse_ffn_[i * 3 + 2].valid && layer.q_ffn_down.is_q4k()) {
+                sparse_q4k_gemv(layer.q_ffn_down.cpu_data, sp.gate_buf, sp.h_buf,
+                                inter, layer.q_ffn_down.rows, layer.q_ffn_down.row_stride_bytes,
+                                sparse_ffn_[i * 3 + 2]);
+            } else {
+                decode_gemv_(layer.q_ffn_down, layer.ffn_down, sp.gate_buf, sp.h_buf, inter, H,
+                             &layer.q_ffn_down.numa_replica, "ffn_down");
             }
 
             // Post-FFN norm (Gemma3)
@@ -3963,76 +4333,7 @@ public:
         // 3. Final RMS norm (in-place)
         cpu_quant::cpu_rmsnorm_inplace(sp.x_buf[cur], output_norm.data_ptr<float>(), eps, add_one, H);
         dump_stats_sp("after_final_norm", sp.x_buf[cur], H);
-
-        // 4. Output projection -> logits (into scratch logits_buf)
-        //    Use sparse GEMV for output projection if available
-        if (use_quant_gemv_ && q_output_weight.valid && q_output_weight.cpu_data) {
-            // LM head is 208 MB/token Q4_K read per decoded step. Agent 2
-            // measured ~12% of serial budget spent on cross-chip fetch when
-            // it lived on one first-touch NUMA node. Pick local replica;
-            // falls back to original pointer when replication disabled.
-            int _node = c10::current_numa_node();
-            const void* w_out = q_output_weight.numa_replica.get(_node);
-            if (!w_out) w_out = q_output_weight.cpu_data;
-            if (use_sparse_gemv_ && sparse_output_.valid && q_output_weight.is_q4k()) {
-                sparse_q4k_gemv(w_out, sp.x_buf[cur], sp.logits_buf,
-                                H, q_output_weight.rows, q_output_weight.row_stride_bytes,
-                                sparse_output_);
-            } else {
-                // Round2 agent_5 item 3b: pass &numa_replica so each worker
-                // picks its LOCAL copy at chunk-start. Previously we passed
-                // only the pre-resolved master-thread pointer, causing
-                // workers on other NUMA nodes to cross-chip-fetch the
-                // 608 KB vocab stride.
-                cpu_quant::cpu_quant_gemv(q_output_weight.quant_type,
-                    q_output_weight.cpu_data,
-                    sp.x_buf[cur], sp.logits_buf,
-                    H, q_output_weight.rows, q_output_weight.row_stride_bytes,
-                    &q_output_weight.numa_replica);
-            }
-        } else if (output_weight.defined()) {
-            // Float32 fallback — AVX2 + threaded GEMV
-            const float* w = output_weight.data_ptr<float>();
-            const float* x_ptr_out = sp.x_buf[cur];
-            int64_t V = config.vocab_size;
-            c10::get_thread_pool().parallel_for(0, V, [&](int64_t start, int64_t end) {
-                for (int64_t n = start; n < end; ++n) {
-                    const float* w_row = w + n * H;
-#ifdef __AVX2__
-                    __m256 acc0 = _mm256_setzero_ps();
-                    __m256 acc1 = _mm256_setzero_ps();
-                    int64_t k = 0;
-                    for (; k + 15 < H; k += 16) {
-                        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(x_ptr_out + k),
-                                               _mm256_loadu_ps(w_row + k), acc0);
-                        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(x_ptr_out + k + 8),
-                                               _mm256_loadu_ps(w_row + k + 8), acc1);
-                    }
-                    acc0 = _mm256_add_ps(acc0, acc1);
-                    for (; k + 7 < H; k += 8) {
-                        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(x_ptr_out + k),
-                                               _mm256_loadu_ps(w_row + k), acc0);
-                    }
-                    float dot = cpu_quant::hsum_avx(acc0);
-                    for (; k < H; ++k) dot += x_ptr_out[k] * w_row[k];
-                    sp.logits_buf[n] = dot;
-#else
-                    float dot = 0.0f;
-                    for (int64_t k = 0; k < H; ++k) dot += x_ptr_out[k] * w_row[k];
-                    sp.logits_buf[n] = dot;
-#endif
-                }
-            }, 64);  // min_grain=64 to avoid excessive thread overhead
-        }
-
-        // Wrap logits in a Tensor (zero-copy view of scratch buffer)
-        // We must copy because Tensor might outlive this decode call
-        Tensor logits = at::empty({1, config.vocab_size});
-        std::memcpy(logits.mutable_data_ptr<float>(), sp.logits_buf,
-                     config.vocab_size * sizeof(float));
-
-        kv_cache.seq_len += 1;
-        return logits;
+        return sp.x_buf[cur];
     }
 
     // ========================================================================
@@ -4041,276 +4342,19 @@ public:
     // Only call when use_speculative_output_ is true and greedy decode.
     // ========================================================================
     int32_t forward_decode_cpu_speculative(int64_t token_id) {
-        int64_t H = config.hidden_size;
-        int64_t q_dim = config.num_heads * config.head_dim;
-        int64_t kv_dim = config.num_kv_heads * config.head_dim;
-        int64_t n_heads = config.num_heads;
-        int64_t n_kv_heads = config.num_kv_heads;
-        int64_t head_dim = config.head_dim;
-        int64_t inter = config.intermediate_size;
-        int64_t past_len = kv_cache.seq_len;
-        float eps = config.rms_norm_eps;
-        bool add_one = config.gemma_norm_add_one;
-        int64_t heads_per_group = n_heads / n_kv_heads;
-
-        if (!cpu_scratch_.allocated) {
-            int64_t max_seq = kv_cache.max_seq > 0 ? kv_cache.max_seq : 4096;
-            cpu_scratch_.allocate(config, max_seq);
+        if (token_id < 0 || token_id >= config.vocab_size) {
+            throw std::runtime_error("GGUFModel::forward_decode_cpu_speculative: token id out of range: " +
+                                     std::to_string(token_id));
         }
-
-        auto& sp = cpu_scratch_;
-        int cur = 0;
-
-        // 1. Embedding lookup
-        const float* emb_table = token_embedding.data_ptr<float>();
-        std::memcpy(sp.x_buf[cur], emb_table + token_id * H, H * sizeof(float));
-
-        if (config.scale_embeddings) {
-            float scale = std::sqrt(static_cast<float>(H));
-            for (int64_t j = 0; j < H; ++j) sp.x_buf[cur][j] *= scale;
+        if (!q_output_weight.valid || !q_output_weight.cpu_data || !low_rank_output_.valid) {
+            throw std::runtime_error("GGUFModel::forward_decode_cpu_speculative: low-rank output is not initialized");
         }
+        const float* x_final = decode_layers_cpu_(token_id);
 
-        // 2. Run all transformer layers (same logic as forward_decode_cpu)
-        for (int64_t i = 0; i < config.num_layers; ++i) {
-            auto& layer = layers[i];
-            float* x_ptr = sp.x_buf[cur];
-
-            // Fused RMSNorm + QKV
-            bool can_fuse = use_quant_gemv_ &&
-                layer.q_attn_q.valid && layer.q_attn_k.valid && layer.q_attn_v.valid &&
-                layer.q_attn_q.cpu_data && layer.q_attn_k.cpu_data && layer.q_attn_v.cpu_data &&
-                cpu_quant::cpu_quant_gemv_supported(layer.q_attn_q.quant_type) &&
-                layer.q_attn_q.quant_type == layer.q_attn_k.quant_type &&
-                layer.q_attn_q.quant_type == layer.q_attn_v.quant_type &&
-                layer.q_attn_q.cols == layer.q_attn_k.cols &&
-                layer.q_attn_q.cols == layer.q_attn_v.cols &&
-                layer.q_attn_q.row_stride_bytes == layer.q_attn_k.row_stride_bytes;
-
-            if (can_fuse) {
-                int _node = c10::current_numa_node();
-                const void* w_q = layer.q_attn_q.numa_replica.get(_node);
-                const void* w_k = layer.q_attn_k.numa_replica.get(_node);
-                const void* w_v = layer.q_attn_v.numa_replica.get(_node);
-                if (!w_q) w_q = layer.q_attn_q.cpu_data;
-                if (!w_k) w_k = layer.q_attn_k.cpu_data;
-                if (!w_v) w_v = layer.q_attn_v.cpu_data;
-                cpu_quant::cpu_fused_rmsnorm_qkv_gemv(
-                    x_ptr, layer.attn_norm.data_ptr<float>(), eps, add_one,
-                    layer.q_attn_q.quant_type,
-                    w_q, w_k, w_v,
-                    sp.q_buf, sp.k_buf, sp.v_buf,
-                    H, layer.q_attn_q.rows, layer.q_attn_k.rows, layer.q_attn_v.rows,
-                    layer.q_attn_q.row_stride_bytes);
-            } else {
-                float norm_buf[8192];
-                float* x_normed = (H <= 8192) ? norm_buf
-                    : static_cast<float*>(std::malloc(H * sizeof(float)));
-                float sum_sq = 0.0f;
-                for (int64_t j = 0; j < H; ++j) sum_sq += x_ptr[j] * x_ptr[j];
-                float rms = 1.0f / std::sqrt(sum_sq / H + eps);
-                const float* gamma = layer.attn_norm.data_ptr<float>();
-                for (int64_t j = 0; j < H; ++j) {
-                    float w = add_one ? (1.0f + gamma[j]) : gamma[j];
-                    x_normed[j] = x_ptr[j] * rms * w;
-                }
-                if (layer.q_attn_q.valid && layer.q_attn_q.cpu_data)
-                    cpu_quant::cpu_quant_gemv(layer.q_attn_q.quant_type, layer.q_attn_q.cpu_data,
-                        x_normed, sp.q_buf, H, layer.q_attn_q.rows, layer.q_attn_q.row_stride_bytes);
-                if (layer.q_attn_k.valid && layer.q_attn_k.cpu_data)
-                    cpu_quant::cpu_quant_gemv(layer.q_attn_k.quant_type, layer.q_attn_k.cpu_data,
-                        x_normed, sp.k_buf, H, layer.q_attn_k.rows, layer.q_attn_k.row_stride_bytes);
-                if (layer.q_attn_v.valid && layer.q_attn_v.cpu_data)
-                    cpu_quant::cpu_quant_gemv(layer.q_attn_v.quant_type, layer.q_attn_v.cpu_data,
-                        x_normed, sp.v_buf, H, layer.q_attn_v.rows, layer.q_attn_v.row_stride_bytes);
-                if (H > 8192) std::free(x_normed);
-            }
-
-            // Biases (Qwen3)
-            if (layer.attn_q_bias.defined()) {
-                const float* bq = layer.attn_q_bias.data_ptr<float>();
-                const float* bk = layer.attn_k_bias.data_ptr<float>();
-                const float* bv = layer.attn_v_bias.data_ptr<float>();
-                for (int64_t j = 0; j < q_dim; ++j) sp.q_buf[j] += bq[j];
-                for (int64_t j = 0; j < kv_dim; ++j) { sp.k_buf[j] += bk[j]; sp.v_buf[j] += bv[j]; }
-            }
-
-            // QK-norm
-            if (layer.attn_q_norm.defined()) {
-                const float* qn_w = layer.attn_q_norm.data_ptr<float>();
-                const float* kn_w = layer.attn_k_norm.data_ptr<float>();
-                for (int64_t h = 0; h < n_heads; ++h)
-                    cpu_quant::cpu_rmsnorm_inplace(sp.q_buf + h * head_dim, qn_w, eps, add_one, head_dim);
-                for (int64_t h = 0; h < n_kv_heads; ++h)
-                    cpu_quant::cpu_rmsnorm_inplace(sp.k_buf + h * head_dim, kn_w, eps, add_one, head_dim);
-            }
-
-            // RoPE
-            {
-                int64_t pos = past_len;
-                float freq_base = config.rope_freq_base;
-                for (int64_t h = 0; h < n_heads; ++h) {
-                    float* hd = sp.q_buf + h * head_dim;
-                    for (int64_t d = 0; d < head_dim / 2; ++d) {
-                        float freq = 1.0f / std::pow(freq_base, 2.0f * d / head_dim);
-                        float theta = pos * freq;
-                        float ct = std::cos(theta), st = std::sin(theta);
-                        float x0 = hd[2*d], x1 = hd[2*d+1];
-                        hd[2*d] = x0*ct - x1*st; hd[2*d+1] = x0*st + x1*ct;
-                    }
-                }
-                for (int64_t h = 0; h < n_kv_heads; ++h) {
-                    float* hd = sp.k_buf + h * head_dim;
-                    for (int64_t d = 0; d < head_dim / 2; ++d) {
-                        float freq = 1.0f / std::pow(freq_base, 2.0f * d / head_dim);
-                        float theta = pos * freq;
-                        float ct = std::cos(theta), st = std::sin(theta);
-                        float x0 = hd[2*d], x1 = hd[2*d+1];
-                        hd[2*d] = x0*ct - x1*st; hd[2*d+1] = x0*st + x1*ct;
-                    }
-                }
-            }
-
-            // KV cache append
-            {
-                float* k_cache_w = kv_cache.key_cache[i].mutable_data_ptr<float>();
-                float* v_cache_w = kv_cache.value_cache[i].mutable_data_ptr<float>();
-                std::memcpy(k_cache_w + past_len * kv_dim, sp.k_buf, kv_dim * sizeof(float));
-                std::memcpy(v_cache_w + past_len * kv_dim, sp.v_buf, kv_dim * sizeof(float));
-            }
-
-            // Attention (with sliding window)
-            {
-                int64_t total_seq = past_len + 1;
-                float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-                const float* k_cache_r = kv_cache.key_cache[i].data_ptr<float>();
-                const float* v_cache_r = kv_cache.value_cache[i].data_ptr<float>();
-
-                if (sliding_window_.enabled)
-                    sliding_window_.update_window(i, total_seq, k_cache_r, v_cache_r, n_kv_heads, head_dim);
-
-                for (int64_t h = 0; h < n_heads; ++h) {
-                    int64_t kv_h = h / heads_per_group;
-                    const float* q_head = sp.q_buf + h * head_dim;
-                    float* out_head = sp.attn_buf + h * head_dim;
-                    float local_scores[4096];
-                    float* scores = (total_seq <= 4096) ? local_scores : sp.scores_buf;
-
-                    if (sliding_window_.enabled && total_seq > sliding_window_.window_size) {
-                        sliding_window_.compute_attention(q_head, k_cache_r, v_cache_r, out_head,
-                            total_seq, kv_h, head_dim, kv_dim, i, scale, scores);
-                    } else {
-                        for (int64_t t = 0; t < total_seq; ++t) {
-                            const float* kh = k_cache_r + t * kv_dim + kv_h * head_dim;
-                            float dot = 0.0f;
-                            for (int64_t d = 0; d < head_dim; ++d) dot += q_head[d] * kh[d];
-                            scores[t] = dot * scale;
-                        }
-                        float mx = scores[0];
-                        for (int64_t t = 1; t < total_seq; ++t) if (scores[t] > mx) mx = scores[t];
-                        float se = 0.0f;
-                        for (int64_t t = 0; t < total_seq; ++t) { scores[t] = std::exp(scores[t] - mx); se += scores[t]; }
-                        float inv_s = 1.0f / (se + 1e-10f);
-                        for (int64_t t = 0; t < total_seq; ++t) scores[t] *= inv_s;
-                        std::fill(out_head, out_head + head_dim, 0.0f);
-                        for (int64_t t = 0; t < total_seq; ++t) {
-                            const float* vh = v_cache_r + t * kv_dim + kv_h * head_dim;
-                            for (int64_t d = 0; d < head_dim; ++d) out_head[d] += scores[t] * vh[d];
-                        }
-                    }
-                }
-            }
-
-            // Output projection
-            if (use_quant_gemv_ && layer.q_attn_output.valid && layer.q_attn_output.cpu_data)
-                cpu_quant::cpu_quant_gemv(layer.q_attn_output.quant_type, layer.q_attn_output.cpu_data,
-                    sp.attn_buf, sp.h_buf, q_dim, layer.q_attn_output.rows, layer.q_attn_output.row_stride_bytes);
-            // Gemma3 post-attention norm: AFTER output projection, BEFORE residual.
-            if (layer.post_attention_norm.defined())
-                cpu_quant::cpu_rmsnorm_inplace(sp.h_buf, layer.post_attention_norm.data_ptr<float>(), eps, add_one, H);
-
-            // Residual
-            int next = 1 - cur;
-            for (int64_t j = 0; j < H; ++j) sp.x_buf[next][j] = sp.x_buf[cur][j] + sp.h_buf[j];
-            cur = next;
-
-            // FFN
-            bool can_fuse_ffn = use_quant_gemv_ &&
-                layer.q_ffn_gate.valid && layer.q_ffn_up.valid &&
-                layer.q_ffn_gate.cpu_data && layer.q_ffn_up.cpu_data &&
-                cpu_quant::cpu_quant_gemv_supported(layer.q_ffn_gate.quant_type) &&
-                cpu_quant::cpu_quant_gemv_supported(layer.q_ffn_up.quant_type);
-
-            if (can_fuse_ffn) {
-                cpu_quant::cpu_fused_rmsnorm_gate_up_gemv(
-                    sp.x_buf[cur], layer.ffn_norm.data_ptr<float>(), eps, add_one,
-                    layer.q_ffn_gate.quant_type, layer.q_ffn_gate.cpu_data,
-                    layer.q_ffn_up.quant_type, layer.q_ffn_up.cpu_data,
-                    sp.gate_buf, sp.up_buf,
-                    H, layer.q_ffn_gate.rows, layer.q_ffn_up.rows,
-                    layer.q_ffn_gate.row_stride_bytes, layer.q_ffn_up.row_stride_bytes,
-                    &layer.q_ffn_gate.numa_replica, &layer.q_ffn_up.numa_replica);
-            } else {
-                float nb[8192];
-                float* xn = (H <= 8192) ? nb : static_cast<float*>(std::malloc(H * sizeof(float)));
-                float ssq = 0.0f;
-                for (int64_t j = 0; j < H; ++j) ssq += sp.x_buf[cur][j] * sp.x_buf[cur][j];
-                float rms_v = 1.0f / std::sqrt(ssq / H + eps);
-                const float* gamma = layer.ffn_norm.data_ptr<float>();
-                for (int64_t j = 0; j < H; ++j) {
-                    float w = add_one ? (1.0f + gamma[j]) : gamma[j];
-                    xn[j] = sp.x_buf[cur][j] * rms_v * w;
-                }
-                if (layer.q_ffn_gate.valid && layer.q_ffn_gate.cpu_data)
-                    cpu_quant::cpu_quant_gemv(layer.q_ffn_gate.quant_type, layer.q_ffn_gate.cpu_data,
-                        xn, sp.gate_buf, H, layer.q_ffn_gate.rows, layer.q_ffn_gate.row_stride_bytes);
-                if (layer.q_ffn_up.valid && layer.q_ffn_up.cpu_data)
-                    cpu_quant::cpu_quant_gemv(layer.q_ffn_up.quant_type, layer.q_ffn_up.cpu_data,
-                        xn, sp.up_buf, H, layer.q_ffn_up.rows, layer.q_ffn_up.row_stride_bytes);
-                if (H > 8192) std::free(xn);
-            }
-
-            // SiLU/GeGLU(gate) * up (config.ffn_gelu → GELU для Gemma-семейства)
-            {
-                const bool gelu_ = config.ffn_gelu;
-                for (int64_t j = 0; j < inter; ++j) {
-                    float g = sp.gate_buf[j];
-                    float a = gelu_
-                        ? 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)))
-                        : (g / (1.0f + std::exp(-g)));
-                    sp.gate_buf[j] = a * sp.up_buf[j];
-                }
-            }
-
-            // Down projection (with sparse GEMV)
-            if (use_quant_gemv_ && layer.q_ffn_down.valid && layer.q_ffn_down.cpu_data) {
-                if (use_sparse_gemv_ && i * 3 + 2 < (int64_t)sparse_ffn_.size() &&
-                    sparse_ffn_[i * 3 + 2].valid && layer.q_ffn_down.is_q4k()) {
-                    sparse_q4k_gemv(layer.q_ffn_down.cpu_data, sp.gate_buf, sp.h_buf,
-                                    inter, layer.q_ffn_down.rows, layer.q_ffn_down.row_stride_bytes,
-                                    sparse_ffn_[i * 3 + 2]);
-                } else {
-                    cpu_quant::cpu_quant_gemv(layer.q_ffn_down.quant_type, layer.q_ffn_down.cpu_data,
-                        sp.gate_buf, sp.h_buf, inter, layer.q_ffn_down.rows, layer.q_ffn_down.row_stride_bytes,
-                        &layer.q_ffn_down.numa_replica);
-                }
-            }
-
-            if (layer.post_ffw_norm.defined())
-                cpu_quant::cpu_rmsnorm_inplace(sp.h_buf, layer.post_ffw_norm.data_ptr<float>(), eps, add_one, H);
-
-            // Residual
-            next = 1 - cur;
-            for (int64_t j = 0; j < H; ++j) sp.x_buf[next][j] = sp.x_buf[cur][j] + sp.h_buf[j];
-            cur = next;
-        }
-
-        // 3. Final RMS norm
-        cpu_quant::cpu_rmsnorm_inplace(sp.x_buf[cur], output_norm.data_ptr<float>(), eps, add_one, H);
-
-        // 4. SPECULATIVE output: low-rank approx -> top-k -> exact -> argmax
+        // SPECULATIVE output: low-rank approx -> top-k -> exact -> argmax
         //    Skips computing 151936 dot products, does only ~40M FMAs + 64 exact dots
         int32_t result = low_rank_output_.decode_greedy(
-            sp.x_buf[cur],
+            x_final,
             q_output_weight.cpu_data,
             q_output_weight.quant_type,
             q_output_weight.row_stride_bytes);
@@ -4463,8 +4507,40 @@ public:
     // distribution for predicting the (past_len+k+1)-th token, conditioned
     // on tokens[0..k] appended to the KV cache before it.
     // ========================================================================
+    // Что умеет forward_decode_cpu_batched: llama-подобные слои с квант-весами
+    // всех матриц. Нет SWA (Gemma3), post-norm (Gemma3), MLA/MoE, эвристики
+    // sliding_window_ — для таких моделей batched verify дал бы иные логиты,
+    // чем обычный decode.
+    bool batched_decode_supported_() const {
+        if (config.is_mla || config.swa_window > 0 || sliding_window_.enabled) return false;
+        if (!(q_output_weight.valid && q_output_weight.cpu_data) && !output_weight.defined()) return false;
+        for (const auto& L : layers) {
+            if (L.post_attention_norm.defined() || L.post_ffw_norm.defined()) return false;
+            const QuantizedWeight* ws[] = {&L.q_attn_q, &L.q_attn_k, &L.q_attn_v, &L.q_attn_output,
+                                           &L.q_ffn_gate, &L.q_ffn_up, &L.q_ffn_down};
+            for (const QuantizedWeight* w : ws) {
+                if (!w->valid || !w->cpu_data) return false;
+            }
+        }
+        return true;
+    }
+
     void forward_decode_cpu_batched(const int64_t* tokens, int K,
                                     float* logits_out) {
+        if (K <= 0) {
+            throw std::runtime_error("GGUFModel::forward_decode_cpu_batched: K must be > 0");
+        }
+        if (!batched_decode_supported_()) {
+            throw std::runtime_error("GGUFModel::forward_decode_cpu_batched: model features are not "
+                                     "supported by the batched path (SWA/post-norm/MLA/non-quantized weights)");
+        }
+        kv_cache.check_capacity(K, "GGUFModel::forward_decode_cpu_batched");
+        for (int k = 0; k < K; ++k) {
+            if (tokens[k] < 0 || tokens[k] >= config.vocab_size) {
+                throw std::runtime_error("GGUFModel::forward_decode_cpu_batched: token id out of range: " +
+                                         std::to_string(tokens[k]));
+            }
+        }
         const int64_t H          = config.hidden_size;
         const int64_t q_dim      = config.num_heads * config.head_dim;
         const int64_t kv_dim     = config.num_kv_heads * config.head_dim;
@@ -4563,7 +4639,7 @@ public:
                     past_len_0 + k, head_dim,
                     config.layer_rope_freq_base(i),
                     config.layer_rope_scale(i),
-                    config.rope_factors_for(past_len_0 + k + 1),
+                    config.rope_factors_for(kv_cache.max_seq),
                     config.rope_attn_factor);
                 if (config.rope_neox) {
                     at::native::hot::rope_apply_fused_neox(q, kk, rope_cos, rope_sin,
@@ -4948,18 +5024,35 @@ public:
     std::string generate(const std::string& prompt, int max_tokens = 128,
                          float temperature = 0.7f, int top_k = 40, float top_p = 0.9f,
                          float repetition_penalty = 1.05f) {
-        // Reset KV cache — allocate pre-sized buffers if not yet done
-        kv_cache.reset();
-        int64_t kv_dim = config.num_kv_heads * config.head_dim;
-        int64_t max_total_seq = static_cast<int64_t>(max_tokens) + 2048; // prompt + generation
-        if (max_total_seq > config.context_length) max_total_seq = config.context_length;
-        if (!kv_cache.allocated || kv_cache.max_seq < max_total_seq) {
-            kv_cache.allocate(config.num_layers, max_total_seq, kv_dim, use_cuda_);
-        }
-
-        // Encode prompt
+        // Encode prompt FIRST: размер KV-кэша должен покрывать фактическую длину
+        // промпта. Раньше кэш выделялся как max_tokens + 2048 до токенизации —
+        // промпт длиннее 2048 (или prompt+generation > context_length) приводил
+        // к записи K/V за пределы буфера.
+        if (max_tokens < 0) max_tokens = 0;
         auto input_tokens = tokenizer.encode(prompt, true);
         std::cout << "[Generate] Prompt tokens: " << input_tokens.size() << std::endl;
+        if (input_tokens.empty()) {
+            throw std::runtime_error("GGUFModel::generate: empty prompt after tokenization");
+        }
+        const int64_t ctx_limit = config.context_length > 0 ? config.context_length : 4096;
+        const int64_t n_prompt = static_cast<int64_t>(input_tokens.size());
+        if (n_prompt > ctx_limit) {
+            throw std::runtime_error("GGUFModel::generate: prompt has " + std::to_string(n_prompt) +
+                                     " tokens, exceeds context length " + std::to_string(ctx_limit));
+        }
+
+        // Reset KV cache — allocate pre-sized buffers if not yet done
+        kv_cache.reset();
+        // MLA (deepseek2): строка кэша = max(n_heads*key_length_mla, n_heads*value_length_mla).
+        int64_t kv_dim = kv_cache_row_width();
+        int64_t max_total_seq = n_prompt + static_cast<int64_t>(max_tokens);
+        if (max_total_seq < static_cast<int64_t>(max_tokens) + 2048) {
+            max_total_seq = static_cast<int64_t>(max_tokens) + 2048;  // прежний минимум (без перевыделений)
+        }
+        if (max_total_seq > ctx_limit) max_total_seq = ctx_limit;
+        if (!kv_cache.allocated || kv_cache.max_seq < max_total_seq || kv_cache.kv_dim_ < kv_dim) {
+            kv_cache.allocate(config.num_layers, max_total_seq, kv_dim, use_cuda_);
+        }
         if (std::getenv("PT_DUMP_TOKENS")) {
             std::cout << "[Generate] Token IDs: [";
             for (size_t i = 0; i < input_tokens.size(); ++i) {
@@ -5012,14 +5105,20 @@ public:
         // Allow rep-pen with spec: we apply it on the K batched logit rows
         // before argmax (see spec_decode_step_cpu). Greedy-only for now —
         // true probabilistic accept/reject needs temperature > 0.
+        // forward_decode_cpu_batched реализует не всё: нет SWA, post-norm Gemma3,
+        // MLA, и ему нужны квант-веса всех матриц — иначе обычный decode.
         const bool can_spec_verify = (spec_k > 1) && !use_cuda_ &&
-            use_quant_gemv_ && temperature < 1e-6f;
+            use_quant_gemv_ && temperature < 1e-6f && batched_decode_supported_();
+        if (spec_k > 1 && !can_spec_verify && !use_cuda_ && temperature < 1e-6f) {
+            std::cerr << "[spec] PT_SPEC_K ignored: batched verify does not support this model "
+                         "(SWA/post-norm/MLA or non-quantized weights)" << std::endl;
+        }
 
         // Low-rank output speculative (rank-256 GEMV + top-k exact). MUTEX
         // with multi-token speculative verify: the latter needs full-vocab
         // logits from forward_decode_cpu_batched, not a single top-k answer.
         bool can_speculative = !can_spec_verify &&
-            use_speculative_output_ && !use_cuda_ &&
+            use_speculative_output_ && !use_cuda_ && !config.is_mla &&
             use_quant_gemv_ && temperature < 1e-6f && repetition_penalty <= 1.0f;
         NgramDraft ngram_draft(2, 2048);
         io::SpecStats spec_stats;
@@ -5109,7 +5208,9 @@ public:
                         if (lbuf[j] > best_val) { best_val = lbuf[j]; best = static_cast<int32_t>(j); }
                     }
 #endif
-                    next_token = best;
+                    // NaN в lbuf[0] «замораживал» максимум (все сравнения ложны) —
+                    // молча токен 0. Редкий путь: пересчёт без NaN или явная ошибка.
+                    next_token = std::isfinite(best_val) ? best : argmax_checked_(lbuf, V);
                 } else {
                     // General path: extract row, apply penalties, sample
                     int64_t last_pos = logits.size(0) - 1;
@@ -5172,13 +5273,23 @@ public:
             std::cout << token_str;
 #endif
 
+            // Контекст исчерпан: токен выдан, но его K/V уже некуда записать —
+            // генерация заканчивается на границе кэша (раньше — запись за буфер).
+            if (kv_cache.remaining() < 1 || (int)generated.size() >= max_tokens) {
+                break;
+            }
+
             // Forward with single token (using KV cache)
 #ifdef PT_USE_CUDA
             if (use_cuda_) {
                 logits = forward_decode(static_cast<int64_t>(next_token));
             } else
 #endif
-            if (can_speculative) {
+            if (can_spec_verify && kv_cache.remaining() < spec_k + 1) {
+                // Хвост контекста: пакетной проверке нужно до spec_k+1 слотов —
+                // дорабатываем обычным decode.
+                logits = forward_decode_cpu(static_cast<int64_t>(next_token));
+            } else if (can_speculative) {
                 // SPECULATIVE DECODE: forward + low-rank output → token directly
                 // Skips 151936-dim GEMV, does rank-256 approx + 64 exact dots instead
                 speculative_next_token = forward_decode_cpu_speculative(
@@ -5613,9 +5724,36 @@ public:
                 slice_k_blocks(layer.q_attn_output, tl.q_attn_output,
                                tl.attn_output_k_start, tl.attn_output_k_end,
                                tl.attn_output_k_local, "attn_output");
+                // K-срез attn_output режется по квант-блокам, а его вход — выход
+                // голов ранга attn_full_buf[rank*q_dim_local, +q_dim_local). Если
+                // границы не совпадают (q_dim_local не кратен блоку, например
+                // 7 голов x 128 = 896 при блоке 256), K-slice GEMV умножал чужие
+                // столбцы весов на выход своих голов — молча неверный результат.
+                // Такой срез не используем: forward берёт полный вес на
+                // zero-padded входе + AllReduce (математически тот же итог).
+                if (tl.q_attn_output.valid) {
+                    const int64_t nb = tl.attn_output_k_end - tl.attn_output_k_start;
+                    const int64_t epb = nb > 0 ? tl.attn_output_k_local / nb : 0;
+                    if (tl.attn_output_k_local != tp_.q_dim_local ||
+                        tl.attn_output_k_start * epb != q_row_start) {
+                        tl.q_attn_output = TPSlicedWeight();
+                        tl.attn_output_k_start = tl.attn_output_k_end = tl.attn_output_k_local = 0;
+                    }
+                }
                 slice_k_blocks(layer.q_ffn_down, tl.q_ffn_down,
                                tl.ffn_down_k_start, tl.ffn_down_k_end,
                                tl.ffn_down_k_local, "ffn_down");
+                // То же для ffn_down: его вход — локальный срез intermediate
+                // [inter_offset, +inter_local), заданный разбиением gate/up.
+                if (tl.q_ffn_down.valid) {
+                    const int64_t nb = tl.ffn_down_k_end - tl.ffn_down_k_start;
+                    const int64_t epb = nb > 0 ? tl.ffn_down_k_local / nb : 0;
+                    if (tl.ffn_down_k_local != tp_.inter_local ||
+                        tl.ffn_down_k_start * epb != tp_.inter_offset) {
+                        tl.q_ffn_down = TPSlicedWeight();
+                        tl.ffn_down_k_start = tl.ffn_down_k_end = tl.ffn_down_k_local = 0;
+                    }
+                }
             }
         }
 
@@ -5884,6 +6022,17 @@ public:
         if (!tp_.enabled) {
             throw std::runtime_error("forward_decode_cpu_tp: tp_ not initialized");
         }
+        // Ёмкость локального KV (tp_allocate_kv_cache): раньше запись K/V шла по
+        // смещению kv_seq_len без проверки — за буфер при kv_seq_len >= kv_max_seq.
+        if (tp_.k_cache_local.size() != static_cast<size_t>(config.num_layers) ||
+            tp_.kv_seq_len < 0 || tp_.kv_seq_len >= tp_.kv_max_seq) {
+            throw std::runtime_error("forward_decode_cpu_tp: KV cache overflow or not allocated: seq_len=" +
+                std::to_string(tp_.kv_seq_len) + " max_seq=" + std::to_string(tp_.kv_max_seq));
+        }
+        if (token_id < 0 || token_id >= config.vocab_size) {
+            throw std::runtime_error("forward_decode_cpu_tp: token id out of range: " +
+                                     std::to_string(token_id));
+        }
         tp_sec_timers_.init();
         const int64_t H          = config.hidden_size;
         const int64_t head_dim   = config.head_dim;
@@ -6124,7 +6273,7 @@ public:
                     at::native::hot::rope_precompute(
                         tp_.rope_cos_cache.data(), tp_.rope_sin_cache.data(),
                         past_len, head_dim, layer_freq_base, layer_rope_scale,
-                        config.rope_factors_for(past_len + 1),
+                        config.rope_factors_for(tp_.kv_max_seq),
                         config.rope_attn_factor);
                     tp_.rope_cache_past_len = past_len;
                     tp_.rope_cache_freq_base = layer_freq_base;
@@ -6169,6 +6318,14 @@ public:
                 int64_t total_seq = past_len + 1;
                 float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
                 int64_t q_off = tp_.rank * tp_.q_dim_local;
+                // Gemma3 SWA: локальный слой видит только последние swa_window
+                // позиций (как forward_decode_cpu). Раньше TP-decode считал
+                // внимание по всему контексту — расхождение с SP после окна.
+                int64_t t0 = 0;
+                if (config.swa_window > 0 && !config.layer_is_global(i) &&
+                    total_seq > config.swa_window) {
+                    t0 = total_seq - config.swa_window;
+                }
                 for (int64_t hl = 0; hl < n_heads_l; ++hl) {
                     int64_t global_h = tp_.head_start + hl;
                     int64_t kv_hl    = hl / heads_per_group;
@@ -6184,7 +6341,7 @@ public:
                     // Q@K dot product. AVX2 path для x86 dev/test, e2k v5 SIMD path
                     // через qpfmuls+qpfadds (4 fp32 lanes per vector op) для Эльбруса —
                     // даёт ~4× speedup vs scalar fallback. head_dim=128 = 32 итераций × 4 lanes.
-                    for (int64_t t = 0; t < total_seq; ++t) {
+                    for (int64_t t = t0; t < total_seq; ++t) {
                         const float* k_head = k_cache + t * tp_.kv_dim_local + kv_hl * head_dim;
 #if defined(__AVX2__)
                         __m256 acc = _mm256_setzero_ps();
@@ -6237,18 +6394,18 @@ public:
 #endif
                         scores[t] = dot * scale;
                     }
-                    float mx = scores[0];
-                    for (int64_t t = 1; t < total_seq; ++t) if (scores[t] > mx) mx = scores[t];
+                    float mx = scores[t0];
+                    for (int64_t t = t0 + 1; t < total_seq; ++t) if (scores[t] > mx) mx = scores[t];
                     float se = 0.0f;
-                    for (int64_t t = 0; t < total_seq; ++t) {
+                    for (int64_t t = t0; t < total_seq; ++t) {
                         scores[t] = std::exp(scores[t] - mx);
                         se += scores[t];
                     }
                     float inv = 1.0f / (se + 1e-10f);
-                    for (int64_t t = 0; t < total_seq; ++t) scores[t] *= inv;
+                    for (int64_t t = t0; t < total_seq; ++t) scores[t] *= inv;
                     std::fill(out_head, out_head + head_dim, 0.0f);
                     // V @ scores weighted sum. e2k SIMD path аналогично Q@K.
-                    for (int64_t t = 0; t < total_seq; ++t) {
+                    for (int64_t t = t0; t < total_seq; ++t) {
                         const float* v_head = v_cache + t * tp_.kv_dim_local + kv_hl * head_dim;
                         float w = scores[t];
 #if defined(__AVX2__)
@@ -6421,19 +6578,11 @@ public:
                         local_blocks,
                         tl.q_attn_output.rows,             // full H
                         tl.q_attn_output.row_stride_bytes);
-                } else if (use_quant_gemv_ && layer.q_attn_output.valid && layer.q_attn_output.cpu_data) {
-                    cpu_quant::cpu_quant_gemv(
-                        layer.q_attn_output.quant_type, layer.q_attn_output.cpu_data,
-                        tp_.attn_full_buf.data(), h_buf, q_dim,
-                        layer.q_attn_output.rows, layer.q_attn_output.row_stride_bytes);
-                } else if (layer.attn_output.defined()) {
-                    const float* w = layer.attn_output.data_ptr<float>();
-                    int64_t N_out = layer.attn_output.size(0);
-                    for (int64_t n = 0; n < N_out; ++n) {
-                        float dot = 0.0f;
-                        for (int64_t k = 0; k < q_dim; ++k) dot += tp_.attn_full_buf[k] * w[n * q_dim + k];
-                        h_buf[n] = dot;
-                    }
+                } else {
+                    // Полный вес на zero-padded attn_full_buf (только головы ранга)
+                    // + AllReduce ниже; FP32-копия, если квант-GEMV нет; иначе ошибка.
+                    decode_gemv_(layer.q_attn_output, layer.attn_output, tp_.attn_full_buf.data(), h_buf,
+                                 q_dim, H, nullptr, "attn_output");
                 }
 
                 if (tp_sec_timers_.on) tp_sec_timers_.ao_ms += _tp_elapsed();
@@ -6649,16 +6798,17 @@ public:
                         local_blocks,
                         tl.q_ffn_down.rows,                   // full H
                         tl.q_ffn_down.row_stride_bytes);
-                } else if (use_quant_gemv_ && layer.q_ffn_down.valid && layer.q_ffn_down.cpu_data) {
+                } else {
+                    // Полный (реплицированный) вес на zero-padded входе; FP32-копия,
+                    // если квант-GEMV для типа нет; иначе явная ошибка (раньше —
+                    // молча пропуск, h_buf оставался от attention).
                     std::fill(tp_.silu_full_buf.begin(), tp_.silu_full_buf.end(), 0.0f);
                     for (int64_t j = 0; j < tp_.inter_local; ++j) {
                         float g = gate_l[j];
                         tp_.silu_full_buf[tp_.inter_offset + j] = ffn_act(g) * up_l[j];
                     }
-                    cpu_quant::cpu_quant_gemv(
-                        layer.q_ffn_down.quant_type, layer.q_ffn_down.cpu_data,
-                        tp_.silu_full_buf.data(), h_buf, inter,
-                        layer.q_ffn_down.rows, layer.q_ffn_down.row_stride_bytes);
+                    decode_gemv_(layer.q_ffn_down, layer.ffn_down, tp_.silu_full_buf.data(), h_buf,
+                                 inter, H, nullptr, "ffn_down");
                 }
 
                 if (tp_sec_timers_.on) tp_sec_timers_.fdown_ms += _tp_elapsed();
@@ -6991,6 +7141,32 @@ public:
     // Load weights from GGUF reader
     // ========================================================================
 
+    void load_rope_factor_tensors_(const gguf::GGUFReader& reader) {
+        const int64_t n_rot = config.rope_dim > 0 ? config.rope_dim : config.head_dim;
+        auto load_vec = [&](const char* name, std::vector<float>& dst) {
+            dst.clear();
+            if (!reader.has_tensor(name)) return;
+            Tensor t = reader.load_tensor(name);
+            const int64_t n = t.numel();
+            if (n != n_rot / 2) {
+                throw std::runtime_error(std::string("GGUF: ") + name + " has " + std::to_string(n) +
+                                         " elements, expected rope_dim/2 = " + std::to_string(n_rot / 2));
+            }
+            const float* p = t.data_ptr<float>();
+            dst.assign(p, p + n);
+            for (float f : dst) {
+                if (!std::isfinite(f) || f <= 0.0f) {
+                    throw std::runtime_error(std::string("GGUF: ") + name +
+                                             " contains a non-positive or non-finite factor");
+                }
+            }
+            std::cout << "  " << name << ": " << n << " factors" << std::endl;
+        };
+        load_vec("rope_freqs.weight", config.rope_freqs);
+        load_vec("rope_factors_short.weight", config.rope_factors_short);
+        load_vec("rope_factors_long.weight", config.rope_factors_long);
+    }
+
     void load_weights(const gguf::GGUFReader& reader) {
         std::cout << "\n[Model] Loading weights..." << std::endl;
 
@@ -7011,6 +7187,11 @@ public:
             config.tie_word_embeddings = true;
             std::cout << "  output: tied to token_embd" << std::endl;
         }
+
+        // Per-frequency факторы RoPE: `rope_freqs.weight` (LLaMA-3.1) и LongRoPE
+        // `rope_factors_short/long.weight` (Phi-3). Раньше GGUF-загрузчик их не читал
+        // (только PT8-путь) — Phi-3/LLaMA-3.1 работали с обычным RoPE.
+        load_rope_factor_tensors_(reader);
 
         // Layers
         layers.resize(config.num_layers);
@@ -7036,6 +7217,9 @@ public:
                         reader.load_tensor(prefix + "attn_kv_a_norm.weight");
                 }
                 layer.ffn_norm = reader.load_tensor(prefix + "ffn_norm.weight");
+                if (reader.has_tensor(prefix + "exp_probs_b.bias")) {
+                    layer.ffn_exp_probs_b = reader.load_tensor(prefix + "exp_probs_b.bias");
+                }
                 if (i + 1 == config.num_layers || (i + 1) % 5 == 0) {
                     std::cout << "  Layer " << (i + 1) << "/" << config.num_layers
                               << " (deepseek2 MLA"
@@ -7677,6 +7861,12 @@ public:
         const float* q_data = q.data_ptr<float>();
         const float* k_data = k.data_ptr<float>();
         const float* v_data = v.data_ptr<float>();
+        // Gemma3 SWA: локальный слой видит только последние swa_window позиций
+        // [p - swa_window + 1, p] (как decode и llama.cpp is_masked_swa). Раньше
+        // prefill маскировал только будущее — промпт длиннее окна давал другое
+        // внимание, чем decode тех же токенов.
+        const int64_t swa = (config.swa_window > 0 && !config.layer_is_global(layer_idx))
+                                ? config.swa_window : 0;
 
         #pragma omp parallel for if(n_heads > 2)
         for (int64_t h = 0; h < n_heads; ++h) {
@@ -7693,6 +7883,9 @@ public:
                 }
                 int64_t max_pos = past_len + s;
                 for (int64_t t = max_pos + 1; t < total_seq; ++t) scores[t] = -1e9f;
+                if (swa > 0) {
+                    for (int64_t t = 0; t <= max_pos - swa && t < total_seq; ++t) scores[t] = -1e9f;
+                }
 
                 float max_score = *std::max_element(scores.begin(), scores.begin() + total_seq);
                 float sum_exp = 0.0f;
@@ -7739,18 +7932,22 @@ public:
         float* data = x.mutable_data_ptr<float>();
         const bool neox = config.rope_neox;
         const int64_t half_dim = head_dim / 2;
+        // Те же cos/sin, что и в decode (rope_precompute): per-frequency факторы
+        // (rope_freqs / LongRoPE short|long) и attn_factor. Раньше CPU-prefill их
+        // не применял — Phi-3 / LLaMA-3.1 давали в prefill другой RoPE, чем в decode.
+        const int64_t ctx_len = kv_cache.allocated ? kv_cache.max_seq : (position_offset + seq_len);
+        const float* rope_factors = config.rope_factors_for(ctx_len);
+        std::vector<float> rope_cos(half_dim), rope_sin(half_dim);
         for (int64_t s = 0; s < seq_len; ++s) {
             int64_t pos = position_offset + s;
-            float scaled_pos = (rope_scale > 0.0f && rope_scale != 1.0f)
-                                ? (static_cast<float>(pos) / rope_scale)
-                                : static_cast<float>(pos);
+            at::native::hot::rope_precompute(rope_cos.data(), rope_sin.data(), pos, head_dim,
+                                             freq_base, rope_scale, rope_factors,
+                                             config.rope_attn_factor);
             for (int64_t h = 0; h < n_heads; ++h) {
                 float* head_data = data + s * (n_heads * head_dim) + h * head_dim;
                 for (int64_t d = 0; d < half_dim; ++d) {
-                    float freq = 1.0f / std::pow(freq_base, 2.0f * d / head_dim);
-                    float theta = scaled_pos * freq;
-                    float cos_theta = std::cos(theta);
-                    float sin_theta = std::sin(theta);
+                    float cos_theta = rope_cos[d];
+                    float sin_theta = rope_sin[d];
                     if (neox) {
                         float x0 = head_data[d];
                         float x1 = head_data[d + half_dim];
@@ -7926,27 +8123,34 @@ public:
     // Token sampling
     // ========================================================================
 
+    // argmax без NaN; если нет ни одного не-NaN значения больше -inf — ошибка
+    // (раньше: при NaN/-inf во всех логитах молча возвращался токен 0 или vocab-1).
+    static int32_t argmax_checked_(const float* p, int64_t n) {
+        int64_t best = -1;
+        for (int64_t i = 0; i < n; ++i) {
+            if (std::isnan(p[i])) continue;
+            if (best < 0 || p[i] > p[best]) best = i;
+        }
+        if (best < 0 || p[best] == -std::numeric_limits<float>::infinity()) {
+            throw std::runtime_error("GGUFModel: all logits are NaN or -inf — cannot select a token");
+        }
+        return static_cast<int32_t>(best);
+    }
+
     int32_t sample_token(const Tensor& logits, float temperature, int top_k, float top_p) {
         int64_t vocab = logits.numel();
         const float* data = logits.data_ptr<float>();
 
         // Greedy (temperature = 0)
         if (temperature < 1e-6f) {
-            int32_t best = 0;
-            float best_val = data[0];
-            for (int64_t i = 1; i < vocab; ++i) {
-                if (data[i] > best_val) {
-                    best_val = data[i];
-                    best = static_cast<int32_t>(i);
-                }
-            }
-            return best;
+            return argmax_checked_(data, vocab);
         }
+        (void)argmax_checked_(data, vocab);  // все NaN/-inf -> явная ошибка
 
-        // Apply temperature
+        // Apply temperature (NaN -> -inf: не выбирается и не портит softmax)
         std::vector<float> probs(vocab);
         for (int64_t i = 0; i < vocab; ++i) {
-            probs[i] = data[i] / temperature;
+            probs[i] = std::isnan(data[i]) ? -std::numeric_limits<float>::infinity() : data[i] / temperature;
         }
 
         // Top-k filtering
@@ -8057,40 +8261,38 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
     };
     const int64_t H        = config.hidden_size;
     const int64_t n_heads  = config.num_heads;
-    const int64_t head_full = config.head_dim;          // 256 = no_rope+rope
-    const int64_t v_dim    = config.value_length_mla;   // 192
-    const int64_t E_FF     = config.expert_feed_forward_length;
-    const int64_t INTER    = config.intermediate_size;
-    const int64_t past_len = kv_cache.seq_len;
+    const int64_t head_full = config.key_length_mla;    // qk_nope + qk_rope
+    const int64_t v_dim    = config.value_length_mla;
     const float   eps      = config.rms_norm_eps;
 
-    // Allocate KV cache lazily — MLA layout: K=[T, n_heads*256], V=[T, n_heads*192].
-    // Pick the larger of the two so a single Tensor pair fits both.
+    // KV cache — MLA layout: K=[T, n_heads*key_length_mla], V=[T, n_heads*value_length_mla]
+    // в строках одного шага (максимум из двух). Ленивое выделение, если кэш не
+    // выделен; если выделен вызывающим (generate/PromeServe: kv_dim =
+    // n_kv_heads*head_dim) — шаг строки обязан вмещать K и V, иначе запись
+    // шла бы в соседние строки/за буфер. Ёмкость проверяется до записи.
+    const int64_t kv_dim_max = std::max(n_heads * head_full, n_heads * v_dim);
     if (!kv_cache.allocated) {
-        const int64_t kv_dim_max = std::max(n_heads * head_full,
-                                             n_heads * v_dim);
         const int64_t max_total_seq = config.context_length > 0
             ? std::min<int64_t>(config.context_length, 8192) : 8192;
         kv_cache.allocate(config.num_layers, max_total_seq, kv_dim_max,
                           /*use_cuda*/false);
+    } else if (kv_cache.kv_dim_ < kv_dim_max && kv_cache.seq_len == 0) {
+        // Кэш выделен вызывающим по llama-формуле (n_kv_heads*head_dim) и ещё пуст:
+        // перевыделить с шириной MLA-строки, сохранив ёмкость.
+        kv_cache.allocate(config.num_layers, kv_cache.max_seq, kv_dim_max, /*use_cuda*/false);
     }
+    if (kv_cache.kv_dim_ < kv_dim_max) {
+        throw std::runtime_error("GGUFModel::forward_decode_cpu_deepseek2: KV cache row width " +
+            std::to_string(kv_cache.kv_dim_) + " < required " + std::to_string(kv_dim_max));
+    }
+    kv_cache.check_capacity(1, "GGUFModel::forward_decode_cpu_deepseek2");
+    const int64_t past_len = kv_cache.seq_len;
 
     // Persistent scratch buffer (resized once on first call).
-    static thread_local std::vector<float> scratch;
     static thread_local std::vector<float> x_resid;
     static thread_local std::vector<float> x_norm_buf;
     static thread_local std::vector<float> attn_out_buf;
     static thread_local std::vector<float> ffn_out_buf;
-    // MLA scratch: q_full + kv_compr + k_nope_all + v_all + attn_out
-    const size_t mla_scratch =
-        n_heads * head_full + (config.kv_lora_rank + config.key_length_rope) +
-        n_heads * config.key_length_mla + n_heads * v_dim +
-        n_heads * v_dim;
-    // MoE scratch: router(E) + gate(E_FF) + up(E_FF) + acc(H) + sh_buf(E_FF) + sh_out(H)
-    const size_t moe_scratch =
-        config.expert_count + 3 * E_FF + 2 * H + INTER /*for dense path*/;
-    const size_t need = std::max(mla_scratch, moe_scratch);
-    if (scratch.size() < need)        scratch.resize(need);
     if (x_resid.size()   < (size_t)H) x_resid.resize(H);
     if (x_norm_buf.size()< (size_t)H) x_norm_buf.resize(H);
     if (attn_out_buf.size()< (size_t)H) attn_out_buf.resize(H);
@@ -8127,7 +8329,7 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
             mla_attention_forward_decode(
                 x_norm_buf.data(), layer, config,
                 K_layer, V_layer, past_len,
-                attn_out_buf.data(), scratch.data(),
+                attn_out_buf.data(), nullptr,
                 cache_stride);
         }
         if (ds2_dbg && (i == 0 || i == 1 || i == 12 || i == 25)) {
@@ -8162,10 +8364,10 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
             std::memset(ffn_out_buf.data(), 0, H * sizeof(float));
         } else if (layer.is_moe_layer) {
             moe_ffn_forward_decode(x_norm_buf.data(), layer, config,
-                                    ffn_out_buf.data(), scratch.data());
+                                    ffn_out_buf.data(), nullptr);
         } else {
             dense_ffn_forward_decode(x_norm_buf.data(), layer, config,
-                                      ffn_out_buf.data(), scratch.data());
+                                      ffn_out_buf.data(), nullptr);
         }
         if (ds2_dbg && (i == 0 || i == 1 || i == 2 || i == 5 || i == 12 || i == 25)) {
             char tag[40]; std::snprintf(tag, sizeof(tag), "L%lld %s_ffn_out",
@@ -8190,13 +8392,11 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
     //    GigaChat3 uses tied embeddings → q_output_weight points at quantized
     //    token_embd; the loader sets this in load_quantized_mmap when
     //    config.tie_word_embeddings is true.
+    //    Невалидный квант-вес (тип без ядра) раньше давал cpu_quant_gemv на
+    //    nullptr — теперь FP32-копия output_weight или явная ошибка.
     Tensor logits = at::empty({1, config.vocab_size});
-    cpu_quant::cpu_quant_gemv(
-        q_output_weight.quant_type,
-        q_output_weight.cpu_data,
-        x_norm_buf.data(), logits.data_ptr<float>(),
-        H, config.vocab_size,
-        q_output_weight.row_stride_bytes, nullptr);
+    decode_gemv_(q_output_weight, output_weight, x_norm_buf.data(), logits.mutable_data_ptr<float>(),
+                 H, config.vocab_size, nullptr, "output");
 
     // Diagnostic: top-5 logits + few raw values for bisect.
     static const bool ds2_logits_dbg = []{ const char* e = std::getenv("PT_DS2_LOGITS"); return e && e[0]=='1'; }();

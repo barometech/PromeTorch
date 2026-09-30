@@ -1664,6 +1664,65 @@ inline void q5_0_gemv_scalar(const void* __restrict weight_data,
 }
 
 // ============================================================================
+// Неквантованные F32 (type 0) / BF16 (type 30) веса: строка n по адресу
+// base + n*row_stride_bytes (обычно K*4 / K*2). Раньше диспетчер для них молча
+// ничего не писал в y: F32/BF16-GGUF и F32-тензоры в квантованных смесях
+// (роутер MoE ffn_gate_inp, который llama-quantize оставляет в F32) давали
+// в decode содержимое буфера от предыдущего слоя/токена (аудит A13).
+// ============================================================================
+inline float f32_dot_(const float* x, const float* w, int64_t K) {
+    int64_t k = 0;
+    float s = 0.0f;
+#ifdef __AVX2__
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; k + 15 < K; k += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + k),     _mm256_loadu_ps(w + k),     acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(x + k + 8), _mm256_loadu_ps(w + k + 8), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    for (; k + 7 < K; k += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + k), _mm256_loadu_ps(w + k), acc0);
+    }
+    s = hsum_avx(acc0);
+#endif
+    for (; k < K; ++k) s += x[k] * w[k];
+    return s;
+}
+
+inline void f32_gemv(const void* weight_data, const float* x, float* y,
+                     int64_t K, int64_t N, int64_t row_stride_bytes) {
+    const uint8_t* base = static_cast<const uint8_t*>(weight_data);
+    const int64_t rs = row_stride_bytes > 0 ? row_stride_bytes
+                                            : K * static_cast<int64_t>(sizeof(float));
+    c10::get_thread_pool().parallel_for(0, N, [&](int64_t n0, int64_t n1) {
+        for (int64_t n = n0; n < n1; ++n) {
+            y[n] = f32_dot_(x, reinterpret_cast<const float*>(base + n * rs), K);
+        }
+    }, 16);
+}
+
+inline void bf16_gemv(const void* weight_data, const float* x, float* y,
+                      int64_t K, int64_t N, int64_t row_stride_bytes) {
+    const uint8_t* base = static_cast<const uint8_t*>(weight_data);
+    const int64_t rs = row_stride_bytes > 0 ? row_stride_bytes
+                                            : K * static_cast<int64_t>(sizeof(uint16_t));
+    c10::get_thread_pool().parallel_for(0, N, [&](int64_t n0, int64_t n1) {
+        for (int64_t n = n0; n < n1; ++n) {
+            const uint16_t* w = reinterpret_cast<const uint16_t*>(base + n * rs);
+            float s = 0.0f;
+            for (int64_t k = 0; k < K; ++k) {
+                const uint32_t bits = static_cast<uint32_t>(w[k]) << 16;
+                float wf;
+                std::memcpy(&wf, &bits, sizeof(float));
+                s += x[k] * wf;
+            }
+            y[n] = s;
+        }
+    }, 16);
+}
+
+// ============================================================================
 // F16 (GGML_TYPE_F16, type 1) GEMV — some GGUF quant mixes keep attn_v / a few
 // tensors in raw fp16 (e.g. Ollama qwen3:4b Q4_K_M stores blk.*.attn_v as F16).
 // Without an F16 path cpu_quant_gemv hit `default:` and silently produced y=0,
@@ -1712,6 +1771,9 @@ inline void cpu_quant_gemv(uint32_t quant_type,
                            float* y, int64_t K, int64_t N,
                            int64_t row_stride_bytes,
                            const torch::io::ReplicatedWeight* numa = nullptr) {
+    // Неквантованные F32/BF16 (см. f32_gemv/bf16_gemv выше).
+    if (quant_type == 0)  { f32_gemv(weight_data, x, y, K, N, row_stride_bytes);  return; }
+    if (quant_type == 30) { bf16_gemv(weight_data, x, y, K, N, row_stride_bytes); return; }
     switch (quant_type) {
         case 12: // GGML_TYPE_Q4_K
 #ifdef __AVX2__
