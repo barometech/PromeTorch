@@ -1576,6 +1576,7 @@ if(PT_BUILD_PYTHON)
         python/csrc/nn_bindings.cpp
         python/csrc/optim_bindings.cpp
         python/csrc/bindings_new.cpp
+        python/csrc/amp_bindings.cpp
     )
 
     target_include_directories(_C PRIVATE
