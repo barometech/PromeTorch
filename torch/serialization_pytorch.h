@@ -107,6 +107,18 @@ struct ZipWriter {
     }
 
     void add_entry(const std::string& name, const void* data, size_t size) {
+        // This writer emits classic (non-ZIP64) records: size and offset fields
+        // are 32-bit. Refuse BEFORE writing anything that would be truncated,
+        // rather than silently producing a corrupt archive (audit A11 R16).
+        if (static_cast<uint64_t>(size) > 0xFFFFFFFFull) {
+            throw std::runtime_error("ZipWriter: entry '" + name + "' size "
+                + std::to_string(size) + " exceeds 4 GiB; ZIP64 is not supported "
+                "by this writer (would corrupt the archive)");
+        }
+        if (pos > 0xFFFFFFFFull) {
+            throw std::runtime_error("ZipWriter: archive exceeds 4 GiB at entry '"
+                + name + "'; ZIP64 is not supported by this writer");
+        }
         ZipEntry e;
         e.name = name;
         e.local_header_offset = pos;
@@ -131,6 +143,14 @@ struct ZipWriter {
     }
 
     void finish() {
+        // Classic EOCD stores the entry count in a uint16 and the central-dir
+        // size/offset in uint32. Refuse before writing a header that would wrap
+        // (audit A11 R16: >65535 entries silently truncated the count so readers
+        // saw only `count & 0xFFFF` entries).
+        if (entries.size() > 0xFFFFu) {
+            throw std::runtime_error("ZipWriter: " + std::to_string(entries.size())
+                + " entries exceed the 65535 classic-ZIP limit; ZIP64 is not supported");
+        }
         uint64_t cd_off = pos;
         for (const auto& e : entries) {
             std::vector<uint8_t> hdr;
@@ -150,6 +170,10 @@ struct ZipWriter {
             write_raw(e.name.data(), e.name.size());
         }
         uint64_t cd_size = pos - cd_off;
+        if (cd_off > 0xFFFFFFFFull || cd_size > 0xFFFFFFFFull) {
+            throw std::runtime_error("ZipWriter: central directory offset/size exceeds 4 GiB; "
+                "ZIP64 is not supported by this writer");
+        }
 
         std::vector<uint8_t> eocd;
         put32(eocd, 0x06054b50);
@@ -189,19 +213,37 @@ struct ZipReader {
         if (eocd < 0) throw std::runtime_error("ZipReader: EOCD not found");
         uint32_t cd_off = load32(static_cast<size_t>(eocd) + 16);
         uint16_t count = load16(static_cast<size_t>(eocd) + 10);
+        // ZIP64 sentinels: when the archive has >= 65535 entries or the central
+        // directory sits past 4 GiB, the classic EOCD holds 0xFFFF / 0xFFFFFFFF
+        // and the true values live in a ZIP64 EOCD record which this reader does
+        // not parse. Fail loudly instead of reading a truncated entry set
+        // (audit A11 R16: silent under-read of large checkpoints).
+        if (count == 0xFFFFu || cd_off == 0xFFFFFFFFu) {
+            throw std::runtime_error("ZipReader: archive uses ZIP64 (>=65535 entries or >4 GiB); "
+                "ZIP64 is not supported by this reader");
+        }
+        if (cd_off > data.size())
+            throw std::runtime_error("ZipReader: central directory offset out of range");
         size_t p = cd_off;
         for (int i = 0; i < count; ++i) {
+            if (p + 46 > data.size()) throw std::runtime_error("ZipReader: truncated central directory");
             if (load32(p) != 0x02014b50) throw std::runtime_error("ZipReader: bad CDH");
             uint32_t csize = load32(p + 20);
             uint16_t nlen  = load16(p + 28);
             uint16_t elen  = load16(p + 30);
             uint16_t clen  = load16(p + 32);
             uint32_t lh    = load32(p + 42);
+            if (p + 46 + nlen > data.size()) throw std::runtime_error("ZipReader: CDH name out of range");
             std::string name(reinterpret_cast<const char*>(&data[p + 46]), nlen);
             // Local header: 30 + fname_len + extra_len → data start.
+            if (static_cast<uint64_t>(lh) + 30 > data.size())
+                throw std::runtime_error("ZipReader: local header out of range for " + name);
             uint16_t lh_nlen = load16(lh + 26);
             uint16_t lh_elen = load16(lh + 28);
-            size_t dstart = lh + 30 + lh_nlen + lh_elen;
+            size_t dstart = static_cast<size_t>(lh) + 30 + lh_nlen + lh_elen;
+            // Validate the whole data span lies inside the buffer.
+            if (dstart > data.size() || static_cast<uint64_t>(csize) > data.size() - dstart)
+                throw std::runtime_error("ZipReader: entry data out of range for " + name);
             files[name] = { dstart, csize };
             p += 46 + nlen + elen + clen;
         }
@@ -267,6 +309,10 @@ constexpr uint8_t BINGET         = 'h';
 constexpr uint8_t LONG_BINGET    = 'j';
 constexpr uint8_t PROTO          = 0x80;
 constexpr uint8_t BINPERSID      = 'Q';
+
+// Forward declaration — the reader enforces this allowlist positionally at the
+// GLOBAL opcode (see PickleReader::run) instead of scanning raw bytes.
+inline bool safe_global(const std::string& mod, const std::string& cls);
 
 // --------------------------------------------------------------------------
 // Pickle writer  — enough of protocol 2 for state_dicts.
@@ -485,7 +531,12 @@ inline bool save_pytorch(const std::unordered_map<std::string, Tensor>& state_di
 
     std::string version = "3\n";
     zw.add_entry(archive + "/version", version.data(), version.size());
-    std::string byteorder = "little\n";
+    // NOTE: the byteorder record must be exactly "little" or "big" with NO
+    // trailing newline — upstream torch.load compares the raw bytes against
+    // b"little"/b"big" and rejects "little\n" with
+    //   ValueError: Unknown endianness type: little
+    // (audit A11 R16 — files written here were unreadable by stock PyTorch).
+    std::string byteorder = "little";
     zw.add_entry(archive + "/byteorder", byteorder.data(), byteorder.size());
 
     zw.finish();
@@ -673,6 +724,17 @@ struct PickleReader {
                 case GLOBAL: {
                     std::string mod = read_line();
                     std::string cls = read_line();
+                    // Enforce the allowlist HERE, at the actual opcode position.
+                    // The previous implementation scanned the raw pickle bytes
+                    // for 0x63 ('c') and treated every occurrence as a GLOBAL —
+                    // but 0x63 also appears inside memo ids, int args and string
+                    // data, so it raised "unsafe class <garbage>" on perfectly
+                    // valid files (audit A11 R16: our own save_pytorch output and
+                    // real torch.save files were both unreadable). A positional
+                    // check is both correct and a genuine allowlist.
+                    if (!safe_global(mod, cls)) {
+                        throw std::runtime_error("load_pytorch: unsafe class " + mod + "." + cls);
+                    }
                     PNode g; g.kind = PNode::GLOBAL; g.gmod = std::move(mod); g.gcls = std::move(cls);
                     stack.push_back(std::move(g));
                     break;
@@ -748,9 +810,15 @@ inline bool safe_global(const std::string& mod, const std::string& cls) {
 // where storage_ref is a PNode representing raw tensor bytes of that dtype:
 //   storage_ref.kind == TUPLE  with items = [ dtype-marker , key , numel ]
 // We carry the raw bytes via a side map from key → (dtype, bytes_ptr).
+// Raw storage blob: dtype + pointer + byte length of the ZIP entry that holds it.
+struct StorageBlob {
+    c10::ScalarType dtype;
+    const uint8_t* ptr;
+    size_t size;
+};
+
 inline Tensor materialize_tensor(const PNode& reduce_node,
-                                 const std::unordered_map<std::string,
-                                     std::pair<c10::ScalarType, const uint8_t*>>& storage_blob) {
+                                 const std::unordered_map<std::string, StorageBlob>& storage_blob) {
     if (reduce_node.kind != PNode::REDUCE || reduce_node.items.size() != 2)
         throw std::runtime_error("load_pytorch: not a REDUCE node");
     const PNode& callable = reduce_node.items[0];
@@ -769,19 +837,32 @@ inline Tensor materialize_tensor(const PNode& reduce_node,
     auto it = storage_blob.find(storage_ref.s);
     if (it == storage_blob.end())
         throw std::runtime_error("load_pytorch: missing storage " + storage_ref.s);
-    c10::ScalarType dtype = it->second.first;
-    const uint8_t* raw = it->second.second;
+    c10::ScalarType dtype = it->second.dtype;
+    const uint8_t* raw = it->second.ptr;
+    size_t raw_size = it->second.size;
 
     int64_t offset = args.items[1].i;
+    if (offset < 0) throw std::runtime_error("load_pytorch: negative storage_offset");
     if (args.items[2].kind != PNode::TUPLE)
         throw std::runtime_error("load_pytorch: sizes not tuple");
 
     std::vector<int64_t> sizes;
-    for (const auto& n : args.items[2].items) sizes.push_back(n.i);
+    for (const auto& n : args.items[2].items) {
+        if (n.i < 0) throw std::runtime_error("load_pytorch: negative tensor dimension");
+        sizes.push_back(n.i);
+    }
 
     Tensor t = at::empty(sizes, at::TensorOptions().dtype(dtype));
     size_t nbytes = t.nbytes();
-    size_t off_bytes = offset * c10::elementSize(dtype);
+    // Bounds-check the source span: offset*elemsize + nbytes must fit in the
+    // storage entry (audit A11 R16: a malicious storage_offset/size could read
+    // past the ZIP entry into other archive bytes or out of the buffer).
+    size_t esz = c10::elementSize(dtype);
+    if (esz != 0 && static_cast<uint64_t>(offset) > (SIZE_MAX / esz))
+        throw std::runtime_error("load_pytorch: storage_offset overflow");
+    size_t off_bytes = static_cast<size_t>(offset) * esz;
+    if (off_bytes > raw_size || nbytes > raw_size - off_bytes)
+        throw std::runtime_error("load_pytorch: tensor data span exceeds storage record");
     std::memcpy(t.data_ptr(), raw + off_bytes, nbytes);
     return t;
 }
@@ -821,32 +902,17 @@ inline std::unordered_map<std::string, Tensor> load_pytorch(const std::string& p
         return PNode::mk_str(key);
     };
 
-    // Before running pickle, pre-validate: scan for GLOBAL opcodes and refuse
-    // anything outside the safe set. We also walk the result tree afterward.
-    // (We re-scan with a lightweight pass; cheap compared to raw tensor I/O.)
-    {
-        const uint8_t* q = pkl.first;
-        const uint8_t* e = pkl.first + pkl.second;
-        while (q < e) {
-            uint8_t op = *q++;
-            if (op == GLOBAL) {
-                std::string mod, cls;
-                while (q < e && *q != '\n') mod.push_back((char)*q++); if (q < e) ++q;
-                while (q < e && *q != '\n') cls.push_back((char)*q++); if (q < e) ++q;
-                if (!safe_global(mod, cls))
-                    throw std::runtime_error("load_pytorch: unsafe class " + mod + "." + cls);
-            }
-        }
-    }
-
+    // The unsafe-class allowlist is enforced positionally inside PickleReader::run
+    // (at the GLOBAL opcode). The previous byte-scan pre-pass here misparsed any
+    // data byte equal to 0x63 as a GLOBAL and rejected valid files (A11 R16).
     PNode root = pr.run();
 
     // Build storage_blob map: for each referenced key, fetch raw bytes.
-    std::unordered_map<std::string, std::pair<c10::ScalarType, const uint8_t*>> storage_blob;
+    std::unordered_map<std::string, StorageBlob> storage_blob;
     for (const auto& kv : key_to_dtype) {
         std::string entry = prefix + "data/" + kv.first;
         auto d = zr.get(entry);
-        storage_blob[kv.first] = { kv.second, d.first };
+        storage_blob[kv.first] = StorageBlob{ kv.second, d.first, d.second };
     }
 
     // Walk root dict → name → REDUCE-node → Tensor.

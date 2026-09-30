@@ -1430,6 +1430,21 @@ if(PT_BUILD_TESTS)
 
     gtest_discover_tests(edge_case_tests)
 
+    # Serialization / model-parser malformed-input regression tests (audit A11).
+    # Uses the Tensor API (at::empty) -> needs torch_autograd for the GradMode
+    # singleton, same as aten_tests / edge_case_tests.
+    add_executable(parsers_malformed_tests
+        test/cpp/test_parsers_malformed.cpp
+    )
+    target_link_libraries(parsers_malformed_tests
+        PRIVATE
+        aten
+        torch_autograd
+        GTest::gtest
+        GTest::gtest_main
+    )
+    gtest_discover_tests(parsers_malformed_tests)
+
     # DDP (TCP-socket distributed) self-test — fork-based, POSIX only.
     add_executable(ddp_tests
         test/cpp/test_ddp.cpp

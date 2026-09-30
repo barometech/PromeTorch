@@ -50,7 +50,14 @@ static constexpr size_t GGUF_DEFAULT_ALIGNMENT = 32;
 static constexpr uint64_t GGUF_MAX_TENSORS = 1u << 20;   // 1M тензоров
 static constexpr uint64_t GGUF_MAX_KV      = 1u << 16;   // 65536 kv-ключей
 static constexpr uint64_t GGUF_MAX_DIMS    = 8;          // GGML_MAX_DIMS
-static constexpr uint64_t GGUF_MAX_ARRAY   = 1u << 24;   // 16M элементов
+static constexpr uint64_t GGUF_MAX_ARRAY   = 1u << 24;   // 16M элементов (на один массив)
+// Anti-DoS для metadata-массивов (audit A11 R14):
+//   - глубина вложенности массивов ограничена, иначе рекурсивный read_value
+//     переполняет стек (~2M уровней = SIGSEGV на файле ~24 МБ);
+//   - суммарный бюджет элементов по ВСЕМ массивам одного файла, иначе
+//     массив-в-массиве (16M × 16M) уводит в OOM при разборе.
+static constexpr uint32_t GGUF_MAX_ARRAY_DEPTH   = 64;
+static constexpr uint64_t GGUF_MAX_ARRAY_TOTAL   = 1u << 26;   // 64M элементов на файл
 
 // ============================================================================
 // GGUF Value Types
@@ -110,8 +117,23 @@ struct GGUFTensorInfo {
     uint64_t offset;  // Offset from start of data section
 
     int64_t n_elements() const {
+        // Checked multiplication: dims come straight from an untrusted file and
+        // their product can overflow int64 (audit A11 R14: dims=[2^60,2^60] ->
+        // silent wrap to 0/negative -> undersized allocation + OOB reads).
+        // Detect overflow and reject rather than returning a wrapped value.
         int64_t n = 1;
-        for (auto d : dims) n *= static_cast<int64_t>(d);
+        for (auto d : dims) {
+            if (d > static_cast<uint64_t>(INT64_MAX)) {
+                throw std::runtime_error("GGUF: tensor dimension too large: "
+                    + std::to_string(d));
+            }
+            int64_t di = static_cast<int64_t>(d);
+            if (di != 0 && n > INT64_MAX / di) {
+                throw std::runtime_error("GGUF: n_elements overflow (dims product "
+                    "exceeds int64) for tensor '" + name + "'");
+            }
+            n *= di;
+        }
         return n;
     }
 
@@ -380,9 +402,23 @@ public:
     size_t size() const { return size_; }
     bool is_open() const { return data_ != nullptr; }
 
-    // Get pointer at offset within the mapped file
+    // Get pointer at offset within the mapped file.
+    // NOTE: this only validates the START of the interval. Callers that read a
+    // span of bytes MUST use at_span() so the END is validated too (audit A11
+    // R14: a tensor whose offset is in-bounds but offset+size exceeds the file
+    // produced an out-of-bounds read).
     const void* at_offset(uint64_t offset) const {
         if (!data_ || offset >= size_) return nullptr;
+        return static_cast<const char*>(data_) + offset;
+    }
+
+    // Get pointer to a [offset, offset+len) span, validating the WHOLE range.
+    // Returns nullptr if the span is out of bounds or the addition overflows.
+    const void* at_span(uint64_t offset, uint64_t len) const {
+        if (!data_) return nullptr;
+        // Overflow-safe: offset + len must not wrap and must fit in size_.
+        if (offset > size_) return nullptr;
+        if (len > size_ - offset) return nullptr;
         return static_cast<const char*>(data_) + offset;
     }
 
@@ -444,8 +480,21 @@ public:
         if (!mmap_handle_.is_open()) return nullptr;
         if (!has_tensor(name)) return nullptr;
         const auto& info = get_tensor_info(name);
+        // Checked addition: data_offset + info.offset can overflow uint64 for a
+        // hostile file (audit A11 R14) and wrap to a small in-bounds value.
+        if (info.offset > UINT64_MAX - data_offset) return nullptr;
         uint64_t abs_offset = data_offset + info.offset;
-        return mmap_handle_.at_offset(abs_offset);
+        // Validate the FULL span, not just the start (data_bytes() may throw on
+        // an overflowing element count — treat that as out of bounds).
+        uint64_t nbytes;
+        try {
+            int64_t b = info.data_bytes();
+            if (b < 0) return nullptr;
+            nbytes = static_cast<uint64_t>(b);
+        } catch (const std::exception&) {
+            return nullptr;
+        }
+        return mmap_handle_.at_span(abs_offset, nbytes);
     }
 
     // Get tensor data size in bytes
@@ -469,19 +518,84 @@ public:
     // ========================================================================
 
     void open(const std::string& path) {
+        // Reset any state from a previous open() on this reader (audit A11 R14:
+        // reopening left stale tensor_index/metadata entries pointing past the
+        // new, shorter `tensors` vector and an old mmap mapping active).
+        metadata.clear();
+        tensors.clear();
+        tensor_index.clear();
+        data_offset = 0;
+        version = 0;
+        tensor_count = 0;
+        metadata_kv_count = 0;
+        mmap_handle_.close();
+
         file_path = path;
         std::ifstream f(path, std::ios::binary);
         if (!f) {
             throw std::runtime_error("GGUF: Cannot open file: " + path);
         }
 
+        // Total file size — needed to validate that tensor data spans stay in
+        // bounds. tellg() after seek to end; -1 means the stream can't report.
+        f.seekg(0, std::ios::end);
+        std::streamoff file_end = f.tellg();
+        if (file_end < 0) throw std::runtime_error("GGUF: cannot determine file size: " + path);
+        uint64_t file_size = static_cast<uint64_t>(file_end);
+        f.seekg(0, std::ios::beg);
+
         parse_header(f);
         parse_metadata(f);
         parse_tensor_infos(f);
 
-        // Data section starts at alignment boundary after tensor infos
+        // Data section starts at an alignment boundary after the tensor infos.
+        // The alignment is GGUF_DEFAULT_ALIGNMENT (32) unless the file overrides
+        // it via general.alignment (audit A11 R14: a fixed 32 misread files that
+        // declare a different, e.g. 64-byte, alignment).
+        uint64_t alignment = GGUF_DEFAULT_ALIGNMENT;
+        if (has_metadata("general.alignment")) {
+            int64_t a = get_int("general.alignment", GGUF_DEFAULT_ALIGNMENT);
+            // Must be a positive power of two; reject anything else.
+            if (a <= 0 || (static_cast<uint64_t>(a) & (static_cast<uint64_t>(a) - 1)) != 0) {
+                throw std::runtime_error("GGUF: invalid general.alignment="
+                    + std::to_string(a) + " (must be a positive power of two)");
+            }
+            alignment = static_cast<uint64_t>(a);
+        }
+
         uint64_t pos = static_cast<uint64_t>(f.tellg());
-        data_offset = align_offset(pos, GGUF_DEFAULT_ALIGNMENT);
+        data_offset = align_offset(pos, alignment);
+        if (data_offset > file_size) {
+            throw std::runtime_error("GGUF: data section offset " + std::to_string(data_offset)
+                + " exceeds file size " + std::to_string(file_size));
+        }
+
+        // Validate every tensor's data span lies within the file. O(#tensors),
+        // not O(bytes). Uses checked arithmetic against the wrap/overflow cases
+        // fixed in n_elements()/get_tensor_data_ptr().
+        uint64_t data_region = file_size - data_offset;
+        for (const auto& t : tensors) {
+            // Quantized types pack fixed-size blocks; a row/element count that is
+            // not a multiple of the block size can't be dequantized correctly
+            // (dequant loops floor-divide and silently drop the tail). Reject it.
+            int64_t bs = ggml_block_size(t.type);
+            if (bs > 1) {
+                int64_t ne = t.n_elements();  // may throw on overflow
+                if (ne % bs != 0) {
+                    throw std::runtime_error("GGUF: tensor '" + t.name + "' element count "
+                        + std::to_string(ne) + " is not a multiple of the "
+                        + ggml_type_name(t.type) + " block size " + std::to_string(bs)
+                        + " (corrupt file?)");
+                }
+            }
+            uint64_t nbytes = static_cast<uint64_t>(t.data_bytes());  // may throw on overflow
+            if (t.offset > data_region || nbytes > data_region - t.offset) {
+                throw std::runtime_error("GGUF: tensor '" + t.name + "' data span [offset="
+                    + std::to_string(t.offset) + ", bytes=" + std::to_string(nbytes)
+                    + "] exceeds data region of " + std::to_string(data_region)
+                    + " bytes (truncated/corrupt file?)");
+            }
+        }
 
         std::cout << "[GGUF] Loaded: " << path << std::endl;
         std::cout << "[GGUF] Version: " << version
@@ -759,7 +873,11 @@ private:
     // Parse metadata key-value pairs
     // ========================================================================
 
-    GGUFValue read_value(std::ifstream& f, GGUFValueType type) {
+    // Cumulative count of array elements parsed for the current file. Reset in
+    // parse_metadata(). Guards against array-of-array element explosion.
+    uint64_t array_elems_seen_ = 0;
+
+    GGUFValue read_value(std::ifstream& f, GGUFValueType type, uint32_t depth = 0) {
         GGUFValue val;
         val.type = type;
 
@@ -801,6 +919,10 @@ private:
                 val.f64 = read_val<double>(f);
                 break;
             case GGUFValueType::ARRAY: {
+                if (depth >= GGUF_MAX_ARRAY_DEPTH) {
+                    throw std::runtime_error("GGUF: metadata array nesting exceeds depth limit "
+                        + std::to_string(GGUF_MAX_ARRAY_DEPTH) + " (corrupt/hostile file?)");
+                }
                 GGUFValueType elem_type = static_cast<GGUFValueType>(read_val<uint32_t>(f));
                 uint64_t count = read_val<uint64_t>(f);
                 if (count > GGUF_MAX_ARRAY) {
@@ -808,9 +930,15 @@ private:
                         + " exceeds limit " + std::to_string(GGUF_MAX_ARRAY)
                         + " (corrupt/hostile file?)");
                 }
+                // Cumulative element budget across all arrays in the file.
+                if (count > GGUF_MAX_ARRAY_TOTAL - array_elems_seen_) {
+                    throw std::runtime_error("GGUF: total metadata array elements exceed budget "
+                        + std::to_string(GGUF_MAX_ARRAY_TOTAL) + " (corrupt/hostile file?)");
+                }
+                array_elems_seen_ += count;
                 val.arr.reserve(static_cast<size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
-                    val.arr.push_back(read_value(f, elem_type));
+                    val.arr.push_back(read_value(f, elem_type, depth + 1));
                 }
                 break;
             }
@@ -822,10 +950,11 @@ private:
     }
 
     void parse_metadata(std::ifstream& f) {
+        array_elems_seen_ = 0;
         for (uint64_t i = 0; i < metadata_kv_count; ++i) {
             std::string key = read_string(f);
             GGUFValueType type = static_cast<GGUFValueType>(read_val<uint32_t>(f));
-            GGUFValue val = read_value(f, type);
+            GGUFValue val = read_value(f, type, /*depth=*/0);
             metadata[key] = std::move(val);
         }
     }
