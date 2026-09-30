@@ -219,13 +219,24 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
     #   3. TUDA 6×6 микроядро — последний fallback. ~30× медленнее, но не
     #      зависит от системных libs. Через `--no-eml --no-openblas`.
     #
-    # Auto-detection: пытаемся try_compile+try_run для EML, если runtime fail
+    # Auto-detection: EML-пробу собираем и ЗАПУСКАЕМ, если runtime fail
     # (несовместимая ISA) — switch на OpenBLAS. Если OpenBLAS нет — TUDA.
 
     option(PT_USE_EML_BLAS "Link EML BLAS (libeml_mt) — preferred on 8C2" ON)
     option(PT_USE_OPENBLAS "Link OpenBLAS (libopenblas) — fallback for E16C" ON)
 
     set(_PT_BLAS_PROVIDER "tuda")  # default: TUDA microkernel
+
+    # Нативная сборка = хост сам e2k (uname -m): только тогда пробу можно
+    # исполнить. CMAKE_CROSSCOMPILING для этого не годится — он TRUE всякий
+    # раз, когда задан CMAKE_SYSTEM_NAME (toolchain-файл, -DCMAKE_SYSTEM_NAME),
+    # в том числе на самом Эльбрусе: так на E16C/E2S проба EML не запускалась
+    # и выбирался OpenBLAS generic / TUDA.
+    if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(e2k|elbrus)")
+        set(_PT_E2K_NATIVE TRUE)
+    else()
+        set(_PT_E2K_NATIVE FALSE)
+    endif()
 
     # --- Try EML first (with runtime ELF compatibility check) ---
     if(PT_USE_EML_BLAS)
@@ -235,34 +246,47 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
         find_library(_PT_EML_LIB NAMES eml_mt eml
             HINTS /opt/mcst/eml/lib /opt/mcst/lib64 /usr/lib64 /usr/lib)
         if(_PT_EML_HDR AND _PT_EML_LIB)
-            # Runtime ELF compatibility check. CMake считает E2K на E2K-хосте
-            # cross-compile в редких случаях (некоторые distros). try_run там
-            # падает с 'try_run() invoked in cross-compiling mode'. Защита:
-            # 1) если CMAKE_CROSSCOMPILING — assume EML недоступен, OpenBLAS
-            # 2) override через -DPT_EML_RUNTIME_OK=ON если знаешь что работает
+            # Runtime ELF compatibility check: libeml*.so может быть помечен
+            # под несовместимую ISA/модель (E16C: elbrus-2c3) — тогда загрузчик
+            # не даст её загрузить. Override: -DPT_EML_RUNTIME_OK=ON.
             if(PT_EML_RUNTIME_OK)
                 set(_PT_BLAS_PROVIDER "eml")
                 add_compile_definitions(PT_USE_EML_BLAS)
                 message(STATUS "BLAS: EML — forced via -DPT_EML_RUNTIME_OK=ON")
-            elseif(CMAKE_CROSSCOMPILING)
-                message(STATUS "BLAS: cross-compile mode — skip EML runtime probe, "
-                               "trying OpenBLAS. Override: -DPT_EML_RUNTIME_OK=ON")
+            elseif(NOT _PT_E2K_NATIVE)
+                message(STATUS "BLAS: кросс-сборка (хост ${CMAKE_HOST_SYSTEM_PROCESSOR}) — "
+                               "runtime-пробу EML исполнить негде, EML не выбран. "
+                               "Если на целевой машине EML рабочий: -DPT_EML_RUNTIME_OK=ON")
                 set(PT_USE_EML_BLAS OFF)
             else()
-                try_run(_PT_EML_RUN_RESULT _PT_EML_COMPILE_RESULT
-                    ${CMAKE_BINARY_DIR}/_eml_probe
+                # try_compile + execute_process, а не try_run: try_run в режиме
+                # CMAKE_CROSSCOMPILING бинарь не исполняет, а итог запуска
+                # кэширует (старый фейл переживал переустановку EML).
+                set(_PT_EML_PROBE_DIR ${CMAKE_BINARY_DIR}/CMakeFiles/pt_eml_probe)
+                try_compile(_PT_EML_PROBE_BUILT ${_PT_EML_PROBE_DIR}
                     ${CMAKE_CURRENT_LIST_DIR}/cmake/eml_runtime_probe.cpp
                     LINK_LIBRARIES ${_PT_EML_LIB}
-                    COMPILE_OUTPUT_VARIABLE _PT_EML_CO
-                    RUN_OUTPUT_VARIABLE _PT_EML_RO)
-                if(_PT_EML_COMPILE_RESULT AND _PT_EML_RUN_RESULT EQUAL 0)
+                    OUTPUT_VARIABLE _PT_EML_PROBE_LOG
+                    COPY_FILE ${_PT_EML_PROBE_DIR}/eml_probe)
+                set(_PT_EML_PROBE_RC "не собралась")
+                if(_PT_EML_PROBE_BUILT)
+                    execute_process(COMMAND ${_PT_EML_PROBE_DIR}/eml_probe
+                        RESULT_VARIABLE _PT_EML_PROBE_RC
+                        OUTPUT_VARIABLE _PT_EML_PROBE_LOG
+                        ERROR_VARIABLE _PT_EML_PROBE_LOG
+                        TIMEOUT 60)
+                endif()
+                if(_PT_EML_PROBE_RC STREQUAL "0")
                     set(_PT_BLAS_PROVIDER "eml")
                     add_compile_definitions(PT_USE_EML_BLAS)
-                    message(STATUS "BLAS: EML — runtime probe OK")
+                    message(STATUS "BLAS: EML — runtime probe OK (${_PT_EML_LIB})")
                 else()
-                    message(WARNING "BLAS: EML lib найдена, runtime load FAIL "
-                                    "(ELF ISA mismatch на E16C v6 — libeml_mt помечен "
-                                    "elbrus-2c3). Switching to OpenBLAS.")
+                    string(SUBSTRING "${_PT_EML_PROBE_LOG}" 0 600 _PT_EML_PROBE_HEAD)
+                    message(WARNING "BLAS: EML ${_PT_EML_LIB} найдена, но runtime-проба "
+                                    "cmake/eml_runtime_probe.cpp не прошла "
+                                    "(rc=${_PT_EML_PROBE_RC}; на E16C v6 так бывает, "
+                                    "если libeml_mt помечен elbrus-2c3). Switching to "
+                                    "OpenBLAS. Вывод пробы: ${_PT_EML_PROBE_HEAD}")
                     set(PT_USE_EML_BLAS OFF)
                 endif()
             endif()
@@ -335,6 +359,27 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
             set(PT_USE_OPENBLAS OFF)
             message(STATUS "BLAS: OpenBLAS не найден — fallback TUDA 6x6 microkernel")
         endif()
+    endif()
+
+    # Итог выбора одной строкой (scripts/build-elbrus.sh показывает её после
+    # configure): провайдер, библиотека и режим сборки.
+    if(_PT_E2K_NATIVE)
+        set(_PT_BLAS_MODE "нативная сборка")
+    else()
+        set(_PT_BLAS_MODE "кросс-сборка, хост ${CMAKE_HOST_SYSTEM_PROCESSOR}")
+    endif()
+    if(_PT_BLAS_PROVIDER STREQUAL "eml")
+        message(STATUS "BLAS (e2k): EML — ${_PT_EML_LIB} (${_PT_BLAS_MODE})")
+    elseif(_PT_BLAS_PROVIDER STREQUAL "openblas")
+        if(_PT_OPENBLAS_CBLAS_H)
+            set(_PT_BLAS_HDR_NOTE "cblas.h: ${_PT_OPENBLAS_HDR}")
+        else()
+            set(_PT_BLAS_HDR_NOTE "объявления TudaCblas.h")
+        endif()
+        message(STATUS "BLAS (e2k): OpenBLAS — ${_PT_OPENBLAS_LIB}, ${_PT_BLAS_HDR_NOTE} (${_PT_BLAS_MODE})")
+    else()
+        message(STATUS "BLAS (e2k): TUDA 6×6 микроядро — ни EML, ни OpenBLAS не выбраны, "
+                       "причина в строках «BLAS:» выше (${_PT_BLAS_MODE})")
     endif()
 
     # NUMA support for multi-chip Elbrus (4-chip E8C2: 1840 GFLOPS with NUMA-aware GEMM)
@@ -773,8 +818,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
     pt_detect_e2k_intrinsics()
     pt_apply_e2k_intrinsic_defines(aten_cpu)
 
-    if(PT_USE_EML_BLAS)
-        target_link_libraries(aten_cpu PUBLIC eml_mt)
+    if(_PT_BLAS_PROVIDER STREQUAL "eml")
+        # Ровно та библиотека, что прошла runtime-пробу (не просто -leml_mt).
+        target_link_libraries(aten_cpu PUBLIC ${_PT_EML_LIB})
 
         # EML headers ищем явно — на Альт/новых сборках LCC не подтягивает
         # /opt/mcst/eml/include автоматически, и компиляция падает на
@@ -816,10 +862,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
         # На e2k сериальный TUDA-фолбэк = катастрофа производительности
         # (реальный случай 2026-07-23: тренировка PIR шла 14× медленнее из-за
         # закэшированной неудачной try_run пробы EML). Орём WARNING, не STATUS.
+        # Проба EML теперь запускается при каждом configure (без кэша итога).
         message(WARNING "BLAS provider: TUDA 6×6 микроядро — СЕРИАЛЬНЫЙ фолбэк, "
-                        "~10-25× медленнее EML на GEMM! Если EML установлен, но "
-                        "проба закэшировала старый фейл: "
-                        "cmake -U '_PT_EML*' -DPT_EML_RUNTIME_OK=ON . "
+                        "~10-25× медленнее EML на GEMM! Почему EML/OpenBLAS не "
+                        "выбраны — строки «BLAS:» выше. Если EML точно рабочий: "
+                        "-DPT_EML_RUNTIME_OK=ON. "
                         "После сборки проверь: ldd <бинарник> | grep eml_mt. "
                         "Подробно: docs/BUILD_ELBRUS.md.")
     endif()
@@ -1297,6 +1344,13 @@ if(PT_BUILD_TESTS)
                     -P ${CMAKE_SOURCE_DIR}/cmake/tests/e2k_blas_headers_selftest.cmake)
         set_tests_properties(e2k_blas_headers_selftest PROPERTIES
             SKIP_REGULAR_EXPRESSION "SKIP:")
+    endif()
+    # Самопроверка toolchain-файла Эльбруса (нативная/кросс-сборка, поиск
+    # компилятора) на подставных хостах и компиляторах; нужен POSIX sh.
+    if(UNIX)
+        add_test(NAME e2k_toolchain_selftest
+            COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}
+                    -P ${CMAKE_SOURCE_DIR}/cmake/tests/e2k_toolchain_selftest.cmake)
     endif()
 
     # Autograd Test executable
@@ -1806,8 +1860,14 @@ message(STATUS "  TUDA CPU Dispatch: ${PT_USE_TUDA}")
 message(STATUS "  AVX: ${PT_USE_AVX}")
 message(STATUS "  AVX2: ${PT_USE_AVX2}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
-    message(STATUS "  Elbrus LTO: ON")
-    message(STATUS "  EML BLAS: ON")
+    # Фактические значения, а не константы: раньше здесь всегда печаталось
+    # «EML BLAS: ON» и «Elbrus LTO: ON» — и при OpenBLAS/TUDA, и без LTO.
+    if(CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+        message(STATUS "  Elbrus LTO: ON")
+    else()
+        message(STATUS "  Elbrus LTO: OFF (-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON)")
+    endif()
+    message(STATUS "  BLAS provider (e2k): ${_PT_BLAS_PROVIDER}")
     if(NUMA_LIB)
         message(STATUS "  NUMA-aware GEMM: ON (${NUMA_LIB})")
     else()

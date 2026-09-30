@@ -346,7 +346,9 @@ if [ "$NEED_RECONFIGURE" = "1" ]; then
 
     echo
     echo "[cmake] Результат поиска зависимостей:"
-    grep -E "EML headers|libnuma found|EML BLAS|NUMA-aware|Found OpenMP|TUDA: " $BUILD_DIR/pt_cmake.log || true
+    # «BLAS (e2k): ...» — итог выбора провайдера (EML / OpenBLAS / TUDA) и
+    # режим (нативная/кросс-сборка); строки «BLAS: ...» — почему так.
+    grep -E "Elbrus toolchain|BLAS|EML headers|libnuma found|NUMA-aware|Found OpenMP|TUDA: " "$BUILD_DIR/pt_cmake.log" || true
     echo
 fi
 
