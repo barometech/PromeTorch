@@ -138,6 +138,9 @@ inline Int4Block quantize_int4(const Tensor& x, int64_t block_size = 64) {
         const int64_t i1 = std::min(i0 + block_size, n);
         float absmax = 0.f;
         for (int64_t i = i0; i < i1; ++i) {
+            // Inf/NaN have no INT4 code: absmax=inf gives scale=inf and the whole
+            // block decodes to NaN (and +inf to -inf). Refuse explicitly.
+            PT_CHECK_MSG(std::isfinite(xd[i]), "quantize_int4: non-finite input at index ", i);
             const float a = std::fabs(xd[i]);
             if (a > absmax) absmax = a;
         }
@@ -194,6 +197,9 @@ inline NF4Block quantize_nf4(const Tensor& x, int64_t block_size = 64) {
         const int64_t i1 = std::min(i0 + block_size, n);
         float absmax = 0.f;
         for (int64_t i = i0; i < i1; ++i) {
+            // See quantize_int4: non-finite values have no NF4 code (the block
+            // decoded to NaN and +inf came back as -inf).
+            PT_CHECK_MSG(std::isfinite(xd[i]), "quantize_nf4: non-finite input at index ", i);
             const float a = std::fabs(xd[i]);
             if (a > absmax) absmax = a;
         }
@@ -291,39 +297,78 @@ public:
 
     // Replace the quantized weight from a float tensor (e.g. after loading
     // a pretrained checkpoint and converting in-place).
+    //
+    // The packed nibbles and per-block scales live in persistent module buffers
+    // ("weight_packed" uint8, "weight_scales" float), so state_dict() /
+    // load_state_dict() carry the quantized weight. Previously they were plain
+    // members: a saved/restored Linear4bit silently came back with its random
+    // constructor-time weights.
     void load_weight(const Tensor& W_float) {
         PT_CHECK_MSG(W_float.dim() == 2 &&
                      W_float.size(0) == out_features_ &&
                      W_float.size(1) == in_features_,
                      "Linear4bit::load_weight shape mismatch");
+        const std::vector<uint8_t>* packed;
+        const std::vector<float>* scales;
+        Int4Block qi; NF4Block qn;
         if (scheme_ == Scheme::INT4) {
-            qw_int4_ = quantize_int4(W_float, block_size_);
-            has_int4_ = true; has_nf4_ = false;
+            qi = quantize_int4(W_float, block_size_);
+            packed = &qi.packed; scales = &qi.scales;
         } else {
-            qw_nf4_ = quantize_nf4(W_float, block_size_);
-            has_nf4_ = true; has_int4_ = false;
+            qn = quantize_nf4(W_float, block_size_);
+            packed = &qn.packed; scales = &qn.absmax;
         }
+        Tensor pk = at::empty({static_cast<int64_t>(packed->size())},
+                              TensorOptions().dtype(c10::ScalarType::Byte));
+        std::memcpy(pk.mutable_data_ptr<uint8_t>(), packed->data(), packed->size());
+        Tensor sc = at::empty({static_cast<int64_t>(scales->size())},
+                              TensorOptions().dtype(c10::ScalarType::Float));
+        std::memcpy(sc.mutable_data_ptr<float>(), scales->data(), scales->size() * sizeof(float));
+        set_buffer_("weight_packed", pk);
+        set_buffer_("weight_scales", sc);
     }
 
     Tensor dequantized_weight() const {
-        return scheme_ == Scheme::INT4 ? dequantize_int4(qw_int4_)
-                                       : dequantize_nf4(qw_nf4_);
+        const int64_t n = out_features_ * in_features_;
+        const int64_t nblocks = (n + block_size_ - 1) / block_size_;
+        const Tensor& pk = get_buffer_("weight_packed");
+        const Tensor& sc = get_buffer_("weight_scales");
+        PT_CHECK_MSG(pk.numel() == (n + 1) / 2 && sc.numel() == nblocks,
+                     "Linear4bit: packed weight buffers do not match [", out_features_, ", ",
+                     in_features_, "] with block_size ", block_size_);
+        std::vector<uint8_t> packed(pk.data_ptr<uint8_t>(), pk.data_ptr<uint8_t>() + pk.numel());
+        std::vector<float> scales(sc.data_ptr<float>(), sc.data_ptr<float>() + sc.numel());
+        if (scheme_ == Scheme::INT4) {
+            Int4Block q; q.packed = std::move(packed); q.scales = std::move(scales);
+            q.shape = {out_features_, in_features_}; q.block_size = block_size_; q.numel = n;
+            return dequantize_int4(q);
+        }
+        NF4Block q; q.packed = std::move(packed); q.absmax = std::move(scales);
+        q.shape = {out_features_, in_features_}; q.block_size = block_size_; q.numel = n;
+        return dequantize_nf4(q);
     }
 
+    // The dequantized weight is a constant (frozen, QLoRA-style), but the op
+    // sequence is autograd-aware so gradients reach the input (and thus any
+    // adapters upstream) and the registered bias Parameter — at::native::matmul
+    // plus a raw bias loop used to cut the graph for both.
     Tensor forward(const Tensor& input) override {
         Tensor W = dequantized_weight();                    // [out, in]
-        Tensor y = at::native::matmul(input, W.t()).contiguous();  // (*, out)
-        if (has_bias_) {
-            Tensor b = get_parameter("bias")->data();
-            const int64_t out = out_features_;
-            const int64_t rows = y.numel() / out;
-            float*       yd = y.mutable_data_ptr<float>();
-            const float* bd = b.data_ptr<float>();
-            for (int64_t r = 0; r < rows; ++r) {
-                for (int64_t c = 0; c < out; ++c) yd[r*out + c] += bd[c];
-            }
+        Tensor out;
+        if (input.dim() == 1) {
+            out = torch::autograd::mv_autograd(W, input);
+        } else {
+            const int64_t batch = input.numel() / in_features_;
+            Tensor x2 = torch::autograd::reshape_autograd(input, {batch, in_features_});
+            Tensor o2 = torch::autograd::mm_autograd(x2, W.t());
+            std::vector<int64_t> shape(input.sizes().begin(), input.sizes().end() - 1);
+            shape.push_back(out_features_);
+            out = torch::autograd::reshape_autograd(o2, shape);
         }
-        return y;
+        if (has_bias_) {
+            out = torch::autograd::add_autograd(out, get_parameter("bias")->data());
+        }
+        return out;
     }
 
     int64_t in_features()  const { return in_features_;  }
@@ -331,13 +376,20 @@ public:
     Scheme  scheme()       const { return scheme_;       }
 
 private:
+    void set_buffer_(const std::string& name, const Tensor& t) {
+        if (auto* b = get_buffer(name)) b->set_data(t);
+        else register_buffer(name, nn::Buffer(t));
+    }
+    const Tensor& get_buffer_(const std::string& name) const {
+        auto* self = const_cast<Linear4bit*>(this);
+        auto* b = self->get_buffer(name);
+        PT_CHECK_MSG(b && b->defined(), "Linear4bit: missing buffer ", name);
+        return b->data();
+    }
+
     int64_t in_features_, out_features_, block_size_;
     Scheme  scheme_;
     bool    has_bias_;
-    Int4Block qw_int4_;
-    NF4Block  qw_nf4_;
-    bool      has_int4_ = false;
-    bool      has_nf4_  = false;
 };
 
 // ============================================================================

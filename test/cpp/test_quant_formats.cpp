@@ -547,3 +547,90 @@ TEST(Quantization, PerChannelObserverRejectsChannelCountChange) {
     EXPECT_THROW(o.forward(at::ones({5, 3})), std::runtime_error);
 }
 
+TEST(Quant4, Int4AndNf4RoundTripAndRefuseNonFinite) {
+    const int n = 67;  // odd numel, partial last block
+    std::vector<float> v(n);
+    for (int i = 0; i < n; ++i) v[i] = static_cast<float>((i % 15) - 7) * 0.25f;
+    v[n - 1] = 1.75f;
+    auto q4 = tq::quantize_int4(from_vec(v, {n}), 64);
+    EXPECT_EQ(q4.packed.size(), 34u);
+    Tensor r = tq::dequantize_int4(q4);
+    for (int i = 0; i < n; ++i) EXPECT_EQ(r.data_ptr<float>()[i], v[i]) << i;
+    const float nf4_ref[16] = {-1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+                               -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+                               0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f,
+                               0.33791524171829224f, 0.44070982933044434f, 0.5626170039176941f,
+                               0.7229568362236023f, 1.0f};  // QLoRA / bitsandbytes NF4 codebook
+    for (int i = 0; i < 16; ++i) EXPECT_TRUE(same_bits(tq::nf4_levels()[i], nf4_ref[i])) << i;
+    const float inf = std::numeric_limits<float>::infinity();
+    EXPECT_THROW(tq::quantize_nf4(from_vec({1.0f, inf, -0.5f}, {3}), 64), std::runtime_error);
+    EXPECT_THROW(tq::quantize_int4(from_vec({1.0f, std::nanf(""), -0.5f}, {3}), 64), std::runtime_error);
+}
+
+// QLoRA base layer: weight frozen, but gradients must reach the input (adapters
+// upstream) and the registered bias Parameter; packed weights must survive state_dict.
+TEST(Quant4, Linear4bitGradientsAndStateDict) {
+    tq::Linear4bit l4(4, 3, 64, tq::Linear4bit::Scheme::INT4, true);
+    Tensor x = at::tensor({0.5f, -1.0f, 2.0f, 0.25f, 1.5f, 0.0f, -0.75f, 1.0f}).reshape({2, 4}).set_requires_grad(true);
+    Tensor y = l4.forward(x);
+    torch::autograd::tensor_backward(torch::autograd::sum_autograd(y));
+    Tensor gx = grad_of(x), gb = grad_of(l4.get_parameter("bias")->data());
+    ASSERT_TRUE(gx.defined());
+    ASSERT_TRUE(gb.defined());
+    Tensor Wd = l4.dequantized_weight();
+    for (int r = 0; r < 2; ++r)
+        for (int k = 0; k < 4; ++k) {
+            float e = 0; for (int o = 0; o < 3; ++o) e += Wd.data_ptr<float>()[o * 4 + k];
+            EXPECT_NEAR(gx.data_ptr<float>()[r * 4 + k], e, 1e-5f);
+        }
+    for (int o = 0; o < 3; ++o) EXPECT_EQ(gb.data_ptr<float>()[o], 2.0f);
+
+    tq::Linear4bit other(4, 3, 64, tq::Linear4bit::Scheme::INT4, true);
+    other.load_state_dict(l4.state_dict(), /*strict=*/true);
+    Tensor xa = at::tensor({0.5f, -1.0f, 2.0f, 0.25f}).reshape({1, 4});
+    Tensor ya = l4.forward(xa), yb = other.forward(xa);
+    for (int o = 0; o < 3; ++o) EXPECT_EQ(ya.data_ptr<float>()[o], yb.data_ptr<float>()[o]);
+}
+
+// Forward used fq(W) but the backward node saw the restored float W (memcpy swap).
+TEST(Qat, QuantizedLinearInputGradientUsesFakeQuantizedWeight) {
+    auto lin = std::make_shared<torch::nn::Linear>(4, 3);
+    const std::vector<float> W = {0.123f, -0.456f, 0.789f, -0.1011f, 0.3141f, 0.2718f,
+                                  -0.1618f, 0.5772f, -0.6931f, 0.4142f, 0.7071f, -0.3333f};
+    std::memcpy(lin->get_parameter("weight")->data().mutable_data_ptr<float>(), W.data(), 48);
+    auto ql = tq::QuantizedLinear::from_linear(lin);
+    ql->train();
+    Tensor x = at::tensor({0.1f, -0.2f, 0.3f, 0.05f}).reshape({1, 4}).set_requires_grad(true);
+    Tensor y = ql->forward(x);
+    torch::autograd::tensor_backward(torch::autograd::sum_autograd(y));
+    Tensor gx = grad_of(x);
+    ASSERT_TRUE(gx.defined());
+    Tensor Wq = tq::fake_quantize_qdq(from_vec(W, {3, 4}), ql->weight_fq()->scale(), 0, -128, 127);
+    for (int k = 0; k < 4; ++k) {
+        float e = 0; for (int o = 0; o < 3; ++o) e += Wq.data_ptr<float>()[o * 4 + k];
+        EXPECT_NEAR(gx.data_ptr<float>()[k], e, 1e-6f) << k;
+    }
+    // parameter itself stays the float master copy
+    for (int i = 0; i < 12; ++i) EXPECT_EQ(ql->linear()->get_parameter("weight")->data().data_ptr<float>()[i], W[i]);
+}
+
+TEST(QuantizedModules, StateDictCarriesQuantizedWeights) {
+    torch::nn::QuantizedLinear a(4, 3, true), b(4, 3, true);
+    Tensor W = from_vec({-1.0f, -0.5f, 0.5f, 1.0f, -2.0f, 0.0f, 1.0f, 3.0f, 0.1f, -0.1f, 0.2f, -0.2f}, {3, 4});
+    a.from_float(W, from_vec({0.1f, 0.2f, 0.3f}, {3}), 0.02, 128);
+    b.load_state_dict(a.state_dict(), /*strict=*/true);
+    Tensor x = at::tensor({0.5f, -1.0f, 2.0f, 0.25f}).reshape({1, 4});
+    Tensor ya = a.forward(x), yb = b.forward(x);
+    for (int o = 0; o < 3; ++o) EXPECT_EQ(ya.data_ptr<float>()[o], yb.data_ptr<float>()[o]);
+    EXPECT_DOUBLE_EQ(b.scale(), 0.02);
+    EXPECT_EQ(b.zero_point(), 128);
+
+    torch::nn::QuantizedConv2d c(2, 2, {3, 3}), d(2, 2, {3, 3});
+    Tensor Wc = at::empty({2, 2, 3, 3});
+    for (int i = 0; i < 36; ++i) Wc.mutable_data_ptr<float>()[i] = 0.05f * static_cast<float>(i % 9) - 0.2f;
+    c.from_float(Wc, from_vec({0.01f, -0.02f}, {2}), 0.005, 100);
+    d.load_state_dict(c.state_dict(), /*strict=*/true);
+    Tensor xi = at::ones({1, 2, 4, 4});
+    Tensor yc = c.forward(xi), yd = d.forward(xi);
+    for (int64_t i = 0; i < yc.numel(); ++i) EXPECT_EQ(yc.data_ptr<float>()[i], yd.data_ptr<float>()[i]);
+}

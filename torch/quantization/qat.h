@@ -227,24 +227,20 @@ public:
         // 1) Fake-quantize activations.
         Tensor x_q = input_fq_->forward(input);
 
-        // 2) Fake-quantize the weight.  We update statistics on the live
-        //    weight tensor, then forward through the underlying Linear with
-        //    the dequantized weight by temporarily swapping it in.  The
-        //    original is restored immediately so the optimizer always sees
-        //    the unmodified parameter (gradients accumulate on it normally).
-        Tensor& W      = linear_->get_parameter("weight")->data();
-        Tensor  W_orig = W.clone();
-        if (this->is_training()) weight_fq_->observe(W_orig);
-        Tensor W_q = fake_quantize_qdq(W_orig,
+        // 2) Fake-quantize the weight as an autograd node (FakeQuantizeFn:
+        //    forward = Q->DQ, backward = identity into the float parameter).
+        //    The previous version memcpy'd W_q into the parameter storage for
+        //    linear_->forward() and restored it right after, so the backward
+        //    node saw the restored float W: dL/dx was computed with W, not the
+        //    fq(W) the forward used. The parameter itself is never modified.
+        const Tensor& W = linear_->get_parameter("weight")->data();
+        if (this->is_training()) weight_fq_->observe(W);
+        Tensor W_q = fake_quantize_ste(W,
                                        weight_fq_->scale(),
                                        weight_fq_->zero_point(),
                                        weight_fq_->quant_min(),
                                        weight_fq_->quant_max());
-        std::memcpy(W.mutable_data_ptr<float>(), W_q.data_ptr<float>(),
-                    W.numel() * sizeof(float));
-        Tensor y = linear_->forward(x_q);
-        std::memcpy(W.mutable_data_ptr<float>(), W_orig.data_ptr<float>(),
-                    W.numel() * sizeof(float));
+        Tensor y = linear_fq_weight(x_q, W_q);
 
         // 3) Fake-quantize outputs (STE).
         return output_fq_->forward(y);
@@ -256,6 +252,26 @@ public:
     std::shared_ptr<FakeQuantize> output_fq() const { return output_fq_; }
 
 private:
+    // y = x @ W_q^T + b with autograd (same op sequence as nn::Linear's
+    // generic autograd path), W_q being the fake-quantized weight node.
+    Tensor linear_fq_weight(const Tensor& x, const Tensor& W_q) {
+        Tensor out;
+        if (x.dim() == 1) {
+            out = torch::autograd::mv_autograd(W_q, x);
+        } else {
+            const int64_t batch = x.numel() / in_features_;
+            Tensor x2 = torch::autograd::reshape_autograd(x, {batch, in_features_});
+            Tensor o2 = torch::autograd::mm_autograd(x2, torch::autograd::t_autograd(W_q));
+            std::vector<int64_t> shape(x.sizes().begin(), x.sizes().end() - 1);
+            shape.push_back(out_features_);
+            out = torch::autograd::reshape_autograd(o2, shape);
+        }
+        if (has_bias_) {
+            out = torch::autograd::add_autograd(out, linear_->get_parameter("bias")->data());
+        }
+        return out;
+    }
+
     int64_t in_features_, out_features_;
     bool    has_bias_;
     std::shared_ptr<nn::Linear>   linear_;
