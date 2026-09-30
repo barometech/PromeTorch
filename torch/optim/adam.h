@@ -380,9 +380,24 @@ public:
                         state->exp_avg_sq = at::to_cuda(exp_avg_sq_cpu);
                     }
 #endif
+                    // AMSGrad: normalize by the running maximum of the second moment
+                    // (torch.optim.AdamW(amsgrad=True)); without it the flag was ignored.
+                    Tensor second_moment = exp_avg_sq_cpu;
+                    if (amsgrad) {
+                        Tensor max_cpu = state->max_exp_avg_sq;
+#ifdef PT_USE_CUDA
+                        if (is_cuda) max_cpu = at::to_cpu(state->max_exp_avg_sq);
+#endif
+                        max_cpu = at::maximum(max_cpu, exp_avg_sq_cpu);
+                        state->max_exp_avg_sq = max_cpu;
+#ifdef PT_USE_CUDA
+                        if (is_cuda) state->max_exp_avg_sq = at::to_cuda(max_cpu);
+#endif
+                        second_moment = max_cpu;
+                    }
                     double bc1 = 1.0 - std::pow(beta1, state->step);
                     double bc2 = 1.0 - std::pow(beta2, state->step);
-                    Tensor denom = exp_avg_sq_cpu.sqrt().div(at::Scalar(std::sqrt(bc2)));
+                    Tensor denom = second_moment.sqrt().div(at::Scalar(std::sqrt(bc2)));
                     denom.add_(at::Scalar(eps));
                     double step_size = lr / bc1;
                     Tensor param_cpu = param->data();

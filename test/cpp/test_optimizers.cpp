@@ -1487,3 +1487,30 @@ TEST(OptimizersA06, SGDMomentumFirstStepMatchesAlgorithm) {
         }
     }
 }
+
+// AdamW(amsgrad=true) must normalize by max(v_1..v_t) (torch.optim.AdamW semantics).
+// Baseline routed amsgrad to a per-parameter path that ignored the flag entirely
+// (max_exp_avg_sq stayed 0, update identical to plain AdamW). Gradients shrink after
+// step 1 so that max(v) != v.
+TEST(OptimizersA06, AdamWAmsgradUsesMaxSecondMoment) {
+    const auto init = a06::det_vals(45, 31);
+    nn::Parameter p(a06::make_vec(init));
+    AdamWOptions o(0.05);
+    o.weight_decay = 0.1;
+    o.amsgrad = true;
+    AdamW opt(std::vector<nn::Parameter*>{&p}, o);
+    a06::AdamRef ref(init);
+    for (int s = 0; s < 6; ++s) {
+        auto g = a06::det_vals(45, 400 + static_cast<uint32_t>(s));
+        const float scale = s == 0 ? 2.0f : 0.1f;
+        for (auto& x : g) x *= scale;
+        p.set_grad(a06::make_vec(g));
+        opt.step();
+        ref.step(g, 0.05, 0.9, 0.999, 1e-8, 0.1, /*decoupled=*/true, /*amsgrad=*/true);
+        a06::expect_close(a06::to_vec(p.data()), ref.w, "AdamW amsgrad step " + std::to_string(s + 1));
+        auto* st = opt.get_state<AdamParamState>(&p);
+        ASSERT_NE(st, nullptr);
+        ASSERT_TRUE(st->max_exp_avg_sq.defined());
+        a06::expect_close(a06::to_vec(st->max_exp_avg_sq), ref.vmax, "max_exp_avg_sq");
+    }
+}
