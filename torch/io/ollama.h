@@ -137,6 +137,29 @@ inline std::string find_model_digest(const std::string& manifest_json) {
 // Supports formats: "gemma3:4b", "qwen3:4b", "gemma3" (defaults to "latest")
 // ============================================================================
 
+// Reject model-name / tag components that could escape the manifests directory.
+// The name and tag are interpolated straight into a filesystem path, so a value
+// like "../../../../etc/passwd" would read arbitrary files as a "manifest"
+// (audit A11: Ollama manifest path traversal). Allow only the characters Ollama
+// itself uses for names and tags.
+inline bool is_safe_ollama_component(const std::string& s) {
+    if (s.empty()) return false;
+    if (s == "." || s == "..") return false;
+    if (s.front() == '/') return false;                 // no absolute paths
+    if (s.find("..") != std::string::npos) return false; // no parent traversal
+    if (s.find('\\') != std::string::npos) return false; // no Windows separators
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7f) return false;        // no control chars / NUL
+        // Ollama names may be namespaced with '/', so allow it, plus the usual
+        // name characters. Everything else (":", "*", "?", etc.) is rejected.
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-' || c == '/';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 inline std::string resolve_model(const std::string& model_name) {
     // Parse name:tag
     std::string name = model_name;
@@ -145,6 +168,10 @@ inline std::string resolve_model(const std::string& model_name) {
     if (colon != std::string::npos) {
         name = model_name.substr(0, colon);
         tag = model_name.substr(colon + 1);
+    }
+    if (!is_safe_ollama_component(name) || !is_safe_ollama_component(tag)) {
+        throw std::runtime_error(
+            "Ollama: unsafe model name/tag (path traversal or illegal chars): " + model_name);
     }
 
     std::string ollama_home = get_ollama_home();

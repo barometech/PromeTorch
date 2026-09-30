@@ -201,7 +201,10 @@ public:
         if (it == by_name_.end()) return nullptr;
         const PT8TensorRecord* r = it->second;
         if (!mmap_.is_open()) return nullptr;
-        if (r->data_offset + r->data_size > mmap_.size()) return nullptr;
+        // Overflow-safe span check: data_offset + data_size can wrap uint64 for a
+        // hostile .pt8 and pass a naive `sum > size` test (audit A11 R14/R16).
+        uint64_t sz = mmap_.size();
+        if (r->data_offset > sz || r->data_size > sz - r->data_offset) return nullptr;
         return static_cast<const uint8_t*>(mmap_.data()) + r->data_offset;
     }
 
