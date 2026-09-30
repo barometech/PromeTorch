@@ -6,6 +6,7 @@
 #include <vector>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <string>
 #include <sstream>
@@ -243,11 +244,19 @@ class Optimizer {
 public:
     Optimizer() = default;
 
+    // Every parameter is updated at most once per step(): a parameter listed
+    // twice inside one group is kept once, a parameter present in two groups is
+    // rejected (conflicting hyperparameters; torch.optim raises ValueError too).
+    // Two Parameter handles wrapping the same tensor count as the same parameter.
     explicit Optimizer(std::vector<Parameter*> params, double lr = 0.01)
-        : param_groups_{ParamGroup(std::move(params), lr)} {}
+        : param_groups_{ParamGroup(std::move(params), lr)} {
+        validate_param_groups();
+    }
 
     explicit Optimizer(std::vector<ParamGroup> param_groups)
-        : param_groups_(std::move(param_groups)) {}
+        : param_groups_(std::move(param_groups)) {
+        validate_param_groups();
+    }
 
     virtual ~Optimizer() = default;
 
@@ -280,6 +289,16 @@ public:
     // ========================================================================
 
     void add_param_group(ParamGroup group) {
+        dedup_group(group);
+        for (auto* p : group.params) {
+            const void* key = param_key(p);
+            for (const auto& existing : param_groups_) {
+                for (auto* q : existing.params) {
+                    PT_CHECK_MSG(param_key(q) != key,
+                                 "add_param_group: a parameter already belongs to another parameter group");
+                }
+            }
+        }
         param_groups_.push_back(std::move(group));
     }
 
@@ -420,6 +439,39 @@ protected:
 
     std::vector<ParamGroup> param_groups_;
     std::unordered_map<Parameter*, std::unique_ptr<OptimizerParamState>> state_;
+
+private:
+    // Identity of a trainable tensor: Parameter handles that wrap the same
+    // TensorImpl (tied weights) share storage and gradient, so they are one
+    // parameter for the optimizer.
+    static const void* param_key(const Parameter* p) {
+        if (p != nullptr && p->defined()) {
+            return static_cast<const void*>(p->data().unsafeGetTensorImpl());
+        }
+        return static_cast<const void*>(p);
+    }
+
+    // Keep the first occurrence of every parameter of a group.
+    static void dedup_group(ParamGroup& group) {
+        std::unordered_set<const void*> seen;
+        std::vector<Parameter*> kept;
+        kept.reserve(group.params.size());
+        for (auto* p : group.params) {
+            if (seen.insert(param_key(p)).second) kept.push_back(p);
+        }
+        group.params.swap(kept);
+    }
+
+    void validate_param_groups() {
+        std::unordered_set<const void*> all;
+        for (auto& group : param_groups_) {
+            dedup_group(group);
+            for (auto* p : group.params) {
+                PT_CHECK_MSG(all.insert(param_key(p)).second,
+                             "optimizer: a parameter appears in more than one parameter group");
+            }
+        }
+    }
 };
 
 } // namespace optim

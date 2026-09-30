@@ -1781,3 +1781,51 @@ TEST(OptimizersA06, ResumeMatchesContinuousRun) {
     }
     std::remove(path.c_str());
 }
+
+// Each parameter must be updated exactly once per step(). Baseline: a parameter listed
+// twice in a group, or two Parameter handles of one tensor (tied weights), were updated
+// twice per step (SGD lr 0.1, grad 1: 1.0 -> 0.8 instead of 0.9); a parameter present in
+// two groups was updated twice with both groups' hyperparameters.
+TEST(OptimizersA06, DuplicateParametersUpdatedOnce) {
+    {   // same handle twice in one group
+        nn::Parameter p(a06::make_vec({1.0f}));
+        SGD opt(std::vector<nn::Parameter*>{&p, &p}, SGDOptions(0.1));
+        p.set_grad(a06::make_vec({1.0f}));
+        opt.step();
+        EXPECT_FLOAT_EQ(a06::to_vec(p.data())[0], 0.9f);
+    }
+    {   // two handles of one tensor (tied weights)
+        Tensor shared = a06::make_vec({1.0f});
+        nn::Parameter a(shared), b(shared);
+        SGD opt(std::vector<nn::Parameter*>{&a, &b}, SGDOptions(0.1));
+        a.set_grad(a06::make_vec({1.0f}));
+        opt.step();
+        EXPECT_FLOAT_EQ(a06::to_vec(a.data())[0], 0.9f);
+    }
+    {   // Adam: duplicate handle behaves exactly like a single occurrence
+        nn::Parameter p1(a06::make_vec({0.5f, -0.25f})), p2(a06::make_vec({0.5f, -0.25f}));
+        Adam dup(std::vector<nn::Parameter*>{&p1, &p1}, AdamOptions(0.1));
+        Adam one(std::vector<nn::Parameter*>{&p2}, AdamOptions(0.1));
+        for (int s = 0; s < 3; ++s) {
+            p1.set_grad(a06::make_vec({0.3f, -0.7f}));
+            p2.set_grad(a06::make_vec({0.3f, -0.7f}));
+            dup.step();
+            one.step();
+        }
+        EXPECT_EQ(a06::to_vec(p1.data()), a06::to_vec(p2.data()));
+        ASSERT_NE(dup.get_state<AdamParamState>(&p1), nullptr);
+        EXPECT_EQ(dup.get_state<AdamParamState>(&p1)->step, 3);
+    }
+    {   // one parameter in two groups: rejected (constructor and add_param_group)
+        nn::Parameter p(a06::make_vec({1.0f})), q(a06::make_vec({2.0f}));
+        std::vector<ParamGroup> groups;
+        groups.emplace_back(std::vector<nn::Parameter*>{&p}, 0.1);
+        groups.emplace_back(std::vector<nn::Parameter*>{&p, &q}, 0.01);
+        EXPECT_THROW(Adam opt(groups, AdamOptions(0.1)), std::exception);
+        Adam opt(std::vector<nn::Parameter*>{&p}, AdamOptions(0.1));
+        EXPECT_THROW(opt.add_param_group(ParamGroup(std::vector<nn::Parameter*>{&q, &p}, 0.01)), std::exception);
+        EXPECT_EQ(opt.param_groups().size(), 1u);
+        opt.add_param_group(ParamGroup(std::vector<nn::Parameter*>{&q}, 0.01));
+        EXPECT_EQ(opt.param_groups().size(), 2u);
+    }
+}
