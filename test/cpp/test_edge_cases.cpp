@@ -266,3 +266,123 @@ TEST(EdgeCases, ArangeNegativeStep) {
     EXPECT_NEAR(t.data_ptr<float>()[0], 5.0f, 1e-5);
     EXPECT_NEAR(t.data_ptr<float>()[4], 1.0f, 1e-5);
 }
+
+// ============================================================================
+// A02 audit — tensor/storage/dtype/strides memory-safety regressions.
+// Each of these FAILS on the base SHA 1fe1c4a (silent wrong value, or a missing
+// guard that lets an out-of-range read/write proceed) and PASSES after the A02 fixes.
+// ============================================================================
+
+// Read element [i0,i1,...] of a tensor through its own strides (independent reference).
+static double a02_at(const at::Tensor& t, std::vector<int64_t> idx) {
+    int64_t off = 0;
+    for (size_t d = 0; d < idx.size(); ++d) off += idx[d] * t.stride((int64_t)d);
+    const char* base = static_cast<const char*>(t.data_ptr());
+    if (t.dtype() == c10::ScalarType::Double) return reinterpret_cast<const double*>(base)[off];
+    return reinterpret_cast<const float*>(base)[off];
+}
+
+// R07 sibling on CPU: to(dtype) must honour source strides (was a linear read).
+TEST(A02MemSafety, ToDtypeHonoursStrides) {
+    Tensor m = at::zeros({2, 3}, TensorOptions().dtype(c10::ScalarType::Float));
+    for (int i = 0; i < 6; ++i) m.mutable_data_ptr<float>()[i] = (float)i;   // 0..5 row-major
+    Tensor mt = at::native::transpose(m, 0, 1);          // logical [3,2], strides [1,3]
+    Tensor md = mt.to(c10::ScalarType::Double);
+    // md[0,1] must equal mt[0,1] == m[1,0] == 3
+    EXPECT_DOUBLE_EQ(a02_at(md, {0, 1}), 3.0);
+    EXPECT_DOUBLE_EQ(a02_at(md, {2, 1}), 5.0);
+}
+
+// trusted_ must not survive a layout change to channels-last, else the elementwise fast
+// path reads the buffer linearly and ignores the NHWC strides.
+TEST(A02MemSafety, TrustedClearedOnChannelsLast) {
+    Tensor x = at::zeros({1, 2, 2, 2}, TensorOptions().dtype(c10::ScalarType::Float));
+    for (int i = 0; i < 8; ++i) x.mutable_data_ptr<float>()[i] = (float)i;
+    Tensor xcl = at::native::contiguous(x, c10::MemoryFormat::ChannelsLast);
+    EXPECT_FALSE(xcl.is_trusted());                       // trusted must be dropped
+    Tensor z = at::zeros({1, 2, 2, 2}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor sum = at::native::add(xcl, z);                 // must equal xcl logically
+    EXPECT_FLOAT_EQ((float)a02_at(sum, {0, 1, 0, 0}), (float)a02_at(xcl, {0, 1, 0, 0}));
+}
+
+// where() with mixed dtypes must promote (previously read the narrower buffer as the wider
+// type: heap-buffer-overflow + garbage).
+TEST(A02MemSafety, WhereMixedDtypePromotes) {
+    Tensor a = at::zeros({8}, TensorOptions().dtype(c10::ScalarType::Float));
+    for (int i = 0; i < 8; ++i) a.mutable_data_ptr<float>()[i] = (float)(i + 1);   // 1..8
+    Tensor b = at::zeros({8}, TensorOptions().dtype(c10::ScalarType::Double));
+    Tensor c = at::empty({8}, TensorOptions().dtype(c10::ScalarType::Bool));
+    for (int i = 0; i < 8; ++i) c.mutable_data_ptr<bool>()[i] = true;
+    Tensor r = at::native::where(c, a, b);
+    EXPECT_EQ(r.dtype(), c10::ScalarType::Double);
+    EXPECT_DOUBLE_EQ(r.data_ptr<double>()[0], 1.0);
+    EXPECT_DOUBLE_EQ(r.data_ptr<double>()[7], 8.0);
+}
+
+// Missing operand-size validation → out-of-range read/write. After the fix these throw.
+TEST(A02MemSafety, ScatterRejectsOversizedIndex) {
+    Tensor self = at::zeros({2, 2}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor index = at::zeros({5, 2}, TensorOptions().dtype(c10::ScalarType::Long)); // dim0 5>2
+    Tensor src = at::ones({5, 2}, TensorOptions().dtype(c10::ScalarType::Float));
+    EXPECT_ANY_THROW(at::native::scatter_(self, 1, index, src));  // OOB write on base
+}
+
+TEST(A02MemSafety, ScatterRejectsSmallSrc) {
+    Tensor self = at::zeros({10}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor index = at::zeros({8}, TensorOptions().dtype(c10::ScalarType::Long));
+    Tensor src = at::zeros({2}, TensorOptions().dtype(c10::ScalarType::Float));
+    EXPECT_ANY_THROW(at::native::scatter_(self, 0, index, src));  // OOB read of src on base
+}
+
+TEST(A02MemSafety, GatherRejectsOversizedIndex) {
+    Tensor self = at::zeros({2, 2}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor index = at::zeros({5, 1}, TensorOptions().dtype(c10::ScalarType::Long)); // dim0 5>2
+    EXPECT_ANY_THROW(at::native::gather(self, 1, index));         // OOB read on base
+}
+
+TEST(A02MemSafety, MaskedSelectRejectsShapeMismatch) {
+    Tensor self = at::zeros({4}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor mask = at::empty({64}, TensorOptions().dtype(c10::ScalarType::Bool));
+    for (int i = 0; i < 64; ++i) mask.mutable_data_ptr<bool>()[i] = true;
+    EXPECT_ANY_THROW(at::native::masked_select(self, mask));      // OOB read of self on base
+}
+
+TEST(A02MemSafety, BooleanIndexPutRejectsSmallValues) {
+    Tensor self = at::zeros({64}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor mask = at::empty({64}, TensorOptions().dtype(c10::ScalarType::Bool));
+    for (int i = 0; i < 64; ++i) mask.mutable_data_ptr<bool>()[i] = true;
+    Tensor values = at::zeros({2}, TensorOptions().dtype(c10::ScalarType::Float));
+    EXPECT_ANY_THROW(at::native::boolean_index_put_(self, mask, values));  // OOB read on base
+}
+
+TEST(A02MemSafety, IndexPutRejectsSmallValues) {
+    Tensor self = at::zeros({1000, 64}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor index = at::zeros({1000}, TensorOptions().dtype(c10::ScalarType::Long));
+    Tensor values = at::ones({1}, TensorOptions().dtype(c10::ScalarType::Float));
+    EXPECT_ANY_THROW(at::native::index_put_(self, 0, index, values));  // OOB read on base
+}
+
+// mm/mv trusted fast path (the normal Float path) must validate shape.
+TEST(A02MemSafety, MmRejectsInnerDimMismatch) {
+    Tensor a = at::randn({2, 5});
+    Tensor b = at::randn({3, 4});                          // 5 != 3
+    EXPECT_ANY_THROW(at::native::mm(a, b));               // OOB read of B on base
+}
+
+TEST(A02MemSafety, MvRejectsLengthMismatch) {
+    Tensor a = at::randn({4, 8});
+    Tensor x = at::randn({3});                             // 8 != 3
+    EXPECT_ANY_THROW(at::native::mv(a, x));               // OOB read of x on base
+}
+
+TEST(A02MemSafety, MmRejectsDtypeMismatch) {
+    Tensor a = at::ones({2, 3}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor b = at::ones({3, 2}, TensorOptions().dtype(c10::ScalarType::Double));
+    EXPECT_ANY_THROW(at::native::mm(a, b));               // reads Float as double on base
+}
+
+TEST(A02MemSafety, CatRejectsMixedDtype) {
+    Tensor a = at::ones({4}, TensorOptions().dtype(c10::ScalarType::Float));
+    Tensor b = at::ones({4}, TensorOptions().dtype(c10::ScalarType::Double));
+    EXPECT_ANY_THROW(at::native::cat({a, b}, 0));         // OOB memcpy write on base
+}
