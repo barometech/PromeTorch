@@ -12,6 +12,7 @@
 #include <sstream>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace torch {
 namespace optim {
@@ -30,11 +31,14 @@ using nn::Parameter;
 //   - `lr` is always concrete and is honored as-is by every optimizer,
 //     including lr = 0 (the group is frozen). The single-vector optimizer
 //     constructors copy options.lr into their default group.
-//   - `weight_decay`, `momentum`, `betas`, `eps`, `amsgrad` default to
-//     "inherit" sentinels (NaN for doubles, -1 for amsgrad) — when the
-//     optimizer sees a sentinel it falls back to its own options_. Any
-//     explicit value, including 0.0 (e.g. the usual "no weight decay for
+//   - `weight_decay`, `momentum`, `betas`, `eps` are std::optional: an empty
+//     optional (the default, or after reset()) means "inherit" — the optimizer
+//     falls back to its own options_. `amsgrad` is a tri-state (-1 = inherit).
+//     Any assigned value, including 0.0 (e.g. the usual "no weight decay for
 //     biases / norms" group), is honored as given.
+//   - "Not set" is never encoded as NaN: under -ffinite-math-only /
+//     -ffast-math (every TU on E2K is compiled with LCC -ffast, see
+//     CMakeLists.txt) a compiler may fold std::isnan() to false.
 //
 // Usage:
 //   std::vector<ParamGroup> groups;
@@ -53,13 +57,12 @@ struct ParamGroup {
     double lr = 0.01;
 
     // Per-group overrides for optimizer hyperparameters.
-    // NaN means "inherit from optimizer's default options"; explicit values,
-    // including 0.0, are honored.
-    double weight_decay = std::numeric_limits<double>::quiet_NaN();
-    double momentum = std::numeric_limits<double>::quiet_NaN();
-    double betas[2] = {std::numeric_limits<double>::quiet_NaN(),
-                       std::numeric_limits<double>::quiet_NaN()};
-    double eps = std::numeric_limits<double>::quiet_NaN();
+    // Empty = "inherit from optimizer's default options"; any assigned value,
+    // including 0.0, is honored.
+    std::optional<double> weight_decay;
+    std::optional<double> momentum;
+    std::optional<double> betas[2];
+    std::optional<double> eps;
 
     // Tri-state: -1 = inherit, 0 = false, 1 = true.
     int8_t amsgrad = -1;
@@ -75,25 +78,26 @@ struct ParamGroup {
     ParamGroup(std::vector<Parameter*> params_, double lr_, std::string name_)
         : params(std::move(params_)), lr(lr_), name(std::move(name_)) {}
 
-    // Helpers for resolving "inherit" sentinels against an optimizer default.
-    static inline bool is_set(double v) { return !std::isnan(v); }
-    inline double resolve_lr(double fallback) const {
-        return is_set(lr) ? lr : fallback;
+    // Helpers for resolving "inherit" (empty) overrides against an optimizer default.
+    static inline bool is_set(const std::optional<double>& v) { return v.has_value(); }
+    // lr is always concrete; the fallback is accepted for symmetry with the others.
+    inline double resolve_lr(double /*fallback*/) const {
+        return lr;
     }
     inline double resolve_weight_decay(double fallback) const {
-        return is_set(weight_decay) ? weight_decay : fallback;
+        return weight_decay.value_or(fallback);
     }
     inline double resolve_momentum(double fallback) const {
-        return is_set(momentum) ? momentum : fallback;
+        return momentum.value_or(fallback);
     }
     inline double resolve_beta1(double fallback) const {
-        return is_set(betas[0]) ? betas[0] : fallback;
+        return betas[0].value_or(fallback);
     }
     inline double resolve_beta2(double fallback) const {
-        return is_set(betas[1]) ? betas[1] : fallback;
+        return betas[1].value_or(fallback);
     }
     inline double resolve_eps(double fallback) const {
-        return is_set(eps) ? eps : fallback;
+        return eps.value_or(fallback);
     }
     inline bool resolve_amsgrad(bool fallback) const {
         return amsgrad < 0 ? fallback : (amsgrad != 0);
