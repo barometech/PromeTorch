@@ -89,15 +89,18 @@ struct CustomFunctionNode : public Node {
     FunctionCtx ctx_;
     BackwardFn backward_fn_;
     std::string name_;
+    // Number of forward outputs == number of grad_outputs handed to backward
+    // (slots of outputs that received no gradient are undefined tensors).
+    size_t num_forward_outputs_ = 1;
 
     CustomFunctionNode(BackwardFn backward_fn, const std::string& name = "CustomFunction")
         : backward_fn_(std::move(backward_fn)), name_(name) {}
 
     variable_list apply(variable_list&& grads) override {
-        auto result = backward_fn_(ctx_, std::move(grads));
-        // Release saved tensors after backward
-        ctx_.release();
-        return result;
+        // Saved state is released by the engine (release()) after a
+        // retain_graph=false backward; releasing it here broke retain_graph=true.
+        if (grads.size() < num_forward_outputs_) grads.resize(num_forward_outputs_);
+        return backward_fn_(ctx_, std::move(grads));
     }
 
     void release_saved_tensors() override {
@@ -105,6 +108,11 @@ struct CustomFunctionNode : public Node {
     }
 
     std::string name() const override { return name_ + "Backward"; }
+
+    // Like torch.autograd.Function: the user's backward runs with grad mode on
+    // under create_graph and is trusted to be differentiable (write it with
+    // *_autograd ops if double backward is needed).
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -161,10 +169,15 @@ struct Function {
         // Run forward (under current grad mode — user can use NoGradGuard if needed)
         variable_list outputs = Derived::forward(grad_fn->ctx_, std::move(inputs));
 
-        // Wire outputs to the backward node
-        for (auto& output : outputs) {
+        // Wire outputs to the backward node. Output i feeds gradient slot i of
+        // the node (output_nr = i); wiring every output to slot 0 summed the
+        // gradients of all outputs into grad_outputs[0] (audit A03).
+        grad_fn->num_forward_outputs_ = outputs.size();
+        const std::shared_ptr<Node> node = grad_fn;  // non-template set_grad_fn overload
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            auto& output = outputs[i];
             if (output.defined()) {
-                set_grad_fn(output, grad_fn);
+                set_grad_fn(output, node, static_cast<uint32_t>(i));
                 output.set_requires_grad(true);
             }
         }
