@@ -293,7 +293,58 @@ TEST(ThreadPoolTest, ExceptionInCallerChunkWaitsForWorkersAndResetsNesting) {
     EXPECT_GT(ids.size(), 1u) << "next parallel_for on this thread ran serially";
 }
 
+// ----------------------------------------------------------------------------
+// Watchdog (PT_TP_TIMEOUT_MS) и futex_wait_timed
+// ----------------------------------------------------------------------------
+
+TEST(FutexTest, TimedWaitReportsTimeoutOnlyOnTimeout) {
+    std::atomic<uint32_t> word{1};
+    // Значение уже не expected → ждать нечего; это НЕ таймаут.
+    EXPECT_TRUE(c10::futex_wait_timed(&word, /*expected=*/0, /*timeout_ms=*/1000));
+    // Настоящий таймаут.
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(c10::futex_wait_timed(&word, /*expected=*/1, /*timeout_ms=*/20));
+    EXPECT_GE(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(15));
+}
+
 #if defined(__linux__)
+namespace {
+void noop_signal_handler(int) {}
+}
+
+TEST(ThreadPoolTest, WatchdogDoesNotFireWithoutTimeout) {
+    // Сигнал без SA_RESTART (как SIGPROF профилировщика) прерывает futex
+    // с EINTR. База печатала «watchdog fire» десятки раз за 100 мс при
+    // таймауте 5000 мс.
+    ScopedEnv wd("PT_TP_TIMEOUT_MS", "5000");
+    c10::ThreadPool pool(4);
+    struct sigaction sa, old_sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = noop_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    ASSERT_EQ(sigaction(SIGUSR2, &sa, &old_sa), 0);
+    const pthread_t master = pthread_self();
+    std::atomic<bool> stop{false};
+    testing::internal::CaptureStderr();
+    std::thread pinger([&] {
+        while (!stop.load()) {
+            pthread_kill(master, SIGUSR2);
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+    });
+    for (int it = 0; it < 20; ++it) {
+        pool.parallel_for(0, 1 << 16, [&](int64_t s, int64_t) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1 + (s / 4096) % 7));
+        }, 256);
+    }
+    stop.store(true);
+    pinger.join();
+    const std::string err = testing::internal::GetCapturedStderr();
+    sigaction(SIGUSR2, &old_sa, nullptr);
+    EXPECT_EQ(err.find("watchdog fire"), std::string::npos) << "false watchdog alarms:\n" << err.substr(0, 400);
+}
+
 // ----------------------------------------------------------------------------
 // Affinity / cpuset / numactl
 // ----------------------------------------------------------------------------
