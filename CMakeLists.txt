@@ -1430,6 +1430,23 @@ if(PT_BUILD_TESTS)
 
     gtest_discover_tests(edge_case_tests)
 
+    # Quantization formats & kernels: GGML dequant vs independent reference,
+    # CPU quantized GEMV / Q8 SoA4, torch/quantization (audit A12 regressions).
+    add_executable(quant_format_tests
+        test/cpp/test_quant_formats.cpp
+    )
+    target_link_libraries(quant_format_tests
+        PRIVATE
+        torch_autograd
+        torch_nn
+        GTest::gtest
+        GTest::gtest_main
+    )
+    if(PT_USE_OPENMP AND OpenMP_CXX_FOUND)
+        target_link_libraries(quant_format_tests PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    gtest_discover_tests(quant_format_tests)
+
     # DDP (TCP-socket distributed) self-test — fork-based, POSIX only.
     add_executable(ddp_tests
         test/cpp/test_ddp.cpp
