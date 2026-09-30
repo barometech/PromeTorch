@@ -1205,6 +1205,7 @@ if(PT_BUILD_TESTS)
         test/cpp/test_allocator.cpp
         test/cpp/test_storage.cpp
         test/cpp/test_tensor_impl.cpp
+        test/cpp/test_thread_pool.cpp
     )
 
     target_link_libraries(c10_tests
