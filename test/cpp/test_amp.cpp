@@ -636,3 +636,46 @@ TEST(AmpHelpers, ModuleCastHelpersCompileAndFailLoudly) {
     EXPECT_EQ(lin.get_parameter("bias")->data().dtype(), ScalarType::Float);
     EXPECT_TRUE(lin.get_parameter("weight")->data().requires_grad());
 }
+
+// ============================================================================
+// Cast path: to_autograd / ToBackward with non-contiguous tensors
+// ============================================================================
+
+TEST(AmpCastPath, ToAutogradForwardOnTransposedView) {
+    Tensor x = mat_f(2, 3, 1.0f);
+    Tensor xt = x.t();
+    Tensor c = torch::autograd::to_autograd(xt, ScalarType::Double);
+    ASSERT_EQ(c.dtype(), ScalarType::Double);
+    for (int64_t i = 0; i < 3; ++i) for (int64_t j = 0; j < 2; ++j)
+        EXPECT_EQ(at2<double>(c, i, j), at2<float>(xt, i, j)) << i << "," << j;
+}
+
+TEST(AmpCastPath, ToBackwardCastsNonContiguousGradElementwise) {
+    Tensor g = at::empty({3, 2}, at::TensorOptions().dtype(ScalarType::Double));
+    for (int i = 0; i < 6; ++i) g.mutable_data_ptr<double>()[i] = 10.0 + i;
+    Tensor gt = g.t();                          // [2,3], strides {1,2}
+    torch::autograd::ToBackward node(ScalarType::Float);
+    auto out = node.apply({gt});
+    ASSERT_EQ(out.size(), 1u);
+    ASSERT_EQ(out[0].dtype(), ScalarType::Float);
+    for (int64_t i = 0; i < 2; ++i) for (int64_t j = 0; j < 3; ++j)
+        EXPECT_EQ(at2<float>(out[0], i, j), at2<double>(gt, i, j)) << i << "," << j;
+}
+
+TEST(AmpCastPath, GradientThroughCastAndTransposeReachesLeafUnpermuted) {
+    // Double leaf -> Float cast -> t() -> mul(W) -> sum: grad_x must be W^T.
+    // TBackward hands a non-contiguous Float grad to ToBackward.
+    Tensor x = at::empty({2, 3}, at::TensorOptions().dtype(ScalarType::Double));
+    for (int i = 0; i < 6; ++i) x.mutable_data_ptr<double>()[i] = 1.0 + i;
+    x.set_requires_grad(true);
+    Tensor W = mat_f(3, 2, 10.0f);                  // [[10,11],[12,13],[14,15]]
+    Tensor xf = torch::autograd::to_autograd(x, ScalarType::Float);
+    Tensor loss = torch::autograd::sum_autograd(
+        torch::autograd::mul_autograd(torch::autograd::t_autograd(xf), W));
+    torch::autograd::tensor_backward(loss);
+    Tensor g = x.grad();
+    ASSERT_TRUE(g.defined());
+    ASSERT_EQ(g.dtype(), ScalarType::Double);
+    for (int64_t i = 0; i < 2; ++i) for (int64_t j = 0; j < 3; ++j)
+        EXPECT_EQ(at2<double>(g, i, j), at2<float>(W, j, i)) << i << "," << j;
+}

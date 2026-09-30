@@ -1414,7 +1414,9 @@ inline Tensor to_autograd(const Tensor& t, c10::ScalarType dtype) {
         return t;
     }
 
-    Tensor result = t.to(dtype);
+    // Tensor::to(dtype) copies the buffer linearly (ignores strides/offset):
+    // cast a contiguous copy so transposed/sliced/expanded views keep their values.
+    Tensor result = (t.is_contiguous() ? t : t.contiguous()).to(dtype);
 
     // Only wire backward for floating-point <-> floating-point casts.
     // Integer casts are non-differentiable (no real-valued Jacobian), and
