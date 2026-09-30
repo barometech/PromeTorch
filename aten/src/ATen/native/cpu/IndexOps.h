@@ -230,6 +230,11 @@ inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index)
 inline Tensor masked_select(const Tensor& self, const Tensor& mask) {
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "masked_select: mask must be BoolTensor");
+    // A02 fix: the kernel iterates over mask.numel() and reads self linearly (src[i]).
+    // Without this equality the loop reads past self's storage (OOB read) when the mask has
+    // more elements than self. This impl does not broadcast; require matching element counts.
+    PT_CHECK_MSG(self.numel() == mask.numel(),
+        "masked_select: self.numel()=", self.numel(), " must equal mask.numel()=", mask.numel());
 
     // Ensure contiguous for sequential data[i] access
     Tensor self_c = self.is_contiguous() ? self : self.contiguous();
@@ -322,11 +327,20 @@ inline Tensor where(const Tensor& condition, const Tensor& self, const Tensor& o
     c10::ScalarType result_dtype = c10::promoteTypes(self.dtype(), other.dtype());
     Tensor result = empty(result_shape, TensorOptions().dtype(result_dtype).device(self.device()));
 
+    // A02 fix: the kernel reads self/other as `result_dtype`. When self or other has a
+    // different (narrower) dtype than the promoted result — e.g. Float + Double — reading a
+    // Float buffer through a double* both produced garbage AND read past the buffer
+    // (heap-buffer-overflow). Cast each operand to the result dtype first (a no-op when the
+    // dtype already matches), matching PyTorch type-promotion. .to() preserves sizes, so the
+    // broadcast stride-walk below stays valid.
+    Tensor self_p  = (self.dtype()  == result_dtype) ? self  : self.to(result_dtype);
+    Tensor other_p = (other.dtype() == result_dtype) ? other : other.to(result_dtype);
+
     const bool* cond_data = condition.data_ptr<bool>();
 
     PT_DISPATCH_ALL_TYPES(result_dtype, "where", [&] {
-        const scalar_t* self_data = self.data_ptr<scalar_t>();
-        const scalar_t* other_data = other.data_ptr<scalar_t>();
+        const scalar_t* self_data = self_p.data_ptr<scalar_t>();
+        const scalar_t* other_data = other_p.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
 
         int64_t n = result.numel();
@@ -334,8 +348,8 @@ inline Tensor where(const Tensor& condition, const Tensor& self, const Tensor& o
         // Fast path: all three inputs same shape AND all contiguous → linear indexing.
         // The previous check only compared shapes and silently miscomputed when any input
         // was a non-contig view (transpose / slice).
-        const bool same_shape = (condition.sizes() == self.sizes() && self.sizes() == other.sizes());
-        const bool all_contig = condition.is_contiguous() && self.is_contiguous() && other.is_contiguous();
+        const bool same_shape = (condition.sizes() == self_p.sizes() && self_p.sizes() == other_p.sizes());
+        const bool all_contig = condition.is_contiguous() && self_p.is_contiguous() && other_p.is_contiguous();
         if (same_shape && all_contig) {
             for (int64_t i = 0; i < n; ++i) {
                 out[i] = cond_data[i] ? self_data[i] : other_data[i];
@@ -344,8 +358,8 @@ inline Tensor where(const Tensor& condition, const Tensor& self, const Tensor& o
             // Broadcasting / non-contiguous case: resolve each element via stride walk.
             for (int64_t i = 0; i < n; ++i) {
                 int64_t cond_idx = detail::broadcast_index(i, result.sizes(), condition.sizes(), condition.strides());
-                int64_t self_idx = detail::broadcast_index(i, result.sizes(), self.sizes(), self.strides());
-                int64_t other_idx = detail::broadcast_index(i, result.sizes(), other.sizes(), other.strides());
+                int64_t self_idx = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
+                int64_t other_idx = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
                 out[i] = cond_data[cond_idx] ? self_data[self_idx] : other_data[other_idx];
             }
         }
@@ -418,10 +432,22 @@ inline Tensor gather(const Tensor& self, int64_t dim, const Tensor& index) {
         "gather: index must be LongTensor");
     PT_CHECK_MSG(index.dim() == ndim,
         "gather: index must have same number of dimensions as input");
+    // A02 fix: without this bound, coords along non-gather dims (taken from index.size(d))
+    // index into self via self.stride(d) and read past self's storage (OOB read).
+    for (int64_t d = 0; d < ndim; ++d) {
+        if (d != dim) {
+            PT_CHECK_MSG(index.size(d) <= self.size(d),
+                "gather: index.size(", d, ")=", index.size(d),
+                " exceeds self.size(", d, ")=", self.size(d));
+        }
+    }
 
     Tensor result = empty(index.sizes(), TensorOptions().dtype(self.dtype()).device(self.device()));
 
-    const int64_t* idx_data = index.data_ptr<int64_t>();
+    // A02 fix: idx_data[i] is read linearly, so a non-contiguous index view was read in
+    // physical order (silent wrong). Materialize a contiguous index.
+    const Tensor index_c = index.is_contiguous() ? index : index.contiguous();
+    const int64_t* idx_data = index_c.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "gather", [&] {
         const scalar_t* src = self.data_ptr<scalar_t>();
@@ -462,6 +488,32 @@ inline Tensor gather(const Tensor& self, int64_t dim, const Tensor& index) {
 // Scatter - Scatter values along an axis
 // ============================================================================
 
+// A02 fix: shared operand validation for the scatter family. Without it the loops below
+//   * write dst_idx = sum(coord * self.stride(d)) where coord (for d != dim) is taken from
+//     index.size(d): if index.size(d) > self.size(d) this writes past self (OOB WRITE,
+//     reachable from IndexBackward), and
+//   * read src_data[i]/idx_data[i] linearly for i in [0, index.numel()): if src is smaller
+//     than index, or index/src are non-contiguous views, this reads out of range / in the
+//     wrong physical order.
+// Returns contiguous index/src so the linear reads are valid.
+inline void check_and_prepare_scatter(const char* op, const Tensor& self, int64_t dim,
+                                      const Tensor& index, const Tensor& src,
+                                      Tensor& index_c, Tensor& src_c) {
+    PT_CHECK_MSG(src.dtype() == self.dtype(), op, ": src dtype must match self dtype");
+    PT_CHECK_MSG(index.dim() == self.dim(), op, ": index must have the same ndim as self");
+    for (int64_t d = 0; d < self.dim(); ++d) {
+        if (d != dim) {
+            PT_CHECK_MSG(index.size(d) <= self.size(d),
+                op, ": index.size(", d, ")=", index.size(d),
+                " exceeds self.size(", d, ")=", self.size(d));
+        }
+    }
+    PT_CHECK_MSG(src.numel() >= index.numel(),
+        op, ": src has fewer elements (", src.numel(), ") than index (", index.numel(), ")");
+    index_c = index.is_contiguous() ? index : index.contiguous();
+    src_c   = src.is_contiguous()   ? src   : src.contiguous();
+}
+
 inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -469,11 +521,13 @@ inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Te
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
         "scatter_: index must be LongTensor");
 
-    const int64_t* idx_data = index.data_ptr<int64_t>();
+    Tensor index_cc, src_cc;
+    check_and_prepare_scatter("scatter_", self, dim, index, src, index_cc, src_cc);
+    const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src.data_ptr<scalar_t>();
+        const scalar_t* src_data = src_cc.data_ptr<scalar_t>();
 
         int64_t n = index.numel();
 
@@ -520,11 +574,13 @@ inline Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, cons
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
         "scatter_add_: index must be LongTensor");
 
-    const int64_t* idx_data = index.data_ptr<int64_t>();
+    Tensor index_cc, src_cc;
+    check_and_prepare_scatter("scatter_add_", self, dim, index, src, index_cc, src_cc);
+    const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_add_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src.data_ptr<scalar_t>();
+        const scalar_t* src_data = src_cc.data_ptr<scalar_t>();
 
         int64_t n = index.numel();
 
@@ -622,15 +678,28 @@ inline Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const 
     PT_CHECK(dim >= 0 && dim < ndim);
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
         "index_put_: index must be LongTensor");
+    // A02 fix: dst offsets are computed as outer*S*inner + dst_idx*inner assuming a
+    // contiguous self; a non-contiguous self would corrupt neighbouring storage (OOB write).
+    PT_CHECK_MSG(self.is_contiguous(), "index_put_: self must be contiguous");
+    PT_CHECK_MSG(values.dtype() == self.dtype(),
+        "index_put_: values dtype must match self dtype");
 
     int64_t idx_numel = index.numel();
-    const int64_t* idx_data = index.data_ptr<int64_t>();
+    // A02 fix: idx_data[ii] is read linearly; materialize a contiguous index.
+    const Tensor index_c = index.is_contiguous() ? index : index.contiguous();
+    const int64_t* idx_data = index_c.data_ptr<int64_t>();
 
     int64_t inner_size = 1;
     for (int64_t d = dim + 1; d < ndim; ++d) inner_size *= self.size(d);
 
     int64_t outer_size = 1;
     for (int64_t d = 0; d < dim; ++d) outer_size *= self.size(d);
+
+    // A02 fix: the loop reads values as outer*idx_numel*inner contiguous elements; without
+    // this bound a too-small values tensor is read out of range (OOB read / heap disclosure).
+    PT_CHECK_MSG(values.numel() >= outer_size * idx_numel * inner_size,
+        "index_put_: values has ", values.numel(), " elements, need at least ",
+        outer_size * idx_numel * inner_size);
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "index_put_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
@@ -677,13 +746,28 @@ inline Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Tensor
         "boolean_index_put_: mask must be BoolTensor");
     PT_CHECK_MSG(self.sizes() == mask.sizes(),
         "boolean_index_put_: mask and tensor must have same shape");
+    PT_CHECK_MSG(values.dtype() == self.dtype(),
+        "boolean_index_put_: values dtype must match self dtype");
 
-    const bool* mask_data = mask.data_ptr<bool>();
+    // A02 fix: dst[i]/mask_data[i] are read linearly, so a non-contiguous self/mask was
+    // written/read in physical order (silent wrong). Operate on contiguous buffers and
+    // copy back into a non-contiguous self.
+    Tensor mask_c = mask.is_contiguous() ? mask : mask.contiguous();
+    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
+    Tensor vals_c = values.is_contiguous() ? values : values.contiguous();
+    const bool* mask_data = mask_c.data_ptr<bool>();
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "boolean_index_put_", [&] {
-        scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src = values.data_ptr<scalar_t>();
-        int64_t n = self.numel();
+    // A02 fix: count selected slots and require values to supply at least that many, else
+    // src[src_idx++] reads past values (OOB read / heap disclosure).
+    int64_t need = 0;
+    for (int64_t i = 0, n = mask_c.numel(); i < n; ++i) if (mask_data[i]) ++need;
+    PT_CHECK_MSG(vals_c.numel() >= need,
+        "boolean_index_put_: values has ", vals_c.numel(), " elements, need at least ", need);
+
+    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "boolean_index_put_", [&] {
+        scalar_t* dst = self_c.mutable_data_ptr<scalar_t>();
+        const scalar_t* src = vals_c.data_ptr<scalar_t>();
+        int64_t n = self_c.numel();
         int64_t src_idx = 0;
 
         for (int64_t i = 0; i < n; ++i) {
@@ -693,6 +777,7 @@ inline Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Tensor
         }
     });
 
+    if (!self.is_contiguous()) self.copy_(self_c);
     return self;
 }
 
@@ -707,10 +792,20 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
     PT_CHECK(dim >= 0 && dim < ndim);
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
         "scatter_reduce_: index must be LongTensor");
+    // A02 fix: reject unknown reduce mode instead of silently doing nothing.
+    PT_CHECK_MSG(reduce == "sum" || reduce == "add" || reduce == "prod" ||
+                 reduce == "amax" || reduce == "amin" || reduce == "mean",
+        "scatter_reduce_: unsupported reduce '", reduce, "'");
 
-    const int64_t* idx_data = index.data_ptr<int64_t>();
+    Tensor index_cc, src_cc;
+    check_and_prepare_scatter("scatter_reduce_", self, dim, index, src, index_cc, src_cc);
+    const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
-    // For "mean" we need to track counts
+    // For "mean" we track counts in a buffer indexed by the SAME strided dst_idx as self.
+    // A02 fix: that buffer must have self's strides, else a non-contiguous self makes dst_idx
+    // run past a contiguous counts buffer (OOB) and the final divide walks the wrong slots.
+    PT_CHECK_MSG(reduce != "mean" || self.is_contiguous(),
+        "scatter_reduce_: reduce='mean' requires a contiguous self");
     Tensor counts;
     if (reduce == "mean") {
         counts = at::zeros(self.sizes(), TensorOptions().dtype(c10::ScalarType::Long));
@@ -718,7 +813,7 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_reduce_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src.data_ptr<scalar_t>();
+        const scalar_t* src_data = src_cc.data_ptr<scalar_t>();
         int64_t* cnt_data = (reduce == "mean") ? counts.mutable_data_ptr<int64_t>() : nullptr;
 
         int64_t n = index.numel();
