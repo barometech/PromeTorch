@@ -5,8 +5,11 @@
 #include "torch/csrc/autograd/grad_mode.h"
 #include "torch/csrc/autograd/engine.h"
 #include "aten/src/ATen/core/Tensor.h"
+#include "aten/src/ATen/core/TensorFactory.h"
 #include <functional>
 #include <memory>
+#include <random>
+#include <stdexcept>
 
 namespace torch {
 namespace utils {
@@ -15,20 +18,59 @@ using at::Tensor;
 using autograd::Node;
 using autograd::variable_list;
 
+namespace detail {
+
+// Default-generator state snapshot (PyTorch checkpoint preserve_rng_state=True).
+// The recomputation in backward must draw the same random numbers as the
+// original forward (at::rand / randn / randint / randperm / dropout masks
+// drawn from at::Generator::getDefault()), otherwise the gradient belongs to
+// a different forward than the one that produced the output (audit A03, E08).
+// NOTE: modules with a private std::mt19937 (torch::nn::Dropout*) are not
+// covered — their generator is invisible to checkpoint (see A08).
+struct RngReplayGuard {
+    std::mt19937_64& engine;
+    std::mt19937_64 resume_state;
+    RngReplayGuard(const std::mt19937_64& replay_from)
+        : engine(at::Generator::getDefault().engine()),
+          resume_state(at::Generator::getDefault().engine()) {
+        engine = replay_from;
+    }
+    ~RngReplayGuard() { engine = resume_state; }
+    RngReplayGuard(const RngReplayGuard&) = delete;
+    RngReplayGuard& operator=(const RngReplayGuard&) = delete;
+};
+
+inline void check_not_capture_mode(const char* who) {
+    if (autograd::Engine::in_capture_mode()) {
+        throw std::runtime_error(
+            std::string(who) + ": checkpoint is not compatible with "
+            "torch::autograd::grad() (its recomputation runs a nested backward "
+            "that writes .grad of the parameters used inside the checkpointed "
+            "function); use backward() instead");
+    }
+}
+
+} // namespace detail
+
 // ============================================================================
 // CheckpointBackward - Recomputes forward during backward
 // ============================================================================
 // Instead of saving intermediate activations, saves the function and input.
 // During backward, re-runs forward to reconstruct the graph, then backprops.
+// Parameters used inside fn receive their gradient from the nested backward
+// (reentrant checkpoint), also when the input itself does not require grad.
 
 struct CheckpointBackward : public Node {
     using ForwardFn = std::function<Tensor(const Tensor&)>;
 
     ForwardFn fn_;
     Tensor input_;  // detached copy of input
+    bool input_requires_grad_;
+    std::mt19937_64 rng_state_;  // default generator state before the forward
 
-    CheckpointBackward(ForwardFn fn, const Tensor& input)
-        : fn_(std::move(fn)), input_(input.detach().clone()) {}
+    CheckpointBackward(ForwardFn fn, const Tensor& input, const std::mt19937_64& rng_state)
+        : fn_(std::move(fn)), input_(input.detach().clone()),
+          input_requires_grad_(input.requires_grad()), rng_state_(rng_state) {}
 
     void release_saved_tensors() override {
         input_ = Tensor();
@@ -37,26 +79,27 @@ struct CheckpointBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];
         if (!grad_output.defined()) return {Tensor()};
+        detail::check_not_capture_mode("CheckpointBackward");
 
         // Re-run forward with grad enabled to build the graph
         Tensor input_with_grad = input_.detach();
-        input_with_grad.set_requires_grad(true);
+        if (input_requires_grad_) input_with_grad.set_requires_grad(true);
 
         Tensor output;
         {
+            detail::RngReplayGuard rng(rng_state_);
             autograd::EnableGradGuard enable;
             output = fn_(input_with_grad);
         }
 
-        // Backprop through the recomputed graph
-        autograd::backward({output}, {grad_output}, /*retain_graph=*/false);
+        // Backprop through the recomputed graph (nothing to do if neither the
+        // input nor any parameter inside fn requires grad).
+        if (output.requires_grad()) {
+            autograd::backward({output}, {grad_output}, /*retain_graph=*/false);
+        }
 
         // Get gradient of input
-        Tensor grad_input = input_with_grad.grad();
-
-        // Cleanup
-        input_ = Tensor();
-
+        Tensor grad_input = input_requires_grad_ ? input_with_grad.grad() : Tensor();
         return {grad_input.defined() ? grad_input : Tensor()};
     }
 
@@ -76,6 +119,8 @@ inline Tensor checkpoint(
     std::function<Tensor(const Tensor&)> fn,
     const Tensor& input
 ) {
+    const std::mt19937_64 rng_state = at::Generator::getDefault().engine();
+
     // Run forward WITHOUT recording the graph (saves memory)
     Tensor output;
     {
@@ -83,13 +128,22 @@ inline Tensor checkpoint(
         output = fn(input);
     }
 
-    // If input doesn't need grad, just return
-    if (!input.requires_grad() || !autograd::GradMode::is_enabled()) {
+    // No graph at all under no_grad. Otherwise a backward node is attached even
+    // when the input does not require grad: trainable parameters used inside
+    // fn (the usual case for the first segment, whose input is the data batch)
+    // must still get gradients. Returning early here left them silently frozen
+    // (audit A03, E08).
+    if (!autograd::GradMode::is_enabled() || !output.defined()) {
         return output;
+    }
+    // fn may return its argument (or another caller-owned tensor) unchanged:
+    // attach the node to a fresh alias, never to the caller's tensor.
+    if (output.unsafeGetTensorImpl() == input.unsafeGetTensorImpl() || output.requires_grad()) {
+        output = output.detach();
     }
 
     // Create a backward node that will recompute forward during backward
-    auto grad_fn = std::make_shared<CheckpointBackward>(fn, input);
+    auto grad_fn = std::make_shared<CheckpointBackward>(fn, input, rng_state);
     grad_fn->add_input_metadata(input);
 
     autograd::set_grad_fn(output, grad_fn);
@@ -104,12 +158,16 @@ struct CheckpointMultiBackward : public Node {
 
     ForwardFn fn_;
     std::vector<Tensor> inputs_;
+    std::vector<bool> inputs_require_grad_;
+    std::mt19937_64 rng_state_;
 
-    CheckpointMultiBackward(ForwardFn fn, const std::vector<Tensor>& inputs)
-        : fn_(std::move(fn)) {
+    CheckpointMultiBackward(ForwardFn fn, const std::vector<Tensor>& inputs,
+                            const std::mt19937_64& rng_state)
+        : fn_(std::move(fn)), rng_state_(rng_state) {
         inputs_.reserve(inputs.size());
         for (const auto& inp : inputs) {
             inputs_.push_back(inp.detach().clone());
+            inputs_require_grad_.push_back(inp.requires_grad());
         }
     }
 
@@ -120,35 +178,37 @@ struct CheckpointMultiBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];
         if (!grad_output.defined()) {
-            return variable_list(inputs_.size(), Tensor());
+            return variable_list(inputs_require_grad_.size(), Tensor());
         }
+        detail::check_not_capture_mode("CheckpointMultiBackward");
 
         // Prepare inputs with grad
         std::vector<Tensor> inputs_with_grad;
         inputs_with_grad.reserve(inputs_.size());
-        for (auto& inp : inputs_) {
-            Tensor t = inp.detach();
-            t.set_requires_grad(true);
+        for (size_t i = 0; i < inputs_.size(); ++i) {
+            Tensor t = inputs_[i].detach();
+            if (inputs_require_grad_[i]) t.set_requires_grad(true);
             inputs_with_grad.push_back(t);
         }
 
         // Recompute forward
         Tensor output;
         {
+            detail::RngReplayGuard rng(rng_state_);
             autograd::EnableGradGuard enable;
             output = fn_(inputs_with_grad);
         }
 
         // Backprop
-        autograd::backward({output}, {grad_output}, /*retain_graph=*/false);
+        if (output.requires_grad()) {
+            autograd::backward({output}, {grad_output}, /*retain_graph=*/false);
+        }
 
         // Collect gradients
         variable_list grad_inputs;
-        for (auto& t : inputs_with_grad) {
-            grad_inputs.push_back(t.grad());
+        for (size_t i = 0; i < inputs_with_grad.size(); ++i) {
+            grad_inputs.push_back(inputs_require_grad_[i] ? inputs_with_grad[i].grad() : Tensor());
         }
-
-        inputs_.clear();
         return grad_inputs;
     }
 
@@ -159,22 +219,24 @@ inline Tensor checkpoint(
     std::function<Tensor(const std::vector<Tensor>&)> fn,
     const std::vector<Tensor>& inputs
 ) {
+    const std::mt19937_64 rng_state = at::Generator::getDefault().engine();
+
     Tensor output;
     {
         autograd::NoGradGuard no_grad;
         output = fn(inputs);
     }
 
-    bool needs_grad = false;
-    if (autograd::GradMode::is_enabled()) {
-        for (const auto& inp : inputs) {
-            if (inp.requires_grad()) { needs_grad = true; break; }
-        }
+    // See single-input checkpoint(): parameters inside fn need the node even
+    // when no input requires grad.
+    if (!autograd::GradMode::is_enabled() || !output.defined()) return output;
+    bool aliases_input = output.requires_grad();
+    for (const auto& inp : inputs) {
+        if (inp.defined() && inp.unsafeGetTensorImpl() == output.unsafeGetTensorImpl()) aliases_input = true;
     }
+    if (aliases_input) output = output.detach();
 
-    if (!needs_grad) return output;
-
-    auto grad_fn = std::make_shared<CheckpointMultiBackward>(fn, inputs);
+    auto grad_fn = std::make_shared<CheckpointMultiBackward>(fn, inputs, rng_state);
     for (const auto& inp : inputs) {
         grad_fn->add_input_metadata(inp);
     }
