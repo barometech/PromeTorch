@@ -9,91 +9,9 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaConfig.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
 
-// EML (Elbrus Math Library) BLAS integration
-// SIGILL FIX: EML uses OMP internally. When cblas_sgemm is called from within
-// an OMP parallel region or from multiple std::threads simultaneously, EML's
-// internal OMP fork conflicts with the outer threading → SIGILL on E2K.
-// Solution: force EML single-threaded per call via omp_set_num_threads(1) in
-// NUMA worker threads, and set omp_set_max_active_levels(1) globally at init.
-// Our own parallelism (NUMA tiling via std::thread) handles the outer level.
-// PT_NO_EML=1 disables EML BLAS entirely (use our scalar GEMM instead).
-// Needed when EML's internal OMP fork causes SIGILL on E2K.
-// PT_USE_EML_BLAS приходит из CMake -DPT_USE_EML_BLAS=ON (default).
-// CMake уже сам проверил наличие headers через find_path() и выставил
-// PT_USE_EML_BLAS=OFF если их нет. __has_include НЕ используем — LCC 1.26
-// (E2S/4C) его не поддерживает корректно (всегда возвращает 0), даже когда
-// файл существует физически. Симптом: `cblas_sgemm undefined` на 4C хотя
-// /usr/include/eml/cblas.h на месте.
-#if defined(TUDA_E2K) && defined(PT_USE_EML_BLAS) && !defined(PT_USE_OPENBLAS_BLAS)
-#include <cstdlib>
-static inline bool eml_disabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = std::getenv("PT_NO_EML");
-        cached = (env && env[0] == '1') ? 1 : 0;
-    }
-    return cached == 1;
-}
-// MT_CBLAS_DEFS ОБЯЗАТЕЛЬНО ПЕРЕД include <eml/cblas.h>.
-// Без него EML headers объявляют функции как __cblas_sgemm (internal name),
-// а cblas_sgemm остаётся undefined. Симптом на E2S/4C lcc 1.26:
-//   error #20: identifier "cblas_sgemm" is undefined
-// На 8C2 lcc 1.29 раньше работало случайно — там видимо define подтягивается
-// через другой header.
-#ifndef MT_CBLAS_DEFS
-#define MT_CBLAS_DEFS
-#endif
-#include <eml/cblas.h>
-#include <omp.h>
-#endif
-
-// Когда PT_USE_OPENBLAS_BLAS=1, мы линкуемся с libopenblas вместо libeml_mt.
-// EML-специфичный `eml_disabled()` остаётся — он управляет env-флагом
-// PT_NO_EML для скрытия cblas_sgemm callsites (работает и для OpenBLAS).
-#if defined(TUDA_E2K) && defined(PT_USE_OPENBLAS_BLAS)
-#include <cstdlib>
-static inline bool eml_disabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = std::getenv("PT_NO_BLAS");
-        if (!env) env = std::getenv("PT_NO_EML");
-        cached = (env && env[0] == '1') ? 1 : 0;
-    }
-    return cached == 1;
-}
-// OpenBLAS использует /usr/include/cblas.h (не eml/cblas.h). Без header'а
-// функция cblas_sgemm объявлена inline в TudaBLAS.h выше (extern "C").
-#if __has_include(<cblas.h>)
-// Уже подключено выше в OpenBLAS блоке
-#endif
-#endif
-
-// OpenBLAS path для Эльбруса где EML недоступен (E16C: libeml_mt помечен
-// elbrus-2c3 → dynamic loader блокирует). libopenblas-0.3.27-alt1.e2kv6
-// собран нативно под v6 и работает. Использует тот же cblas_sgemm API.
-#if defined(TUDA_E2K) && defined(PT_USE_OPENBLAS_BLAS)
-#include <cstdlib>
-static inline bool openblas_disabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* env = std::getenv("PT_NO_BLAS");
-        cached = (env && env[0] == '1') ? 1 : 0;
-    }
-    return cached == 1;
-}
-// OpenBLAS header — система ставит cblas.h в /usr/include.
-// Тут НЕ MT_CBLAS_DEFS (это EML-специфичный define).
-#if __has_include(<cblas.h>)
-#include <cblas.h>
-#else
-// Inline declaration если header не нашли (link-time symbol достаточен)
-extern "C" void cblas_sgemm(int order, int transA, int transB,
-                            int M, int N, int K,
-                            float alpha, const float* A, int lda,
-                            const float* B, int ldb,
-                            float beta, float* C, int ldc);
-#endif
-#endif
+// EML / OpenBLAS на Эльбрусе: объявления cblas_* и eml_disabled() — только
+// из TudaCblas.h (почему именно так — см. шапку того файла).
+#include "aten/src/ATen/native/cpu/tuda/TudaCblas.h"
 
 // System BLAS (MKL, OpenBLAS, etc.) for x86 — if available and not on Elbrus
 #if !defined(TUDA_E2K) && !defined(PT_USE_EML_BLAS) && defined(PT_USE_SYSTEM_BLAS)

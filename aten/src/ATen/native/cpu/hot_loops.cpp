@@ -17,16 +17,15 @@
 #include <vector>
 #include <atomic>
 
-#ifdef PT_USE_EML_BLAS
-// MT_CBLAS_DEFS ОБЯЗАТЕЛЬНО — иначе EML headers объявят __cblas_sgemm
-// вместо cblas_sgemm, наш callsite даст 'identifier undefined' на link.
-#ifndef MT_CBLAS_DEFS
-#define MT_CBLAS_DEFS
-#endif
-#include <eml/cblas.h>
+// cblas_* (EML или OpenBLAS) объявлены в TudaCblas.h через TudaBLAS.h выше.
+// Здесь — только EML-специфичное (eml_Vector_*) и только при провайдере EML:
+// при провайдере OpenBLAS PT_USE_EML_BLAS тоже определён, и безусловное
+// подключение <eml/cblas.h> здесь давало второе, несовместимое объявление
+// cblas_sgemm (E16C: LCC error #338), а eml_* — неразрешимые символы (EML
+// в этом случае не линкуется).
+#if defined(PT_BLAS_PROVIDER_EML)
 #include <eml/eml_vector.h>
 #include <eml/eml_core.h>
-#include <omp.h>
 #endif
 
 #if !defined(PT_USE_EML_BLAS) && defined(PT_USE_SYSTEM_BLAS)
@@ -511,7 +510,7 @@ float sdot(int64_t n, const float* a, const float* b) {
 // ============================================================================
 
 void add_loop(const float* a, const float* b, float* out, int64_t n, float alpha) {
-#ifdef PT_USE_EML_BLAS
+#if defined(PT_BLAS_PROVIDER_EML)  // eml_Vector_Add_32F есть только в EML
     if (alpha == 1.0f) {
         eml_Vector_Add_32F(a, b, out, (int)n);
         return;

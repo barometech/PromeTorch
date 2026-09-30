@@ -277,14 +277,59 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
         find_library(_PT_OPENBLAS_LIB NAMES openblas openblas_pthreads openblas_genericp-r0.3.27
             HINTS /usr/lib64 /usr/lib /opt/openblas/lib)
         if(_PT_OPENBLAS_LIB)
-            set(_PT_BLAS_PROVIDER "openblas")
-            add_compile_definitions(PT_USE_OPENBLAS_BLAS)
-            # OpenBLAS пакет ставит свой cblas.h в /usr/include
-            find_path(_PT_OPENBLAS_HDR cblas.h HINTS /usr/include /usr/local/include)
+            # cblas.h OpenBLAS: /usr/include (Debian-подобные) или
+            # /usr/include/openblas (Альт, Fedora); без пакета -devel его нет.
+            find_path(_PT_OPENBLAS_HDR cblas.h
+                HINTS /usr/include /usr/local/include /opt/openblas/include
+                PATH_SUFFIXES openblas)
+            # Проба: ровно те объявления, что увидит aten_cpu (TudaCblas.h),
+            # компилируются и линкуются с найденной библиотекой — сначала с её
+            # cblas.h, иначе с объявлениями самого TudaCblas.h. Так несовместимый
+            # заголовок или библиотека без cblas_* видны на configure, а не
+            # ошибкой посреди сборки aten_cpu (E16C: TudaBLAS.h:413).
+            set(_PT_OPENBLAS_CBLAS_H OFF)
+            set(_PT_OPENBLAS_OK OFF)
             if(_PT_OPENBLAS_HDR)
-                message(STATUS "BLAS: OpenBLAS — lib=${_PT_OPENBLAS_LIB} hdr=${_PT_OPENBLAS_HDR}/cblas.h")
+                try_compile(_PT_OPENBLAS_PROBE_HDR
+                    ${CMAKE_BINARY_DIR}/CMakeFiles/pt_openblas_probe_hdr
+                    ${CMAKE_CURRENT_LIST_DIR}/cmake/cblas_link_probe.cpp
+                    CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${CMAKE_CURRENT_LIST_DIR};${_PT_OPENBLAS_HDR}"
+                    COMPILE_DEFINITIONS -DPT_USE_EML_BLAS -DPT_USE_OPENBLAS_BLAS -DPT_OPENBLAS_CBLAS_H
+                    LINK_LIBRARIES ${_PT_OPENBLAS_LIB}
+                    OUTPUT_VARIABLE _PT_OPENBLAS_PROBE_LOG)
+                if(_PT_OPENBLAS_PROBE_HDR)
+                    set(_PT_OPENBLAS_CBLAS_H ON)
+                    set(_PT_OPENBLAS_OK ON)
+                endif()
+            endif()
+            if(NOT _PT_OPENBLAS_OK)
+                try_compile(_PT_OPENBLAS_PROBE_DECL
+                    ${CMAKE_BINARY_DIR}/CMakeFiles/pt_openblas_probe_decl
+                    ${CMAKE_CURRENT_LIST_DIR}/cmake/cblas_link_probe.cpp
+                    CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${CMAKE_CURRENT_LIST_DIR}"
+                    COMPILE_DEFINITIONS -DPT_USE_EML_BLAS -DPT_USE_OPENBLAS_BLAS
+                    LINK_LIBRARIES ${_PT_OPENBLAS_LIB}
+                    OUTPUT_VARIABLE _PT_OPENBLAS_PROBE_LOG)
+                if(_PT_OPENBLAS_PROBE_DECL)
+                    set(_PT_OPENBLAS_OK ON)
+                endif()
+            endif()
+            if(_PT_OPENBLAS_OK)
+                set(_PT_BLAS_PROVIDER "openblas")
+                add_compile_definitions(PT_USE_OPENBLAS_BLAS)
+                if(_PT_OPENBLAS_CBLAS_H)
+                    message(STATUS "BLAS: OpenBLAS — lib=${_PT_OPENBLAS_LIB} hdr=${_PT_OPENBLAS_HDR}/cblas.h")
+                else()
+                    message(STATUS "BLAS: OpenBLAS — lib=${_PT_OPENBLAS_LIB}, cblas.h нет или "
+                                   "непригоден — объявления из TudaCblas.h")
+                endif()
             else()
-                message(STATUS "BLAS: OpenBLAS lib=${_PT_OPENBLAS_LIB} (без header — declare inline)")
+                string(REGEX MATCH "[^\n]*(error|undefined)[^\n]*" _PT_OPENBLAS_PROBE_ERR
+                       "${_PT_OPENBLAS_PROBE_LOG}")
+                message(WARNING "BLAS: OpenBLAS ${_PT_OPENBLAS_LIB} найдена, но cblas_sgemm/"
+                                "sgemv/sdot/saxpy с ней не собираются (проба "
+                                "cmake/cblas_link_probe.cpp): ${_PT_OPENBLAS_PROBE_ERR}")
+                set(PT_USE_OPENBLAS OFF)
             endif()
         else()
             set(PT_USE_OPENBLAS OFF)
@@ -751,17 +796,20 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
                             "/opt/mcst/eml/include. Альтернатива: "
                             "-DPT_USE_EML_BLAS=OFF (fallback на TUDA 6×6 микроядро).")
         endif()
-    elseif(PT_USE_OPENBLAS AND _PT_OPENBLAS_LIB)
+    elseif(_PT_BLAS_PROVIDER STREQUAL "openblas")
         # OpenBLAS fallback. На E16C libopenblas-0.3.27-alt1.e2kv6 нативно
         # собран под v6 — единственный рабочий cblas_sgemm provider там.
         target_link_libraries(aten_cpu PUBLIC ${_PT_OPENBLAS_LIB})
-        if(_PT_OPENBLAS_HDR)
+        # cblas.h OpenBLAS — только если проба выше его приняла; иначе
+        # объявления из TudaCblas.h.
+        if(_PT_OPENBLAS_CBLAS_H)
             target_include_directories(aten_cpu PUBLIC ${_PT_OPENBLAS_HDR})
+            target_compile_definitions(aten_cpu PUBLIC PT_OPENBLAS_CBLAS_H)
         endif()
         # OpenBLAS API совместим с EML (тот же cblas_*). Переиспользуем
         # PT_USE_EML_BLAS define чтобы НЕ дублировать каждый #if в hot_loops.
-        # PT_USE_OPENBLAS_BLAS — дополнительный маркер для TudaBLAS.h header
-        # include (другой путь к cblas.h, без MT_CBLAS_DEFS).
+        # PT_USE_OPENBLAS_BLAS — маркер провайдера для TudaCblas.h (свой путь
+        # к объявлениям, без MT_CBLAS_DEFS и без EML-заголовков).
         target_compile_definitions(aten_cpu PUBLIC PT_USE_EML_BLAS PT_USE_OPENBLAS_BLAS)
         message(STATUS "  BLAS provider: OpenBLAS (link=${_PT_OPENBLAS_LIB})")
     else()
@@ -1238,6 +1286,18 @@ if(PT_BUILD_TESTS)
     )
 
     gtest_discover_tests(aten_tests)
+
+    # Самопроверка объявлений CBLAS Эльбруса на не-E2K хосте: hot_loops.cpp в
+    # конфигурациях провайдеров EML/OpenBLAS на заглушках заголовков. На самом
+    # E2K проверка — настоящая сборка aten_cpu.
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus"
+       AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_test(NAME e2k_blas_headers_selftest
+            COMMAND ${CMAKE_COMMAND} -DCXX=${CMAKE_CXX_COMPILER} -DSRC=${CMAKE_SOURCE_DIR}
+                    -P ${CMAKE_SOURCE_DIR}/cmake/tests/e2k_blas_headers_selftest.cmake)
+        set_tests_properties(e2k_blas_headers_selftest PROPERTIES
+            SKIP_REGULAR_EXPRESSION "SKIP:")
+    endif()
 
     # Autograd Test executable
     add_executable(autograd_tests
