@@ -104,13 +104,17 @@ inline GradScaler make_disabled_scaler() {
 // Helper: Cast model parameters to half precision
 // ============================================================================
 
+// Module::named_parameters() yields (name, Parameter*) pairs. set_data() keeps
+// the Parameter object (optimizers hold Parameter*) and re-establishes its
+// requires_grad / autograd metadata for the new tensor.
+
 // Cast all model parameters to FP16
 template<typename Module>
 void half(Module& module) {
     for (auto& [name, param] : module.named_parameters()) {
-        if (param.data().dtype() == c10::ScalarType::Float ||
-            param.data().dtype() == c10::ScalarType::Double) {
-            param.data() = param.data().to(c10::ScalarType::Half);
+        if (param->data().dtype() == c10::ScalarType::Float ||
+            param->data().dtype() == c10::ScalarType::Double) {
+            param->set_data(param->data().to(c10::ScalarType::Half));
         }
     }
 }
@@ -119,9 +123,9 @@ void half(Module& module) {
 template<typename Module>
 void bfloat16(Module& module) {
     for (auto& [name, param] : module.named_parameters()) {
-        if (param.data().dtype() == c10::ScalarType::Float ||
-            param.data().dtype() == c10::ScalarType::Double) {
-            param.data() = param.data().to(c10::ScalarType::BFloat16);
+        if (param->data().dtype() == c10::ScalarType::Float ||
+            param->data().dtype() == c10::ScalarType::Double) {
+            param->set_data(param->data().to(c10::ScalarType::BFloat16));
         }
     }
 }
@@ -130,9 +134,9 @@ void bfloat16(Module& module) {
 template<typename Module>
 void float32(Module& module) {
     for (auto& [name, param] : module.named_parameters()) {
-        if (param.data().dtype() == c10::ScalarType::Half ||
-            param.data().dtype() == c10::ScalarType::BFloat16) {
-            param.data() = param.data().to(c10::ScalarType::Float);
+        if (param->data().dtype() == c10::ScalarType::Half ||
+            param->data().dtype() == c10::ScalarType::BFloat16) {
+            param->set_data(param->data().to(c10::ScalarType::Float));
         }
     }
 }

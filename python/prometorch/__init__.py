@@ -316,46 +316,198 @@ def manual_seed(seed: int):
 
 
 # ============================================================================
-# AMP (Automatic Mixed Precision) — no-op shims for PIR compatibility
+# AMP (Automatic Mixed Precision) — thin wrappers over the C++ torch::amp
 # ============================================================================
+# prometorch.amp.autocast switches the same thread-local state that the C++
+# Linear / Conv2d autocast preamble reads (python/csrc/amp_bindings.cpp);
+# prometorch.amp.GradScaler is torch::amp::GradScaler: real loss scaling,
+# per-optimizer inf/nan skip, dynamic backoff/growth, state_dict.
+# Limitation (explicit, not silent): PromeTorch has no Half/BFloat16 compute
+# kernels for Linear/Conv2d, so ops reached under an enabled lower-precision
+# autocast raise instead of quietly running in FP32.
+
+def _amp_c():
+    _mod = globals().get("_C_module")
+    if not _C_AVAILABLE or _mod is None or not hasattr(_mod, "amp"):
+        raise RuntimeError(
+            "prometorch.amp requires the _C extension with AMP bindings "
+            f"(_C error: {_C_ERROR or 'amp bindings missing, rebuild _C'})")
+    return _mod.amp
+
+
+def _amp_device_type(device_type):
+    if isinstance(device_type, str):
+        name = device_type.split(":", 1)[0].strip().lower()
+    else:
+        dev_t = getattr(device_type, "type", device_type)   # prometorch.device -> DeviceType
+        name = str(getattr(dev_t, "name", dev_t)).lower()
+    if name not in ("cuda", "cpu"):
+        raise RuntimeError(
+            f"User specified an unsupported autocast device_type '{device_type}' "
+            "(supported: 'cuda', 'cpu')")
+    return name
+
+
+def _amp_lowp_dtypes():
+    _amp_c()                                   # raises without _C
+    _dt = globals()["_C_module"].dtype
+    return {"float16": _dt.float16, "half": _dt.float16, "bfloat16": _dt.bfloat16}
+
 
 class _AutocastContext:
-    """No-op autocast context manager"""
-    def __init__(self, device_type='cuda', dtype=None, enabled=True):
-        pass
+    """``prometorch.amp.autocast(device_type, dtype=None, enabled=True, cache_enabled=None)``
+
+    Context manager / decorator mirroring ``torch.autocast``: on entry it saves
+    and sets the C++ thread-local autocast state of ``device_type`` ('cuda' or
+    'cpu'), on exit (also on exceptions) it restores it. Default dtype is
+    float16 for 'cuda' and bfloat16 for 'cpu'; any other dtype disables autocast
+    with a warning, as in PyTorch. ``cache_enabled`` is accepted for API
+    compatibility (there is no cast cache).
+    """
+
+    def __init__(self, device_type='cuda', dtype=None, enabled=True, cache_enabled=None):
+        import warnings as _w
+        amp_c = _amp_c()                        # fail loudly without _C: never a silent no-op
+        self.device = _amp_device_type(device_type)
+        lowp = _amp_lowp_dtypes()
+        if dtype is None:
+            dtype = lowp["float16"] if self.device == "cuda" else lowp["bfloat16"]
+        elif isinstance(dtype, str):
+            if dtype not in lowp:
+                raise ValueError(f"autocast: unknown dtype name '{dtype}'")
+            dtype = lowp[dtype]
+        self.fast_dtype = dtype
+        self._enabled = bool(enabled)
+        if self._enabled and dtype not in (lowp["float16"], lowp["bfloat16"]):
+            _w.warn(f"In {self.device} autocast, but the target dtype {dtype} is not supported. "
+                    "Disabling autocast (supported: float16, bfloat16).", stacklevel=2)
+            self._enabled = False
+        if self._enabled and self.device == "cuda" and not cuda_is_available():
+            _w.warn("User provided device_type of 'cuda', but CUDA is not available. Disabling",
+                    stacklevel=2)
+            self._enabled = False
+        self._amp_c = amp_c
+        self._prev = []
+
     def __enter__(self):
+        c = self._amp_c
+        self._prev.append((c.is_autocast_enabled(self.device), c.get_autocast_dtype(self.device)))
+        c.set_autocast_dtype(self.device, self.fast_dtype)
+        c.set_autocast_enabled(self.device, self._enabled)
         return self
-    def __exit__(self, *args):
-        pass
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._prev:
+            enabled, dtype = self._prev.pop()
+            self._amp_c.set_autocast_dtype(self.device, dtype)
+            self._amp_c.set_autocast_enabled(self.device, enabled)
+        return False  # never swallow exceptions
+
+    def __call__(self, func):
+        import functools
+        device, dtype, enabled = self.device, self.fast_dtype, self._enabled
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            with _AutocastContext(device, dtype=dtype, enabled=enabled):
+                return func(*args, **kwargs)
+        return wrapper
+
 
 class _GradScaler:
-    """No-op GradScaler for compatibility"""
-    def __init__(self, device='cuda', enabled=True):
-        self._enabled = enabled
-        self._scale = 1.0
+    """``prometorch.amp.GradScaler`` — the C++ ``torch::amp::GradScaler``.
 
-    def scale(self, loss):
-        return loss
+    ``scale(loss)`` multiplies by the current scale (graph preserved);
+    ``unscale_(opt)`` divides the optimizer's gradients by the scale in place of
+    ``param.grad`` and records inf/nan per optimizer; ``step(opt)`` skips
+    ``opt.step()`` when that optimizer's gradients are not finite;
+    ``update()`` backs off if any optimizer overflowed, else grows after
+    ``growth_interval`` finite iterations. Works for gradients on CPU (Float,
+    Double, Half, BFloat16) and CUDA (Float). ``device`` is accepted for API
+    compatibility; the scaler follows the device of each gradient.
+    """
+
+    def __init__(self, device='cuda', init_scale=2.0 ** 16, growth_factor=2.0,
+                 backoff_factor=0.5, growth_interval=2000, enabled=True):
+        self._device = device
+        self._enabled = bool(enabled)
+        self._impl = _amp_c().GradScaler(float(init_scale), float(growth_factor),
+                                         float(backoff_factor), int(growth_interval),
+                                         self._enabled)
+
+    def scale(self, outputs):
+        if isinstance(outputs, (list, tuple)):
+            return type(outputs)(self.scale(o) for o in outputs)
+        return self._impl.scale(outputs)
 
     def unscale_(self, optimizer):
-        pass
+        self._impl.unscale_(optimizer)
 
-    def step(self, optimizer):
-        optimizer.step()
+    def step(self, optimizer, *args, **kwargs):
+        if args or kwargs:
+            raise TypeError("GradScaler.step: optimizer closures/arguments are not supported "
+                            "by prometorch optimizers")
+        self._impl.step(optimizer)
+        return None
 
-    def update(self):
-        pass
+    def update(self, new_scale=None):
+        if new_scale is not None and not isinstance(new_scale, (int, float)):
+            new_scale = float(new_scale.item()) if hasattr(new_scale, "item") else float(new_scale)
+        self._impl.update(new_scale)
+
+    def get_scale(self):
+        return self._impl.get_scale() if self._enabled else 1.0
+
+    def is_enabled(self):
+        return self._enabled
+
+    def found_inf(self):
+        return self._impl.found_inf()
+
+    def get_growth_factor(self):
+        return self._impl.get_growth_factor()
+
+    def set_growth_factor(self, new_factor):
+        self._impl.set_growth_factor(float(new_factor))
+
+    def get_backoff_factor(self):
+        return self._impl.get_backoff_factor()
+
+    def set_backoff_factor(self, new_factor):
+        self._impl.set_backoff_factor(float(new_factor))
+
+    def get_growth_interval(self):
+        return self._impl.get_growth_interval()
+
+    def set_growth_interval(self, new_interval):
+        self._impl.set_growth_interval(int(new_interval))
 
     def state_dict(self):
-        return {'scale': self._scale}
+        return dict(self._impl.state_dict()) if self._enabled else {}
 
     def load_state_dict(self, state_dict):
-        self._scale = state_dict.get('scale', 1.0)
+        if not self._enabled:
+            return
+        if len(state_dict) == 0:
+            raise RuntimeError("The source state dict is empty, possibly because it was saved "
+                               "from a disabled instance of GradScaler.")
+        self._impl.load_state_dict(dict(state_dict))
+
+
+def _amp_is_autocast_enabled(device_type='cuda'):
+    return _amp_c().is_autocast_enabled(_amp_device_type(device_type))
+
+
+def _amp_get_autocast_dtype(device_type='cuda'):
+    return _amp_c().get_autocast_dtype(_amp_device_type(device_type))
+
 
 # Create amp submodule
 class _AmpModule:
     autocast = _AutocastContext
     GradScaler = _GradScaler
+    is_autocast_enabled = staticmethod(_amp_is_autocast_enabled)
+    get_autocast_dtype = staticmethod(_amp_get_autocast_dtype)
 
 amp = _AmpModule()
 

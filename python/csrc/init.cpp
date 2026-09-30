@@ -28,6 +28,7 @@ void init_autograd_bindings(py::module& m);
 void init_nn_bindings(py::module& m);
 void init_optim_bindings(py::module& m);
 void init_new_bindings(py::module& m);  // bindings_new.cpp — submodules
+void init_amp_bindings(py::module& m);  // amp_bindings.cpp — _C.amp (autocast state, GradScaler)
 
 // ============================================================================
 // Device Bindings
@@ -218,6 +219,9 @@ PYBIND11_MODULE(_C, m) {
     // jit, vision, quantization, forward-AD / vmap, serve.
     // Creates submodules directly on `m` (e.g. m.parallel, m.distributed, ...).
     init_new_bindings(m);
+
+    // Automatic mixed precision: _C.amp (after optim: GradScaler takes Optimizer&).
+    init_amp_bindings(m);
 
     // CUDA availability
     m.def("cuda_is_available", []() {

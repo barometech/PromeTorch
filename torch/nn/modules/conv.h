@@ -395,15 +395,22 @@ public:
             torch::amp::policy_for("conv2d") == torch::amp::CastPolicy::FP16)
         {
             auto target = torch::amp::get_autocast_dtype(input_orig.device().type());
+            // Every floating-point argument is cast on its own (PyTorch autocast
+            // semantics) — see Linear::forward.
             if (c10::isFloatingType(input_orig.dtype()) &&
                 input_orig.dtype() != target)
             {
                 input_cast = torch::autograd::to_autograd(input_orig, target);
-                W_cast     = torch::autograd::to_autograd(W_orig, target);
                 input_p = &input_cast;
-                W_p     = &W_cast;
-                if (has_bias_) {
-                    auto* bias_param = get_parameter("bias");
+            }
+            if (c10::isFloatingType(W_orig.dtype()) && W_orig.dtype() != target) {
+                W_cast = torch::autograd::to_autograd(W_orig, target);
+                W_p    = &W_cast;
+            }
+            if (has_bias_) {
+                auto* bias_param = get_parameter("bias");
+                if (c10::isFloatingType(bias_param->data().dtype()) &&
+                    bias_param->data().dtype() != target) {
                     bias_cast = torch::autograd::to_autograd(
                         bias_param->data(), target);
                     bias_overridden = true;
@@ -457,6 +464,14 @@ public:
         // CPU im2col + GEMM implementation
         Tensor inp = input.is_contiguous() ? input : input.contiguous();
         Tensor weight = W.is_contiguous() ? W : W.contiguous();
+
+        // The kernel below works on raw float* buffers: any other dtype (e.g. the
+        // autocast target dtype) would be reinterpreted as float -> garbage output
+        // or out-of-bounds reads. Refuse explicitly instead.
+        PT_CHECK_MSG(inp.dtype() == c10::ScalarType::Float &&
+                     weight.dtype() == c10::ScalarType::Float,
+                     "Conv2d: the CPU kernel supports Float32 only (input ",
+                     c10::toString(inp.dtype()), ", weight ", c10::toString(weight.dtype()), ")");
 
         int64_t batch_size = inp.size(0);
         int64_t in_height = inp.size(2);
@@ -525,6 +540,9 @@ public:
             Tensor bias_data_tensor = bias_overridden
                 ? bias_cast
                 : get_parameter("bias")->data();
+            PT_CHECK_MSG(bias_data_tensor.dtype() == c10::ScalarType::Float,
+                         "Conv2d: the CPU kernel supports Float32 only (bias ",
+                         c10::toString(bias_data_tensor.dtype()), ")");
             const float* bias_data = bias_data_tensor.data_ptr<float>();
 
             for (int64_t n = 0; n < batch_size; ++n) {

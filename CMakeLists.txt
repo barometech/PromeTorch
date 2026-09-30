@@ -1284,6 +1284,9 @@ if(PT_BUILD_TESTS)
     # Comprehensive Optimizer Tests (all 9 optimizers)
     add_executable(optimizer_tests
         test/cpp/test_optimizers.cpp
+        test/cpp/test_amp.cpp
+        test/cpp/test_amp_api.cpp
+        test/cpp/test_amp_second_tu.cpp
     )
 
     target_link_libraries(optimizer_tests
@@ -1294,6 +1297,15 @@ if(PT_BUILD_TESTS)
     )
 
     gtest_discover_tests(optimizer_tests)
+
+    # GradScaler inf/nan detection in a finite-math TU (E2K builds compile every
+    # TU with LCC -ffast, a superset of -ffast-math).
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_executable(amp_fastmath_tests test/cpp/test_amp_fastmath.cpp)
+        target_compile_options(amp_fastmath_tests PRIVATE -ffinite-math-only)
+        target_link_libraries(amp_fastmath_tests PRIVATE torch_optim GTest::gtest GTest::gtest_main)
+        gtest_discover_tests(amp_fastmath_tests)
+    endif()
 
     # Data Loading Test executable
     add_executable(data_tests
@@ -1579,6 +1591,7 @@ if(PT_BUILD_PYTHON)
         python/csrc/nn_bindings.cpp
         python/csrc/optim_bindings.cpp
         python/csrc/bindings_new.cpp
+        python/csrc/amp_bindings.cpp
     )
 
     target_include_directories(_C PRIVATE

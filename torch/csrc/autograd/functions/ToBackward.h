@@ -34,7 +34,11 @@ struct ToBackward : public Node {
         if (grad.dtype() == source_dtype_) {
             return {grad};
         }
-        return {grad.to(source_dtype_)};
+        // Tensor::to(dtype) copies the buffer linearly (ignores strides/offset),
+        // and upstream nodes such as TBackward hand over non-contiguous views:
+        // cast a contiguous copy so element (i,j) stays element (i,j).
+        const Tensor g = grad.is_contiguous() ? grad : grad.contiguous();
+        return {g.to(source_dtype_)};
     }
 
     std::string name() const override { return "ToBackward"; }
