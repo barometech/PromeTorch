@@ -23,6 +23,19 @@ Supported architectures (everything else needs a per-arch mapping):
     * GPT2Model       (decoder, learned positional embeddings, causal mask)
     * LlamaModel      (decoder, RoPE, RMSNorm, SwiGLU FFN)
 
+Contract (audit A07 / R21)
+--------------------------
+* **Inference only.**  The forward pass mixes prometorch ops with NumPy
+  (attention, norms, embeddings), so outputs carry no autograd graph and
+  ``output.backward()`` raises.  There is no training path.
+* ``model(input_ids, token_type_ids=None, attention_mask=None)`` returns the
+  last hidden state (HF ``AutoModel`` semantics, no LM / pooler heads).
+* Unsupported configuration features (``rope_scaling``, unknown activations,
+  ...) raise ``NotImplementedError`` instead of being silently ignored.
+* ``AutoTokenizer`` delegates to the HF ``tokenizers`` package when it is
+  installed (exact HF ids).  Without it only BERT WordPiece is implemented
+  natively; byte-level BPE raises instead of returning approximate ids.
+
 Design
 ------
 We do **not** try to reuse the framework's C++ transformer modules — they
@@ -137,13 +150,31 @@ def _linear(x: "_C.Tensor", weight: "_C.Tensor", bias: Optional["_C.Tensor"]) ->
     return out
 
 
-def _gelu(x: "_C.Tensor") -> "_C.Tensor":
-    """Exact GELU (BERT uses approximate sometimes; close enough for inference)."""
-    # 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-    c = math.sqrt(2.0 / math.pi)
-    x3 = x * x * x
-    inner = (x + x3 * 0.044715) * c
-    return x * 0.5 * (inner.tanh() + 1.0)
+_GELU_TANH = {"gelu_new", "gelu_pytorch_tanh", "gelu_fast"}
+_GELU_EXACT = {"gelu"}
+
+
+def _gelu_approx_flag(act: str) -> bool:
+    """True -> tanh approximation, False -> exact erf GELU.  HF BERT's default
+    ``hidden_act="gelu"`` is the exact erf form; the old shim always used the
+    tanh approximation (hidden-state error ~7e-4 on a 2-layer model)."""
+    if act in _GELU_TANH:
+        return True
+    if act in _GELU_EXACT:
+        return False
+    raise NotImplementedError(f"transformers_compat: activation {act!r} is not supported")
+
+
+def _gelu(x: "_C.Tensor", approximate: bool = False) -> "_C.Tensor":
+    return _C.nn.functional.gelu(x, "tanh" if approximate else "none")
+
+
+def _key_mask_bias(attention_mask, bsz: int, seq: int):
+    """Additive (bsz, 1, 1, seq) bias: 0 for attended keys, -1e9 for padding."""
+    if attention_mask is None:
+        return None
+    m = np.asarray(attention_mask).astype(np.float32).reshape(bsz, 1, 1, seq)
+    return (1.0 - m) * np.float32(-1e9)
 
 
 def _silu(x: "_C.Tensor") -> "_C.Tensor":
@@ -285,8 +316,13 @@ _TORCH_DTYPE_TO_NP = {
     "CharStorage":  (np.dtype("int8"), 1),
     "ByteStorage":  (np.dtype("uint8"), 1),
     "BoolStorage":  (np.dtype("bool"), 1),
-    "BFloat16Storage": (None, 2),
+    "BFloat16Storage": (np.dtype("uint16"), 2),   # decoded to float32 below
 }
+
+
+def _rebuild_parameter(data, requires_grad=False, backward_hooks=None, *_):
+    """torch._utils._rebuild_parameter: a Parameter wrapping a rebuilt tensor."""
+    return data
 
 
 class _TorchUnpickler(pickle.Unpickler):
@@ -301,13 +337,18 @@ class _TorchUnpickler(pickle.Unpickler):
         if module == "collections" and name == "OrderedDict":
             from collections import OrderedDict
             return OrderedDict
+        if module == "torch._utils" and name == "_rebuild_parameter":
+            return _rebuild_parameter
         if module == "torch" and name in _TORCH_DTYPE_TO_NP:
             # ``torch.FloatStorage`` etc. — return a callable so pickle can
             # call it with no args; we just return the name string.
             dtype_name = name
             return lambda: dtype_name
-        # Unknown class — return a dummy that swallows everything
-        return _UnknownTorchObject
+        # Failure policy (audit A07/R21): an unknown class used to become a
+        # silent dummy object, so its tensors vanished from the state dict.
+        raise pickle.UnpicklingError(
+            f"pytorch_model.bin: unsupported pickle class {module}.{name}; "
+            "only plain tensor state dicts are supported (export to safetensors)")
 
     def persistent_load(self, pid):
         # pid format: ('storage', storage_type, key, location, numel)
@@ -357,15 +398,27 @@ def _load_pytorch_bin(path: str) -> Dict[str, np.ndarray]:
                 continue
             np_dtype_info = _TORCH_DTYPE_TO_NP.get(stor.dtype_str)
             if np_dtype_info is None or np_dtype_info[0] is None:
-                # bf16 or unknown — skip; advise user to use safetensors
-                warnings.warn(f"Skipping {name}: dtype {stor.dtype_str} not natively supported")
-                continue
+                raise ValueError(f"{name}: storage dtype {stor.dtype_str} is not supported")
             np_dtype = np_dtype_info[0]
-            arr = np.frombuffer(raw, dtype=np_dtype, count=stor.num_elem)
-            # Apply offset, then reshape with strides if non-contiguous
-            arr = arr[value.storage_offset:value.storage_offset + int(np.prod(value.size))]
-            arr = arr.reshape(value.size)
-            out[name] = arr.copy()
+            if len(raw) < stor.num_elem * np_dtype.itemsize:
+                raise ValueError(f"{name}: storage {stor.key} is truncated")
+            base = np.frombuffer(raw, dtype=np_dtype, count=stor.num_elem)
+            # Honour storage_offset AND strides (views / transposed tensors
+            # were previously re-read as if they were contiguous).
+            size, stride, off = tuple(value.size), tuple(value.stride), int(value.storage_offset)
+            if any(d == 0 for d in size):
+                arr = np.zeros(size, dtype=np_dtype)
+            else:
+                last = off + sum((d - 1) * st for d, st in zip(size, stride))
+                if off < 0 or any(st < 0 for st in stride) or last >= stor.num_elem:
+                    raise ValueError(f"{name}: tensor view (offset {off}, size {size}, stride {stride}) "
+                                     f"exceeds its storage of {stor.num_elem} elements")
+                arr = np.lib.stride_tricks.as_strided(
+                    base[off:], shape=size, strides=tuple(st * np_dtype.itemsize for st in stride))
+            arr = np.array(arr, copy=True)
+            if stor.dtype_str == "BFloat16Storage":
+                arr = (arr.astype(np.uint32) << 16).view(np.float32)
+            out[name] = arr
         return out
 
 
@@ -394,10 +447,10 @@ class _ModelBase:
     def _load(self, state: Dict[str, np.ndarray]) -> None:
         raise NotImplementedError
 
-    def __call__(self, input_ids: np.ndarray) -> "_C.Tensor":
-        return self.forward(input_ids)
+    def __call__(self, input_ids: np.ndarray, **kwargs) -> "_C.Tensor":
+        return self.forward(np.asarray(input_ids), **kwargs)
 
-    def forward(self, input_ids: np.ndarray) -> "_C.Tensor":
+    def forward(self, input_ids: np.ndarray, **kwargs) -> "_C.Tensor":
         raise NotImplementedError
 
 
@@ -408,6 +461,9 @@ class BertModel(_ModelBase):
 
     def _load(self, state: Dict[str, np.ndarray]) -> None:
         cfg = self.config
+        self.gelu_tanh = _gelu_approx_flag(cfg.get("hidden_act", "gelu"))
+        if cfg.get("position_embedding_type", "absolute") != "absolute":
+            raise NotImplementedError("transformers_compat BERT: only absolute position embeddings are supported")
         # Some HF dumps prefix everything with 'bert.'
         prefix = "bert." if any(k.startswith("bert.") for k in state) else ""
         self.prefix = prefix
@@ -432,21 +488,28 @@ class BertModel(_ModelBase):
             self._put(f"{base}.output.LayerNorm.weight", state)
             self._put(f"{base}.output.LayerNorm.bias", state)
 
-    def forward(self, input_ids: np.ndarray) -> "_C.Tensor":
+    def forward(self, input_ids: np.ndarray, token_type_ids=None, attention_mask=None) -> "_C.Tensor":
         cfg = self.config
         prefix = self.prefix
         bsz, seq = input_ids.shape
         H = cfg["hidden_size"]
         n_heads = cfg["num_attention_heads"]
         head_dim = H // n_heads
+        key_bias = _key_mask_bias(attention_mask, bsz, seq)
 
         positions = np.arange(seq, dtype=np.int64)[None, :].repeat(bsz, axis=0)
         x = _np(_embedding(self.params[f"{prefix}embeddings.word_embeddings.weight"], input_ids))
         x = x + _np(_embedding(self.params[f"{prefix}embeddings.position_embeddings.weight"], positions))
         tt_key = f"{prefix}embeddings.token_type_embeddings.weight"
         if tt_key in self.params:
-            tt = _embedding(self.params[tt_key], np.zeros_like(input_ids, dtype=np.int64))
+            # segment ids (the old shim always used segment 0 -> sentence-pair
+            # inputs silently got the wrong embeddings)
+            tt_ids = np.zeros_like(input_ids, dtype=np.int64) if token_type_ids is None \
+                else np.asarray(token_type_ids, dtype=np.int64)
+            tt = _embedding(self.params[tt_key], tt_ids)
             x = x + _np(tt)
+        elif token_type_ids is not None:
+            raise ValueError("token_type_ids given but the checkpoint has no token_type_embeddings")
         x = _t(x)
         x = _layer_norm(x, self.params[f"{prefix}embeddings.LayerNorm.weight"],
                         self.params[f"{prefix}embeddings.LayerNorm.bias"],
@@ -466,6 +529,8 @@ class BertModel(_ModelBase):
             k_np = _np(k).reshape(bsz, seq, n_heads, head_dim).transpose(0, 2, 1, 3)
             v_np = _np(v).reshape(bsz, seq, n_heads, head_dim).transpose(0, 2, 1, 3)
             scores = np.einsum("bnsd,bntd->bnst", q_np, k_np) / math.sqrt(head_dim)
+            if key_bias is not None:
+                scores = scores + key_bias
             attn = _np(_softmax_lastdim(_t(scores)))
             ctx = np.einsum("bnst,bntd->bnsd", attn, v_np)
             ctx = ctx.transpose(0, 2, 1, 3).reshape(bsz, seq, H)
@@ -479,7 +544,7 @@ class BertModel(_ModelBase):
             # FFN
             mid = _linear(x, self.params[f"{base}.intermediate.dense.weight"],
                           self.params[f"{base}.intermediate.dense.bias"])
-            mid = _gelu(mid)
+            mid = _gelu(mid, self.gelu_tanh)
             ffn_out = _linear(mid, self.params[f"{base}.output.dense.weight"],
                               self.params[f"{base}.output.dense.bias"])
             x = _layer_norm(_t(_np(x) + _np(ffn_out)),
@@ -498,6 +563,7 @@ class GPT2Model(_ModelBase):
         cfg = self.config
         prefix = "transformer." if any(k.startswith("transformer.") for k in state) else ""
         self.prefix = prefix
+        self.gelu_tanh = _gelu_approx_flag(cfg.get("activation_function", "gelu_new"))
         self._put(f"{prefix}wte.weight", state)
         self._put(f"{prefix}wpe.weight", state)
         for i in range(cfg["n_layer"]):
@@ -522,7 +588,7 @@ class GPT2Model(_ModelBase):
         """GPT2 Conv1D = x @ W + b, where W is (in, out) (NOT transposed)."""
         return x_np @ _np(W) + _np(b)
 
-    def forward(self, input_ids: np.ndarray) -> "_C.Tensor":
+    def forward(self, input_ids: np.ndarray, attention_mask=None) -> "_C.Tensor":
         cfg = self.config
         prefix = self.prefix
         bsz, seq = input_ids.shape
@@ -535,6 +601,9 @@ class GPT2Model(_ModelBase):
         x = _np(_embedding(self.params[f"{prefix}wte.weight"], input_ids))
         x = x + _np(_embedding(self.params[f"{prefix}wpe.weight"], positions))
         causal = _causal_mask(seq)
+        key_bias = _key_mask_bias(attention_mask, bsz, seq)
+        if key_bias is not None:
+            causal = causal[None, None, :, :] + key_bias
 
         for i in range(cfg["n_layer"]):
             base = f"{prefix}h.{i}"
@@ -559,7 +628,7 @@ class GPT2Model(_ModelBase):
                                       self.params[f"{base}.ln_2.bias"], eps))
             mid = self._conv1d(x_norm2, self.params[f"{base}.mlp.c_fc.weight"],
                                self.params[f"{base}.mlp.c_fc.bias"])
-            mid = _np(_gelu(_t(mid)))
+            mid = _np(_gelu(_t(mid), self.gelu_tanh))
             ffn_out = self._conv1d(mid, self.params[f"{base}.mlp.c_proj.weight"],
                                    self.params[f"{base}.mlp.c_proj.bias"])
             x = x + ffn_out
@@ -578,33 +647,44 @@ class LlamaModel(_ModelBase):
         cfg = self.config
         prefix = "model." if any(k.startswith("model.") for k in state) else ""
         self.prefix = prefix
+        # Features the shim does not implement must not be silently ignored
+        # (old behaviour: rope_scaling / attention_bias ignored -> wrong outputs).
+        rs = cfg.get("rope_scaling")
+        if rs and (rs.get("rope_type", rs.get("type", "default")) not in ("default", None)):
+            raise NotImplementedError(f"transformers_compat Llama: rope_scaling {rs!r} is not supported")
+        if cfg.get("hidden_act", "silu") != "silu":
+            raise NotImplementedError(f"transformers_compat Llama: hidden_act {cfg.get('hidden_act')!r} is not supported")
         self._put(f"{prefix}embed_tokens.weight", state)
         for i in range(cfg["num_hidden_layers"]):
             base = f"{prefix}layers.{i}"
             self._put(f"{base}.input_layernorm.weight", state)
-            self._put(f"{base}.self_attn.q_proj.weight", state)
-            self._put(f"{base}.self_attn.k_proj.weight", state)
-            self._put(f"{base}.self_attn.v_proj.weight", state)
-            self._put(f"{base}.self_attn.o_proj.weight", state)
+            for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                self._put(f"{base}.self_attn.{proj}.weight", state)
+                self._maybe(f"{base}.self_attn.{proj}.bias", state)      # attention_bias=True
             self._put(f"{base}.post_attention_layernorm.weight", state)
-            self._put(f"{base}.mlp.gate_proj.weight", state)
-            self._put(f"{base}.mlp.up_proj.weight", state)
-            self._put(f"{base}.mlp.down_proj.weight", state)
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                self._put(f"{base}.mlp.{proj}.weight", state)
+                self._maybe(f"{base}.mlp.{proj}.bias", state)             # mlp_bias=True
         self._put(f"{prefix}norm.weight", state)
 
-    def forward(self, input_ids: np.ndarray) -> "_C.Tensor":
+    def forward(self, input_ids: np.ndarray, attention_mask=None) -> "_C.Tensor":
         cfg = self.config
         prefix = self.prefix
         bsz, seq = input_ids.shape
         H = cfg["hidden_size"]
         n_heads = cfg["num_attention_heads"]
         n_kv = cfg.get("num_key_value_heads", n_heads)
-        head_dim = H // n_heads
+        head_dim = cfg.get("head_dim") or H // n_heads
         rope_base = cfg.get("rope_theta", 10000.0)
         eps = cfg.get("rms_norm_eps", 1e-6)
+        P = self.params
+        bias = lambda name: P.get(name)   # noqa: E731  (optional projection bias)
 
         cos, sin = _rope_cos_sin(seq, head_dim, base=rope_base)
         causal = _causal_mask(seq)
+        key_bias = _key_mask_bias(attention_mask, bsz, seq)
+        if key_bias is not None:
+            causal = causal[None, None, :, :] + key_bias
         kv_repeat = n_heads // n_kv
 
         x = _embedding(self.params[f"{prefix}embed_tokens.weight"], input_ids)
@@ -612,9 +692,9 @@ class LlamaModel(_ModelBase):
         for i in range(cfg["num_hidden_layers"]):
             base = f"{prefix}layers.{i}"
             x_norm = _rms_norm(x, self.params[f"{base}.input_layernorm.weight"], eps)
-            q = _linear(x_norm, self.params[f"{base}.self_attn.q_proj.weight"], None)
-            k = _linear(x_norm, self.params[f"{base}.self_attn.k_proj.weight"], None)
-            v = _linear(x_norm, self.params[f"{base}.self_attn.v_proj.weight"], None)
+            q = _linear(x_norm, P[f"{base}.self_attn.q_proj.weight"], bias(f"{base}.self_attn.q_proj.bias"))
+            k = _linear(x_norm, P[f"{base}.self_attn.k_proj.weight"], bias(f"{base}.self_attn.k_proj.bias"))
+            v = _linear(x_norm, P[f"{base}.self_attn.v_proj.weight"], bias(f"{base}.self_attn.v_proj.bias"))
             q_np = _np(q).reshape(bsz, seq, n_heads, head_dim).transpose(0, 2, 1, 3)
             k_np = _np(k).reshape(bsz, seq, n_kv,    head_dim).transpose(0, 2, 1, 3)
             v_np = _np(v).reshape(bsz, seq, n_kv,    head_dim).transpose(0, 2, 1, 3)
@@ -626,16 +706,16 @@ class LlamaModel(_ModelBase):
             scores = np.einsum("bnsd,bntd->bnst", q_np, k_np) / math.sqrt(head_dim)
             scores = scores + causal
             attn = _np(_softmax_lastdim(_t(scores)))
-            ctx = np.einsum("bnst,bntd->bnsd", attn, v_np).transpose(0, 2, 1, 3).reshape(bsz, seq, H)
+            ctx = np.einsum("bnst,bntd->bnsd", attn, v_np).transpose(0, 2, 1, 3).reshape(bsz, seq, n_heads * head_dim)
             attn_out = _linear(_t(ctx),
-                               self.params[f"{base}.self_attn.o_proj.weight"], None)
+                               P[f"{base}.self_attn.o_proj.weight"], bias(f"{base}.self_attn.o_proj.bias"))
             x = _t(_np(x) + _np(attn_out))
 
             x_norm2 = _rms_norm(x, self.params[f"{base}.post_attention_layernorm.weight"], eps)
-            gate = _linear(x_norm2, self.params[f"{base}.mlp.gate_proj.weight"], None)
-            up = _linear(x_norm2, self.params[f"{base}.mlp.up_proj.weight"], None)
+            gate = _linear(x_norm2, P[f"{base}.mlp.gate_proj.weight"], bias(f"{base}.mlp.gate_proj.bias"))
+            up = _linear(x_norm2, P[f"{base}.mlp.up_proj.weight"], bias(f"{base}.mlp.up_proj.bias"))
             ffn = _linear(_silu(gate) * up,
-                          self.params[f"{base}.mlp.down_proj.weight"], None)
+                          P[f"{base}.mlp.down_proj.weight"], bias(f"{base}.mlp.down_proj.bias"))
             x = _t(_np(x) + _np(ffn))
 
         x = _rms_norm(x, self.params[f"{prefix}norm.weight"], eps)
@@ -695,93 +775,207 @@ class AutoModel:
 
 # --- Tokenizer -------------------------------------------------------------
 
-class _SimpleTokenizer:
-    """Very small tokenizer.json reader.
+class _HFTokenizersBackend:
+    """Exact HF tokenization through the ``tokenizers`` package (tokenizer.json)."""
 
-    Supports the two most common templates:
-        * WordPiece (BERT) — vocab + unk_token
-        * Byte-level BPE (GPT-2/Llama via tiktoken-style merges)
+    def __init__(self, path: str):
+        from tokenizers import Tokenizer  # optional dependency
+        self._tok = Tokenizer.from_file(path)
+        self.kind = "tokenizers"
 
-    For unsupported tokenizers we fall back to whitespace splitting and
-    issue a warning. Callers needing perfect token IDs should provide their
-    own pre-encoded ``input_ids``.
-    """
+    def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+        return list(self._tok.encode(text, add_special_tokens=add_special_tokens).ids)
 
-    def __init__(self, tok: dict):
-        self.tok = tok
-        model = tok.get("model", {})
-        self.kind = model.get("type", "Unknown")
-        self.vocab: Dict[str, int] = model.get("vocab", {}) or {}
-        self.merges: List[str] = model.get("merges", []) or []
-        self.unk_token = model.get("unk_token", "[UNK]")
-        self.id_to_token = {v: k for k, v in self.vocab.items()}
+    def decode(self, ids, skip_special_tokens: bool = True) -> str:
+        return self._tok.decode([int(i) for i in ids], skip_special_tokens=skip_special_tokens)
 
-    def encode(self, text: str) -> List[int]:
-        if self.kind in ("BPE", "ByteLevel"):
-            # Crude byte-pair fallback — not exact but enough for self-test
-            ids = []
-            for word in text.split():
-                if word in self.vocab:
-                    ids.append(self.vocab[word])
-                else:
-                    for ch in word:
-                        ids.append(self.vocab.get(ch, self.vocab.get(self.unk_token, 0)))
-            return ids
-        if self.kind == "WordPiece":
-            ids = []
-            for word in text.split():
-                if word in self.vocab:
-                    ids.append(self.vocab[word])
+
+def _is_punct(ch: str) -> bool:
+    import unicodedata
+    cp = ord(ch)
+    if (33 <= cp <= 47) or (58 <= cp <= 64) or (91 <= cp <= 96) or (123 <= cp <= 126):
+        return True
+    return unicodedata.category(ch).startswith("P")
+
+
+def _is_cjk(cp: int) -> bool:
+    return ((0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF) or (0x20000 <= cp <= 0x2A6DF)
+            or (0x2A700 <= cp <= 0x2B73F) or (0x2B740 <= cp <= 0x2B81F) or (0x2B820 <= cp <= 0x2CEAF)
+            or (0xF900 <= cp <= 0xFAFF) or (0x2F800 <= cp <= 0x2FA1F))
+
+
+class _WordPieceTokenizer:
+    """Native BERT tokenizer: BertNormalizer + BertPreTokenizer + WordPiece +
+    [CLS]/[SEP] template, following the HF ``tokenizers`` definitions.
+
+    The old ``_SimpleTokenizer`` split on whitespace only (no lower-casing,
+    accent stripping, punctuation split or special tokens) and returned
+    approximate ids for byte-level BPE without any warning."""
+
+    def __init__(self, vocab: Dict[str, int], unk_token: str = "[UNK]", prefix: str = "##",
+                 max_chars: int = 100, lowercase: bool = True, strip_accents=None,
+                 clean_text: bool = True, handle_cjk: bool = True,
+                 template: Optional[List[str]] = None, specials: Optional[List[str]] = None):
+        self.vocab = vocab
+        self.id_to_token = {v: k for k, v in vocab.items()}
+        self.unk_token, self.prefix, self.max_chars = unk_token, prefix, max_chars
+        self.lowercase = lowercase
+        self.strip_accents = lowercase if strip_accents is None else strip_accents
+        self.clean_text, self.handle_cjk = clean_text, handle_cjk
+        self.template = template or []          # e.g. ["[CLS]", "$A", "[SEP]"]
+        self.specials = set(specials or [])
+        self.kind = "WordPiece"
+
+    def _normalize(self, text: str) -> str:
+        import unicodedata
+        if self.clean_text:
+            out = []
+            for ch in text:
+                cp = ord(ch)
+                if cp == 0 or cp == 0xFFFD:
                     continue
-                # Greedy longest-match
-                pos = 0
-                while pos < len(word):
-                    matched = None
-                    for end in range(len(word), pos, -1):
-                        sub = word[pos:end] if pos == 0 else "##" + word[pos:end]
-                        if sub in self.vocab:
-                            matched = (sub, end)
-                            break
-                    if matched is None:
-                        ids.append(self.vocab.get(self.unk_token, 0))
-                        break
-                    ids.append(self.vocab[matched[0]])
-                    pos = matched[1]
-            return ids
-        warnings.warn(f"Unsupported tokenizer kind {self.kind!r}; falling back to whitespace IDs")
-        return [self.vocab.get(w, 0) for w in text.split()]
+                cat = unicodedata.category(ch)
+                if ch in ("\t", "\n", "\r") or cat == "Zs":
+                    out.append(" ")
+                elif cat.startswith("C"):
+                    continue
+                else:
+                    out.append(ch)
+            text = "".join(out)
+        if self.handle_cjk:
+            text = "".join(f" {c} " if _is_cjk(ord(c)) else c for c in text)
+        if self.strip_accents:
+            text = "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
+        if self.lowercase:
+            text = text.lower()
+        return text
 
-    def decode(self, ids: List[int]) -> str:
+    def _pre_tokenize(self, text: str) -> List[str]:
+        words = []
+        for chunk in text.split():
+            cur = ""
+            for ch in chunk:
+                if _is_punct(ch):
+                    if cur:
+                        words.append(cur)
+                        cur = ""
+                    words.append(ch)
+                else:
+                    cur += ch
+            if cur:
+                words.append(cur)
+        return words
+
+    def _wordpiece(self, word: str) -> List[int]:
+        unk = self.vocab.get(self.unk_token)
+        if len(word) > self.max_chars:
+            return [unk] if unk is not None else []
+        pieces, start = [], 0
+        while start < len(word):
+            end, cur = len(word), None
+            while start < end:
+                sub = word[start:end] if start == 0 else self.prefix + word[start:end]
+                if sub in self.vocab:
+                    cur = sub
+                    break
+                end -= 1
+            if cur is None:
+                return [unk] if unk is not None else []
+            pieces.append(self.vocab[cur])
+            start = end
+        return pieces
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+        ids: List[int] = []
+        for word in self._pre_tokenize(self._normalize(text)):
+            ids.extend(self._wordpiece(word))
+        if not add_special_tokens or not self.template:
+            return ids
+        out: List[int] = []
+        for item in self.template:
+            if item == "$A":
+                out.extend(ids)
+            elif item in self.vocab:
+                out.append(self.vocab[item])
+        return out
+
+    def decode(self, ids, skip_special_tokens: bool = True) -> str:
         toks = [self.id_to_token.get(int(i), "") for i in ids]
-        # Strip wordpiece markers
-        out = []
-        for t in toks:
-            if t.startswith("##"):
-                out.append(t[2:])
-            else:
-                out.append(" " + t)
-        return "".join(out).strip()
+        if skip_special_tokens:
+            toks = [t for t in toks if t not in self.specials]
+        text = " ".join(toks).replace(" " + self.prefix, "")
+        for a, b in ((" .", "."), (" ?", "?"), (" !", "!"), (" ,", ","), (" ' ", "'"),
+                     (" n't", "n't"), (" 'm", "'m"), (" 's", "'s"), (" 've", "'ve"), (" 're", "'re")):
+            text = text.replace(a, b)
+        return text
+
+
+def _wordpiece_from_tokenizer_json(tok: dict) -> _WordPieceTokenizer:
+    model = tok.get("model", {}) or {}
+    norm = tok.get("normalizer") or {}
+    pre = tok.get("pre_tokenizer") or {}
+    if norm.get("type") not in (None, "BertNormalizer") or pre.get("type") not in (None, "BertPreTokenizer"):
+        raise NotImplementedError(
+            f"transformers_compat: WordPiece with normalizer {norm.get('type')!r} / pre_tokenizer "
+            f"{pre.get('type')!r} is not implemented natively; install the `tokenizers` package")
+    template, specials = [], [t.get("content") for t in tok.get("added_tokens", []) if t.get("special")]
+    post = tok.get("post_processor") or {}
+    if post.get("type") == "TemplateProcessing":
+        for item in post.get("single", []):
+            if "SpecialToken" in item:
+                template.append(item["SpecialToken"]["id"])
+            elif "Sequence" in item:
+                template.append("$A")
+    elif post.get("type") == "BertProcessing":
+        template = [post["cls"][0], "$A", post["sep"][0]]
+    elif post:
+        raise NotImplementedError(f"transformers_compat: post_processor {post.get('type')!r} is not implemented")
+    return _WordPieceTokenizer(
+        model.get("vocab", {}) or {}, unk_token=model.get("unk_token", "[UNK]"),
+        prefix=model.get("continuing_subword_prefix", "##"),
+        max_chars=model.get("max_input_chars_per_word", 100),
+        lowercase=norm.get("lowercase", True) if norm else True,
+        strip_accents=norm.get("strip_accents") if norm else None,
+        clean_text=norm.get("clean_text", True) if norm else True,
+        handle_cjk=norm.get("handle_chinese_chars", True) if norm else True,
+        template=template, specials=specials)
 
 
 class AutoTokenizer:
     @staticmethod
-    def from_pretrained(model_dir: str) -> _SimpleTokenizer:
+    def from_pretrained(model_dir: str):
         tok_path = os.path.join(model_dir, "tokenizer.json")
         if os.path.isfile(tok_path):
+            try:
+                return _HFTokenizersBackend(tok_path)       # exact HF behaviour
+            except ImportError:
+                pass
             with open(tok_path, "r", encoding="utf-8") as fp:
                 tok = json.load(fp)
-            return _SimpleTokenizer(tok)
-        # Fallback: build a minimal vocab from vocab.txt (BERT)
+            kind = (tok.get("model") or {}).get("type", "Unknown")
+            if kind == "WordPiece":
+                return _wordpiece_from_tokenizer_json(tok)
+            raise NotImplementedError(
+                f"transformers_compat: {kind} tokenizer.json is only supported through the HF "
+                "`tokenizers` package (pip install tokenizers); the native fallback would produce "
+                "wrong token ids")
+        # BERT-style vocab.txt (+ optional tokenizer_config.json)
         vocab_txt = os.path.join(model_dir, "vocab.txt")
         if os.path.isfile(vocab_txt):
             with open(vocab_txt, "r", encoding="utf-8") as fp:
-                vocab = {line.strip(): i for i, line in enumerate(fp)}
-            return _SimpleTokenizer({"model": {"type": "WordPiece", "vocab": vocab}})
-        vocab_json = os.path.join(model_dir, "vocab.json")
-        if os.path.isfile(vocab_json):
-            with open(vocab_json, "r", encoding="utf-8") as fp:
-                vocab = json.load(fp)
-            return _SimpleTokenizer({"model": {"type": "BPE", "vocab": vocab}})
+                vocab = {line.rstrip("\n"): i for i, line in enumerate(fp)}
+            lower = True
+            cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+            if os.path.isfile(cfg_path):
+                with open(cfg_path, "r", encoding="utf-8") as fp:
+                    lower = bool(json.load(fp).get("do_lower_case", True))
+            template = ["[CLS]", "$A", "[SEP]"] if ("[CLS]" in vocab and "[SEP]" in vocab) else []
+            specials = [t for t in ("[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]") if t in vocab]
+            return _WordPieceTokenizer(vocab, lowercase=lower, template=template, specials=specials)
+        if os.path.isfile(os.path.join(model_dir, "vocab.json")):
+            raise NotImplementedError(
+                "transformers_compat: byte-level BPE (vocab.json + merges.txt) requires the HF "
+                "`tokenizers` package; the native fallback would produce wrong token ids")
         raise FileNotFoundError(f"No tokenizer files found in {model_dir}")
 
 
