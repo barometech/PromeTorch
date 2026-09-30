@@ -94,9 +94,20 @@ public:
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
 
-                // Non-float or CUDA: use general per-parameter path
+                // The first momentum step of a parameter initializes the buffer
+                // with the gradient itself (v_1 = g_1: no dampening, no decay of an
+                // empty buffer) and applies it; the fused CPU kernels implement only
+                // the recurrence v_t = momentum * v_{t-1} + (1 - dampening) * g_t,
+                // so that first step goes through the per-parameter path below.
+                bool first_momentum_step = false;
+                if (momentum != 0.0) {
+                    auto* st = get_state<SGDParamState>(param);
+                    first_momentum_step = (st == nullptr) || !st->momentum_buffer.defined();
+                }
+
+                // Non-float, CUDA or first momentum step: general per-parameter path
                 if (param->data().dtype() != c10::ScalarType::Float ||
-                    param->data().is_cuda()) {
+                    param->data().is_cuda() || first_momentum_step) {
                     // Apply weight decay
                     if (wd != 0.0) {
                         grad = grad.add(param->data(), at::Scalar(wd));
@@ -130,16 +141,8 @@ public:
                 pack.numel = param->numel();
 
                 if (momentum != 0.0) {
-                    auto* state = get_or_create_state<SGDParamState>(param);
-                    if (!state->momentum_buffer.defined()) {
-                        state->momentum_buffer = at::zeros(param->sizes());
-                        // Initialize momentum buffer = grad (with weight decay)
-                        Tensor init_grad = grad_c;
-                        if (wd != 0.0) {
-                            init_grad = grad_c.add(param->data(), at::Scalar(wd));
-                        }
-                        state->momentum_buffer = init_grad.clone();
-                    }
+                    // The buffer exists: the first step was taken by the path above.
+                    auto* state = get_state<SGDParamState>(param);
                     pack.momentum_buf = state->momentum_buffer.mutable_data_ptr<float>();
                 } else {
                     pack.momentum_buf = nullptr;

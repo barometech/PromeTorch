@@ -1434,3 +1434,56 @@ TEST(OptimizersA06, LBFGSUsesGroupLearningRate) {
     opt.step(closure);
     EXPECT_EQ(a06::to_vec(x.data()), init);
 }
+
+namespace a06 {
+
+// FP64 SGD with momentum / dampening / Nesterov / L2 weight decay (documented algorithm,
+// identical to torch.optim.SGD): v_1 = g_1, v_t = mu v_{t-1} + (1 - d) g_t.
+struct SGDRef {
+    std::vector<double> w, buf;
+    bool has_buf = false;
+    explicit SGDRef(const std::vector<float>& init) : w(init.begin(), init.end()), buf(init.size(), 0.0) {}
+    void step(const std::vector<float>& g, double lr, double mu, double damp, double wd, bool nesterov) {
+        for (size_t i = 0; i < w.size(); ++i) {
+            double gi = g[i] + wd * w[i];
+            double d = gi;
+            if (mu != 0.0) {
+                buf[i] = has_buf ? mu * buf[i] + (1.0 - damp) * gi : gi;
+                d = nesterov ? gi + mu * buf[i] : buf[i];
+            }
+            w[i] -= lr * d;
+        }
+        if (mu != 0.0) has_buf = true;
+    }
+};
+
+}  // namespace a06
+
+// SGD with momentum, CPU float fused path: the first step must use v_1 = g_1.
+// Baseline initialized the buffer with g and then applied the recurrence again on the
+// same step (v_1 = (mu + 1 - d) g, i.e. 1.9x the step for mu = 0.9), for every
+// momentum configuration (plain, dampening, Nesterov, weight decay).
+TEST(OptimizersA06, SGDMomentumFirstStepMatchesAlgorithm) {
+    struct Cfg { double mu, damp, wd; bool nesterov; const char* name; };
+    const Cfg cfgs[] = {{0.9, 0.0, 0.0, false, "momentum"}, {0.9, 0.1, 0.0, false, "dampening"},
+                        {0.9, 0.0, 0.0, true, "nesterov"}, {0.8, 0.0, 0.1, true, "nesterov+wd"},
+                        {0.9, 0.0, 0.01, false, "momentum+wd"}};
+    for (const auto& c : cfgs) {
+        const auto init = a06::det_vals(45, 21);
+        nn::Parameter p(a06::make_vec(init));
+        SGDOptions o(0.05);
+        o.momentum = c.mu; o.dampening = c.damp; o.weight_decay = c.wd; o.nesterov = c.nesterov;
+        SGD opt(std::vector<nn::Parameter*>{&p}, o);
+        a06::SGDRef ref(init);
+        for (int s = 0; s < 5; ++s) {
+            const auto g = a06::det_vals(45, 300 + static_cast<uint32_t>(s));
+            p.set_grad(a06::make_vec(g));
+            opt.step();
+            ref.step(g, 0.05, c.mu, c.damp, c.wd, c.nesterov);
+            a06::expect_close(a06::to_vec(p.data()), ref.w, std::string(c.name) + " step " + std::to_string(s + 1));
+            auto* st = opt.get_state<SGDParamState>(&p);
+            ASSERT_NE(st, nullptr);
+            a06::expect_close(a06::to_vec(st->momentum_buffer), ref.buf, std::string(c.name) + " buffer");
+        }
+    }
+}
