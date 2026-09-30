@@ -61,6 +61,16 @@ struct DefaultCollate {
         }
 
         for (const auto& ex : examples) {
+            if (!ex.data.defined()) {
+                throw std::invalid_argument(
+                    "DefaultCollate: an example has an undefined data tensor");
+            }
+            // Deciding from examples[0] alone would silently drop the targets
+            // of the other examples (or crash in stack() the other way round).
+            if (ex.target.defined() != has_targets) {
+                throw std::invalid_argument(
+                    "DefaultCollate: a batch mixes examples with and without a target tensor");
+            }
             data_tensors.push_back(ex.data);
             if (has_targets) {
                 target_tensors.push_back(ex.target);
@@ -648,6 +658,10 @@ DataLoader<Dataset> make_data_loader(
 
 template<typename Dataset>
 size_t count_batches(const Dataset& dataset, size_t batch_size, bool drop_last = false) {
+    if (batch_size == 0) {
+        throw std::invalid_argument(
+            "count_batches: batch_size should be a positive integer value, but got batch_size=0");
+    }
     size_t n = dataset.size();
     if (drop_last) {
         return n / batch_size;

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <future>
 #include <map>
@@ -750,4 +751,179 @@ TEST(DataLoaderMultiWorker, MultiEpochAndDropLast) {
         EXPECT_EQ(batches, 6u);
         EXPECT_EQ(items, 96u);
     }
+}
+
+// ============================================================================
+// Argument validation and bounds (audit A08)
+// ============================================================================
+
+// Before the fix batch_size=0 was accepted: the epoch silently yielded no batch
+// and DataLoader::size() divided by zero (SIGFPE).
+TEST(DataLoaderValidation, RejectsZeroBatchSize) {
+    SampleIdDataset ds(10);
+    EXPECT_THROW(make_data_loader(ds, DataLoaderOptions().batch_size_(0)), std::invalid_argument);
+    EXPECT_THROW(BatchSampler(std::make_unique<SequentialSampler>(10), 0), std::invalid_argument);
+    EXPECT_THROW(BatchSampler(nullptr, 4), std::invalid_argument);
+    EXPECT_THROW(count_batches(ds, 0), std::invalid_argument);
+}
+
+// Guard (holds on the baseline too): batch_size 1 / larger than the dataset,
+// empty dataset with and without shuffle and workers.
+TEST(DataLoaderValidation, BatchSizeEdgesAndEmptyDataset) {
+    SampleIdDataset ds(10);
+    auto big = make_data_loader(ds, DataLoaderOptions().batch_size_(32));
+    EXPECT_EQ(big.size(), 1u);
+    EXPECT_EQ(epoch_ids(big).size(), 10u);
+    auto big_drop = make_data_loader(ds, DataLoaderOptions().batch_size_(32).drop_last_(true));
+    EXPECT_EQ(big_drop.size(), 0u);
+    EXPECT_TRUE(epoch_ids(big_drop).empty());
+    auto one = make_data_loader(ds, DataLoaderOptions().batch_size_(1));
+    EXPECT_EQ(one.size(), 10u);
+    EXPECT_EQ(epoch_ids(one).size(), 10u);
+    for (size_t workers : {size_t(0), size_t(2)}) {
+        for (bool shuffle : {false, true}) {
+            SampleIdDataset empty(0);
+            auto l = make_data_loader(
+                empty, DataLoaderOptions().batch_size_(4).shuffle_(shuffle).num_workers_(workers));
+            EXPECT_EQ(l.size(), 0u);
+            EXPECT_TRUE(epoch_ids(l).empty());
+        }
+    }
+}
+
+// Before the fix: indices_[current_++] read past a vector of `size` elements.
+TEST(RandomSamplerTest, NumSamplesLargerThanSizeWithoutReplacement) {
+    RandomSampler sampler(5, /*replacement=*/false, /*num_samples=*/12, /*seed=*/7);
+    std::vector<size_t> idx;
+    for (size_t i : sampler) idx.push_back(i);
+    ASSERT_EQ(idx.size(), 12u);
+    for (size_t i : idx) ASSERT_LT(i, 5u);
+    // blocks of `size` draws are permutations (PyTorch semantics), tail is distinct
+    for (size_t start : {size_t(0), size_t(5)}) {
+        std::set<size_t> block(idx.begin() + start, idx.begin() + start + 5);
+        EXPECT_EQ(block.size(), 5u) << "block at " << start;
+    }
+    EXPECT_NE(idx[10], idx[11]);
+}
+
+// Before the fix: uniform_int_distribution(0, size-1) with size == 0 produced
+// arbitrary 64-bit "indices".
+TEST(RandomSamplerTest, EmptyIndexSpace) {
+    EXPECT_THROW(RandomSampler(0, /*replacement=*/true, /*num_samples=*/3, 1), std::invalid_argument);
+    EXPECT_THROW(RandomSampler(0, /*replacement=*/false, /*num_samples=*/3, 1), std::invalid_argument);
+    RandomSampler empty(0);
+    size_t n = 0;
+    for (size_t i : empty) { (void)i; ++n; }
+    EXPECT_EQ(n, 0u);
+}
+
+// Before the fix reset() looped forever (rejection sampling) when fewer
+// positive weights than num_samples existed, and practically forever for
+// valid but skewed weights.
+TEST(WeightedRandomSamplerTest, NoReplacementTerminates) {
+    run_with_deadline("WeightedRandomSampler no-replacement", 30, [] {
+        EXPECT_THROW(WeightedRandomSampler({1.0, 0.0, 0.0}, 2, /*replacement=*/false, 1),
+                     std::invalid_argument);
+        WeightedRandomSampler skewed({1e12, 1.0, 1.0}, 3, /*replacement=*/false, 1);
+        std::vector<size_t> idx;
+        for (size_t i : skewed) idx.push_back(i);
+        ASSERT_EQ(idx.size(), 3u);
+        EXPECT_EQ(std::set<size_t>(idx.begin(), idx.end()).size(), 3u);
+    });
+}
+
+// size() must match what the sampler yields; before the fix: size()=5, yield 3.
+TEST(WeightedRandomSamplerTest, SizeMatchesYield) {
+    EXPECT_THROW(WeightedRandomSampler({1.0, 1.0, 1.0}, 5, /*replacement=*/false, 1),
+                 std::invalid_argument);
+    WeightedRandomSampler s({1.0, 1.0, 1.0}, 2, /*replacement=*/false, 1);
+    size_t direct = 0;  // next() without a prior reset()/begin()
+    while (s.next().has_value()) ++direct;
+    EXPECT_EQ(direct, s.size());
+    size_t n = 0;
+    for (size_t i : s) { (void)i; ++n; }
+    EXPECT_EQ(n, s.size());
+}
+
+TEST(WeightedRandomSamplerTest, InvalidWeightsRejected) {
+    EXPECT_THROW(WeightedRandomSampler({1.0, -1.0}, 1), std::invalid_argument);
+    EXPECT_THROW(WeightedRandomSampler({1.0, std::nan("")}, 1), std::invalid_argument);
+    EXPECT_THROW(WeightedRandomSampler({0.0, 0.0}, 1), std::invalid_argument);
+    EXPECT_THROW(WeightedRandomSampler({}, 1), std::invalid_argument);
+}
+
+// Joint law of the first two draws without replacement:
+// P(i, then j) = w_i / W * w_j / (W - w_i). 20000 epochs; cell std <= 0.0032,
+// tolerance 0.02 (> 6 sigma).
+TEST(WeightedRandomSamplerTest, NoReplacementLawIsExact) {
+    const std::vector<double> w{1.0, 2.0, 3.0, 4.0};
+    WeightedRandomSampler s(w, 2, /*replacement=*/false, 2024);
+    const int T = 20000;
+    std::map<std::pair<size_t, size_t>, int> count;
+    for (int t = 0; t < T; ++t) {
+        s.reset();
+        size_t a = *s.next();
+        size_t b = *s.next();
+        ASSERT_NE(a, b);
+        count[{a, b}]++;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t j = 0; j < 4; ++j) {
+            if (i == j) continue;
+            double exact = w[i] / 10.0 * w[j] / (10.0 - w[i]);
+            double emp = static_cast<double>(count[{i, j}]) / T;
+            EXPECT_NEAR(emp, exact, 0.02) << "pair (" << i << "," << j << ")";
+        }
+    }
+}
+
+// Before the fix the decision was taken from examples[0] only: a defined target
+// of a later example was silently dropped, or stack() failed on an undefined one.
+TEST(DefaultCollateTest, MixedTargetsRejected) {
+    DefaultCollate<Tensor, Tensor> collate;
+    std::vector<Example<Tensor, Tensor>> undef_first{
+        Example<Tensor, Tensor>(at::full({2}, 0.0), Tensor()),
+        Example<Tensor, Tensor>(at::full({2}, 1.0), at::full({1}, 1.0))};
+    EXPECT_THROW(collate(undef_first), std::invalid_argument);
+    std::vector<Example<Tensor, Tensor>> def_first{
+        Example<Tensor, Tensor>(at::full({2}, 0.0), at::full({1}, 1.0)),
+        Example<Tensor, Tensor>(at::full({2}, 1.0), Tensor())};
+    EXPECT_THROW(collate(def_first), std::invalid_argument);
+    std::vector<Example<Tensor, Tensor>> no_data{Example<Tensor, Tensor>(Tensor(), Tensor())};
+    EXPECT_THROW(collate(no_data), std::invalid_argument);
+    // consistent batches still work
+    std::vector<Example<Tensor, Tensor>> ok{
+        Example<Tensor, Tensor>(at::full({2}, 0.0), at::full({1}, 0.0)),
+        Example<Tensor, Tensor>(at::full({2}, 1.0), at::full({1}, 1.0))};
+    auto b = collate(ok);
+    EXPECT_EQ(b.size, 2u);
+    EXPECT_TRUE(b.target.defined());
+    EXPECT_EQ(b.target.size(0), 2);
+}
+
+// Before the fix: an empty dataset started Fisher-Yates at SIZE_MAX (SIGSEGV);
+// train_ratio > 1 built an iterator past the end (heap over-read, then a
+// std::length_error by accident).
+TEST(SubsetDatasetTest, RandomSplitEdgeCases) {
+    std::shared_ptr<Dataset<Tensor, Tensor>> empty = std::make_shared<TensorDataset>(at::empty({0, 1}));
+    auto parts = random_split<Tensor, Tensor>(empty, 0.5);
+    EXPECT_EQ(parts.first.size(), 0u);
+    EXPECT_EQ(parts.second.size(), 0u);
+    std::shared_ptr<Dataset<Tensor, Tensor>> ds =
+        std::make_shared<TensorDataset>(at::arange(0, 10).view({10, 1}));
+    EXPECT_THROW((random_split<Tensor, Tensor>(ds, 1.5)), std::invalid_argument);
+    EXPECT_THROW((random_split<Tensor, Tensor>(ds, -0.1)), std::invalid_argument);
+    EXPECT_THROW((random_split<Tensor, Tensor>(ds, std::nan(""))), std::invalid_argument);
+    auto all_train = random_split<Tensor, Tensor>(ds, 1.0);
+    EXPECT_EQ(all_train.first.size(), 10u);
+    EXPECT_EQ(all_train.second.size(), 0u);
+    // the two parts are a partition of the dataset
+    auto split = random_split<Tensor, Tensor>(ds, 0.7);
+    std::set<long> seen;
+    for (size_t i = 0; i < split.first.size(); ++i)
+        seen.insert(static_cast<long>(split.first.get(i).data.data_ptr<float>()[0]));
+    for (size_t i = 0; i < split.second.size(); ++i)
+        seen.insert(static_cast<long>(split.second.get(i).data.data_ptr<float>()[0]));
+    EXPECT_EQ(split.first.size(), 7u);
+    EXPECT_EQ(seen.size(), 10u);
 }
