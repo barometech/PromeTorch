@@ -1947,3 +1947,234 @@ TEST(AutogradForwardAD, LevelsOfTwoThreadsAreIndependent) {
     B.join();
     expect_values(ta, {2, 4, 6}, 1e-6f, "thread A jvp");
 }
+
+// ---- NodePool lifetime at thread exit (A05-023) -----------------------------
+
+namespace a03_regression {
+struct TlsTensorHolder {
+    Tensor t;
+};
+static int64_t nodes_alive() {
+    return torch::autograd::g_nodes_created.load() - torch::autograd::g_nodes_destroyed.load();
+}
+} // namespace a03_regression
+
+TEST(AutogradNodePool, NodeReleasedAfterItsPoolWasDestroyedAtThreadExit) {
+    // thread_local destructors run in reverse construction order: the holder
+    // (constructed first) is destroyed AFTER this thread's NodePool<SumBackward>
+    // and releases its SumBackward into the destroyed pool. The baseline pushed
+    // the node into the freed free_list vector (heap-use-after-free under ASan,
+    // leaked node / corrupted malloc state otherwise).
+    const int64_t alive_before = a03_regression::nodes_alive();
+    std::thread worker([] {
+        // construction order on this thread: holder, pool<TensorMulBackward>,
+        // pool<SumBackward>; destruction runs the other way round.
+        static thread_local a03_regression::TlsTensorHolder holder;
+        Tensor x = at::tensor(std::vector<float>{1, 2, 3}).set_requires_grad(true);
+        { Tensor warm = x * x; }
+        holder.t = sum_autograd(x);
+        // A05-023 chain: a parked TensorMulBackward whose saved tensor owns a
+        // SumBackward (baseline: TensorMulBackward kept saved tensors in the pool).
+        Tensor c = at::ones({});
+        { Tensor s = sum_autograd(x); Tensor z = s * c; }
+    });
+    worker.join();
+    EXPECT_EQ(a03_regression::nodes_alive(), alive_before)
+        << "a node released after its thread's pool was destroyed leaked";
+}
+
+// ---- Non-contiguous gradients (views returned by backward formulas) --------
+// SumDim/MeanDim/Expand backward return expand()ed stride-0 views, T/Transpose
+// backward return transposed views. Reference values: torch 2.6.0
+// (audit/1fe1c4a/repro/A03/ref_noncontig_grad.py).
+
+TEST(AutogradNonContiguousGrad, ReluReadsExpandedGradient) {
+    Tensor x = at::tensor({{1.0f, -2.0f, 3.0f}, {-4.0f, 5.0f, 6.0f}}).set_requires_grad(true);
+    tensor_backward(sum_autograd(relu_autograd(x), 1, false), at::ones({2}));
+    expect_values(get_grad(x), {1, 0, 1, 0, 1, 1}, 0, "x.grad = (x > 0)");
+}
+
+TEST(AutogradNonContiguousGrad, ReluReadsTransposedGradient) {
+    Tensor x = at::tensor({{1.0f, -2.0f, 3.0f}, {-4.0f, 5.0f, 6.0f}}).set_requires_grad(true);
+    Tensor w = at::tensor({{1.0f, 10.0f}, {100.0f, 1000.0f}});
+    tensor_backward(sum_autograd(mm_autograd(t_autograd(relu_autograd(x)), w)));
+    expect_values(get_grad(x), {11, 0, 11, 0, 1100, 1100}, 1e-3f, "(x > 0) * rowsum(w)");
+}
+
+TEST(AutogradNonContiguousGrad, FusedLinearReadsExpandedGradient) {
+    auto lin = std::make_shared<torch::nn::Linear>(3, 2);
+    Tensor x = at::tensor({{0.5f, -1.0f, 0.3f}, {0.2f, 0.7f, -0.4f}, {1.0f, 2.0f, 3.0f}});
+    tensor_backward(sum_autograd(sum_autograd(lin->forward(x), 1, false)));
+    expect_values(lin->parameters()[0]->grad(), {1.7f, 1.7f, 2.9f, 1.7f, 1.7f, 2.9f}, 1e-5f,
+                  "W.grad = column sums of x");
+    expect_values(lin->parameters()[1]->grad(), {3, 3}, 1e-6f, "b.grad = M");
+}
+
+TEST(AutogradNonContiguousGrad, ExpandedGradientArrivingFirstIsNotWrittenInPlace) {
+    // SumDimBackward (newer node, runs first) delivers an expanded gradient to
+    // x's accumulator; the dense contribution of x*d must not be added in place
+    // into that stride-0 view.
+    Tensor x = at::tensor({{0.5f, -1.0f, 2.0f}, {1.5f, 0.25f, -0.75f}}).set_requires_grad(true);
+    Tensor d = at::tensor({{1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, 6.0f}});
+    Tensor c = at::tensor(std::vector<float>{10.0f, 20.0f});
+    Tensor a = sum_autograd(mul_autograd(x, d));
+    Tensor s1 = sum_autograd(x, 1, false);
+    Tensor b = sum_autograd(mul_autograd(s1, c));
+    tensor_backward(add_autograd(a, b));
+    expect_values(get_grad(x), {11, 12, 13, 24, 25, 26}, 0, "x.grad = d + c[:, None]");
+}
+
+TEST(AutogradNonContiguousGrad, ReluOfTransposedAndNarrowedViews) {
+    // the SAVED input is a view: ReluBackward read it in storage order
+    Tensor x = at::tensor({{1.0f, -2.0f, 3.0f}, {-4.0f, 5.0f, 6.0f}}).set_requires_grad(true);
+    tensor_backward(sum_autograd(relu_autograd(t_autograd(x))));
+    expect_values(get_grad(x), {1, 0, 1, 0, 1, 1}, 0, "relu(x.t())");
+
+    Tensor z = at::tensor({{1.0f, -2.0f, 3.0f, 7.0f}, {-4.0f, 5.0f, -6.0f, 8.0f}}).set_requires_grad(true);
+    tensor_backward(sum_autograd(relu_autograd(narrow_autograd(z, 1, 0, 2))));
+    expect_values(get_grad(z), {1, 0, 0, 0, 0, 1, 0, 0}, 0, "relu(z[:, :2])");
+}
+
+TEST(AutogradNonContiguousGrad, ActivationOfTransposedView) {
+    // leaky_relu(x.t()): d/dx = 1 where x > 0, else slope
+    Tensor x = at::tensor({{1.0f, -2.0f, 3.0f}, {-4.0f, 5.0f, 6.0f}}).set_requires_grad(true);
+    tensor_backward(sum_autograd(leaky_relu_autograd(t_autograd(x), 0.1)));
+    expect_values(get_grad(x), {1, 0.1f, 1, 0.1f, 1, 1}, 1e-7f, "leaky_relu(x.t())");
+}
+
+// ---- Float64 graphs (A05-018: dtype of the gradients) -----------------------
+
+namespace a03_regression {
+static Tensor dleaf(std::initializer_list<double> v) {
+    Tensor t = at::empty({static_cast<int64_t>(v.size())},
+                         at::TensorOptions().dtype(c10::ScalarType::Double));
+    int64_t i = 0;
+    for (double x : v) t.mutable_data_ptr<double>()[i++] = x;
+    return t.set_requires_grad(true);
+}
+static void expect_double(const Tensor& t, const std::vector<double>& ref, double tol, const char* what) {
+    ASSERT_TRUE(t.defined()) << what << ": undefined";
+    ASSERT_EQ(t.dtype(), c10::ScalarType::Double) << what << ": gradient is not Float64";
+    Tensor c = t.contiguous();
+    ASSERT_EQ(c.numel(), static_cast<int64_t>(ref.size())) << what;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(c.data_ptr<double>()[i])) << what << " non-finite at " << i;
+        EXPECT_NEAR(c.data_ptr<double>()[i], ref[i], tol) << what << " element " << i;
+    }
+}
+} // namespace a03_regression
+
+TEST(AutogradDtype, SumOfDoubleGraphKeepsFloat64) {
+    using namespace a03_regression;
+    // A05-018: SumBackward produced a Float gradient, MulBackward then read it
+    // as double: x.grad = [0.078125, 5.79e-314, 0] instead of w
+    Tensor x = dleaf({1.0, 2.0, 3.0});
+    Tensor w = dleaf({10.0, 11.0, 12.0});
+    tensor_backward(sum_autograd(mul_autograd(x, w)));
+    expect_double(get_grad(x), {10, 11, 12}, 1e-12, "d/dx sum(x*w)");
+    Tensor m = dleaf({1.0, 2.0, 3.0, 4.0});
+    tensor_backward(mean_autograd(mul_autograd(m, m)));
+    expect_double(get_grad(m), {0.5, 1.0, 1.5, 2.0}, 1e-12, "d/dm mean(m*m)");
+}
+
+TEST(AutogradDtype, SecondOrderInFloat64) {
+    using namespace a03_regression;
+    // f = sum(x^3): g = 3x^2 (graph), s = sum(g) -> h = 6x (second backward runs
+    // SumBackward's first-order path)
+    Tensor x = dleaf({0.5, -1.25, 2.0});
+    Tensor f = sum_autograd(mul_autograd(mul_autograd(x, x), x));
+    auto g = grad({f}, {x}, {}, true, true);
+    expect_double(g[0], {0.75, 4.6875, 12.0}, 1e-12, "3x^2");
+    auto h = grad({sum_autograd(g[0])}, {x});
+    expect_double(h[0], {3.0, -7.5, 12.0}, 1e-12, "6x");
+}
+
+TEST(AutogradDtype, ShapeAndReductionNodesKeepFloat64) {
+    using namespace a03_regression;
+    Tensor a = dleaf({1, 2, 3, 4, 5, 6});
+    Tensor a2 = reshape_autograd(a, {2, 3});
+    Tensor v = add_autograd(sum_autograd(select_autograd(a2, 1, 1)),
+                            sum_autograd(narrow_autograd(a2, 1, 1, 2)));
+    tensor_backward(v);
+    expect_double(get_grad(a), {0, 2, 1, 0, 2, 1}, 1e-12, "select + narrow");
+
+    Tensor b = dleaf({1, 2, 3, 4});
+    tensor_backward(trace_autograd(reshape_autograd(b, {2, 2})));
+    expect_double(get_grad(b), {1, 0, 0, 1}, 1e-12, "trace");
+}
+
+TEST(AutogradDtype, ActivationsInFloat64MatchClosedForms) {
+    using namespace a03_regression;
+    const std::vector<double> xv = {-1.5, -0.25, 0.4, 1.7};
+    auto run = [&](const char* name, std::function<Tensor(const Tensor&)> op,
+                   std::function<double(double)> fwd, std::function<double(double)> dfdx) {
+        Tensor x = dleaf({xv[0], xv[1], xv[2], xv[3]});
+        Tensor y = op(x);
+        ASSERT_EQ(y.dtype(), c10::ScalarType::Double) << name;
+        std::vector<double> yref, gref;
+        for (double v : xv) { yref.push_back(fwd(v)); gref.push_back(dfdx(v)); }
+        Tensor yc = y.detach().contiguous();
+        for (size_t i = 0; i < xv.size(); ++i)
+            EXPECT_NEAR(yc.data_ptr<double>()[i], yref[i], 1e-12) << name << " forward " << i;
+        tensor_backward(sum_autograd(y));
+        expect_double(get_grad(x), gref, 1e-12, name);
+    };
+    const double slope = 0.1;
+    run("leaky_relu", [&](const Tensor& t) { return leaky_relu_autograd(t, slope); },
+        [&](double v) { return v > 0 ? v : slope * v; },
+        [&](double v) { return v > 0 ? 1.0 : slope; });
+    run("elu", [](const Tensor& t) { return elu_autograd(t, 1.0); },
+        [](double v) { return v > 0 ? v : std::exp(v) - 1.0; },
+        [](double v) { return v > 0 ? 1.0 : std::exp(v); });
+    run("silu", [](const Tensor& t) { return silu_autograd(t); },
+        [](double v) { return v / (1.0 + std::exp(-v)); },
+        [](double v) { double s = 1.0 / (1.0 + std::exp(-v)); return s * (1.0 + v * (1.0 - s)); });
+    run("softplus", [](const Tensor& t) { return softplus_autograd(t, 1.0, 20.0); },
+        [](double v) { return std::log(1.0 + std::exp(v)); },
+        [](double v) { return 1.0 / (1.0 + std::exp(-v)); });
+    run("gelu", [](const Tensor& t) { return gelu_autograd(t, false); },
+        [](double v) { return 0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0))); },
+        [](double v) {
+            return 0.5 * (1.0 + std::erf(v / std::sqrt(2.0))) +
+                   v * std::exp(-0.5 * v * v) / std::sqrt(2.0 * std::acos(-1.0));
+        });
+    run("relu", [](const Tensor& t) { return relu_autograd(t); },
+        [](double v) { return v > 0 ? v : 0.0; },
+        [](double v) { return v > 0 ? 1.0 : 0.0; });
+}
+
+TEST(AutogradDtype, FusedLinearWithFloat64InputsIsNotReinterpreted) {
+    using namespace a03_regression;
+    // y = x W^T + b in double; the fused float kernel must not be used
+    Tensor x = reshape_autograd(dleaf({1, 2, 3, 4}), {2, 2});
+    Tensor W = reshape_autograd(dleaf({0.5, -1, 2, 0.25}), {2, 2});
+    Tensor b = dleaf({0.1, -0.2});
+    Tensor y = fused_linear_autograd(x, W, b, true);
+    ASSERT_EQ(y.dtype(), c10::ScalarType::Double);
+    expect_values(y.to(c10::ScalarType::Float), {-1.4f, 2.3f, -2.4f, 6.8f}, 1e-6f, "x W^T + b");
+    tensor_backward(sum_autograd(y));
+    expect_double(get_grad(b), {2, 2}, 1e-12, "b.grad");
+}
+
+TEST(AutogradNonContiguousGrad, FusedLinearHessianVectorProduct) {
+    // f = sum(c * y^2), y = x W^T + b; s = <g_x,v0> + <g_W,v1> + <g_b,v2>.
+    // The g_b branch (SumDim) contributes an expanded gradient to the shared
+    // dL/dy accumulator of the second backward.
+    Tensor x = at::tensor({{0.5f, -1.0f, 0.3f}, {0.2f, 0.7f, -0.4f}}).set_requires_grad(true);
+    Tensor W = at::tensor({{0.1f, 0.2f, -0.3f}, {0.4f, -0.5f, 0.6f}}).set_requires_grad(true);
+    Tensor b = at::tensor(std::vector<float>{0.05f, -0.1f}).set_requires_grad(true);
+    Tensor c = at::tensor({{1.0f, -2.0f}, {0.5f, 3.0f}});
+    Tensor y = fused_linear_autograd(x, W, b, true);
+    Tensor f = sum_autograd(mul_autograd(mul_autograd(y, y), c));
+    auto g = grad({f}, {x, W, b}, {}, true, true);
+    Tensor v0 = at::tensor({{1.0f, 0.5f, -1.0f}, {2.0f, -0.5f, 0.25f}});
+    Tensor v1 = at::tensor({{-1.0f, 1.5f, 0.5f}, {0.75f, 1.0f, -2.0f}});
+    Tensor v2 = at::tensor(std::vector<float>{1.5f, -0.5f});
+    Tensor s = add_autograd(add_autograd(sum_autograd(mul_autograd(g[0], v0)),
+                                         sum_autograd(mul_autograd(g[1], v1))),
+                            sum_autograd(mul_autograd(g[2], v2)));
+    auto h = grad({s}, {x, W, b});
+    expect_values(h[0], {1.55f, -7.98f, 11.18f, 2.7825f, -9.78f, 15.2925f}, 1e-4f, "Hv wrt x");
+    expect_values(h[1], {0.865f, 0.8675f, -0.3175f, -3.27f, 1.44f, -0.825f}, 1e-4f, "Hv wrt W");
+    expect_values(h[2], {2.475f, 22.8f}, 1e-4f, "Hv wrt b");
+}
