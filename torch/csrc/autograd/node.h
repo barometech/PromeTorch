@@ -434,6 +434,17 @@ public:
     // Add input metadata (creates edge from input tensor's grad_fn)
     void add_input_metadata(const Tensor& tensor);
 
+    // Saved OUTPUT of this node (exp(x) for ExpBackward, ...). The output's
+    // grad_fn is this node, so a node holding its own output strongly formed a
+    // shared_ptr cycle node -> output -> AutogradMeta -> node: every graph
+    // dropped without backward (or after retain_graph=true) leaked (audit A03).
+    // Such outputs are saved as detached aliases (detail::saved_output_alias(),
+    // same storage, no autograd meta) and read through saved_output(): with
+    // grad mode on (create_graph) it re-attaches this node (weak_from_this) as
+    // grad_fn of the alias, so double backward still differentiates through
+    // the saved output. Defined in autograd.h (needs set_grad_fn).
+    Tensor saved_output(const Tensor& alias, uint32_t output_nr = 0) const;
+
     // ========================================================================
     // Sequence Number
     // ========================================================================

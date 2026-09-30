@@ -72,6 +72,24 @@ inline void Node::add_input_metadata(const Tensor& tensor) {
     }
 }
 
+namespace detail {
+// How a node saves its OWN output: a detached alias (same storage and
+// geometry, no autograd meta), see Node::saved_output.
+inline Tensor saved_output_alias(const Tensor& out) {
+    return out.defined() ? out.detach() : out;
+}
+} // namespace detail
+
+// Implementation of Node::saved_output
+inline Tensor Node::saved_output(const Tensor& alias, uint32_t output_nr) const {
+    if (!alias.defined() || !GradMode::is_enabled()) return alias;
+    std::shared_ptr<Node> self = std::const_pointer_cast<Node>(weak_from_this().lock());
+    if (!self) return alias;  // node not owned by a shared_ptr: no graph to attach
+    Tensor r = alias.detach();
+    set_grad_fn(r, self, output_nr);
+    return r;
+}
+
 // Implementation of AccumulateGrad::apply
 inline variable_list AccumulateGrad::apply(variable_list&& grads) {
     auto impl_ptr = weak_impl_.lock();
@@ -318,12 +336,12 @@ inline Tensor abs_autograd(const Tensor& self) {
 
 inline Tensor sqrt_autograd(const Tensor& self) {
     Tensor result = self.sqrt();  // Has CUDA dispatch
-    return make_result_with_grad<SqrtBackward>(result, self, result);
+    return make_result_with_grad<SqrtBackward>(result, self, detail::saved_output_alias(result));
 }
 
 inline Tensor exp_autograd(const Tensor& self) {
     Tensor result = self.exp();  // Has CUDA dispatch
-    return make_result_with_grad<ExpBackward>(result, self, result);
+    return make_result_with_grad<ExpBackward>(result, self, detail::saved_output_alias(result));
 }
 
 inline Tensor log_autograd(const Tensor& self) {
@@ -343,12 +361,12 @@ inline Tensor cos_autograd(const Tensor& self) {
 
 inline Tensor tanh_autograd(const Tensor& self) {
     Tensor result = self.tanh();  // Has CUDA dispatch
-    return make_result_with_grad<TanhBackward>(result, self, result);
+    return make_result_with_grad<TanhBackward>(result, self, detail::saved_output_alias(result));
 }
 
 inline Tensor sigmoid_autograd(const Tensor& self) {
     Tensor result = self.sigmoid();  // Has CUDA dispatch
-    return make_result_with_grad<SigmoidBackward>(result, self, result);
+    return make_result_with_grad<SigmoidBackward>(result, self, detail::saved_output_alias(result));
 }
 
 inline Tensor relu_autograd(const Tensor& self) {
@@ -358,12 +376,12 @@ inline Tensor relu_autograd(const Tensor& self) {
 
 inline Tensor tan_autograd(const Tensor& self) {
     Tensor result = self.tan();
-    return make_result_with_grad<TanBackward>(result, self, result);
+    return make_result_with_grad<TanBackward>(result, self, detail::saved_output_alias(result));
 }
 
 inline Tensor rsqrt_autograd(const Tensor& self) {
     Tensor result = self.rsqrt();  // Has CUDA dispatch
-    return make_result_with_grad<RsqrtBackward>(result, self, result);
+    return make_result_with_grad<RsqrtBackward>(result, self, detail::saved_output_alias(result));
 }
 
 inline Tensor square_autograd(const Tensor& self) {
@@ -373,7 +391,7 @@ inline Tensor square_autograd(const Tensor& self) {
 
 inline Tensor reciprocal_autograd(const Tensor& self) {
     Tensor result = self.reciprocal();
-    return make_result_with_grad<ReciprocalBackward>(result, self, result);
+    return make_result_with_grad<ReciprocalBackward>(result, self, detail::saved_output_alias(result));
 }
 
 inline Tensor log2_autograd(const Tensor& self) {
@@ -690,7 +708,7 @@ inline Tensor div_autograd(const Tensor& self, const Tensor& other) {
 
 inline Tensor pow_autograd(const Tensor& self, const Tensor& exponent) {
     Tensor result = self.pow(exponent);  // No CUDA dispatch yet
-    return make_result_with_grad2<PowBackward>(result, self, exponent, self, exponent, result);
+    return make_result_with_grad2<PowBackward>(result, self, exponent, self, exponent, detail::saved_output_alias(result));
 }
 
 // ============================================================================
@@ -784,7 +802,7 @@ inline Tensor rdiv_scalar_autograd(Scalar scalar, const Tensor& self) {
     }
     if (compute_requires_grad(self)) {
         // ReciprocalBackward(result) uses result=1/x to compute -grad*result^2.
-        auto grad_fn = NodePool<ReciprocalBackward>::make_shared(inv);
+        auto grad_fn = NodePool<ReciprocalBackward>::make_shared(detail::saved_output_alias(inv));
         grad_fn->add_input_metadata(self);
         set_grad_fn(inv, grad_fn);
         inv.set_requires_grad(true);
@@ -896,7 +914,7 @@ inline Tensor cumsum_autograd(const Tensor& self, int64_t dim) {
 inline Tensor cumprod_autograd(const Tensor& self, int64_t dim) {
     Tensor result = at::native::cumprod(self, dim);
     if (compute_requires_grad(self)) {
-        auto grad_fn = NodePool<CumprodBackward>::make_shared(dim, self, result);
+        auto grad_fn = NodePool<CumprodBackward>::make_shared(dim, self, detail::saved_output_alias(result));
         grad_fn->add_input_metadata(self);
         set_grad_fn(result, grad_fn);
         result.set_requires_grad(true);
@@ -1209,7 +1227,7 @@ inline Tensor norm_autograd(const Tensor& self, Scalar p,
     Tensor result = at::native::norm(self, p, dim, keepdim);
     if (compute_requires_grad(self)) {
         auto grad_fn = NodePool<NormDimBackward>::make_shared(
-            self, result, p.toDouble(), dim, keepdim);
+            self, detail::saved_output_alias(result), p.toDouble(), dim, keepdim);
         grad_fn->add_input_metadata(self);
         set_grad_fn(result, grad_fn);
         result.set_requires_grad(true);
@@ -1345,7 +1363,7 @@ inline Tensor fused_linear_relu_autograd(const Tensor& input, const Tensor& weig
     // Set up autograd graph: single backward node
     if (compute_requires_grad(input, weight)) {
         auto grad_fn = NodePool<FusedLinearReluBackward>::make_shared(
-            input_contig, weight, output, has_bias);
+            input_contig, weight, detail::saved_output_alias(output), has_bias);
         grad_fn->add_input_metadata(input);
         grad_fn->add_input_metadata(weight);
         if (has_bias && bias.defined()) {
@@ -1557,7 +1575,7 @@ inline void clear_gradient_graph(Tensor& grad) {
 inline Tensor inverse_autograd(const Tensor& self) {
     Tensor result = at::native::inverse(self);
     if (compute_requires_grad(self)) {
-        auto grad_fn = NodePool<InverseBackward>::make_shared(result);
+        auto grad_fn = NodePool<InverseBackward>::make_shared(detail::saved_output_alias(result));
         grad_fn->add_input_metadata(self);
         set_grad_fn(result, grad_fn);
         result.set_requires_grad(true);
@@ -1568,7 +1586,7 @@ inline Tensor inverse_autograd(const Tensor& self) {
 inline Tensor det_autograd(const Tensor& self) {
     Tensor result = at::native::det(self);
     if (compute_requires_grad(self)) {
-        auto grad_fn = NodePool<DetBackward>::make_shared(self, result);
+        auto grad_fn = NodePool<DetBackward>::make_shared(self, detail::saved_output_alias(result));
         grad_fn->add_input_metadata(self);
         set_grad_fn(result, grad_fn);
         result.set_requires_grad(true);
@@ -1579,7 +1597,7 @@ inline Tensor det_autograd(const Tensor& self) {
 inline Tensor cholesky_autograd(const Tensor& self, bool upper = false) {
     Tensor result = at::native::cholesky(self, upper);
     if (compute_requires_grad(self)) {
-        auto grad_fn = NodePool<CholeskyBackward>::make_shared(result);
+        auto grad_fn = NodePool<CholeskyBackward>::make_shared(detail::saved_output_alias(result));
         grad_fn->add_input_metadata(self);
         set_grad_fn(result, grad_fn);
         result.set_requires_grad(true);

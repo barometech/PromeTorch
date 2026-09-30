@@ -129,7 +129,7 @@ struct SqrtBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // grad / (2 * sqrt(x)) = grad / (2 * result)
-        auto result = dbl::div(grad, dbl::mul(result_, Scalar(2.0)));
+        auto result = dbl::div(grad, dbl::mul(saved_output(result_), Scalar(2.0)));
         return {result};
     }
     std::string name() const override { return "SqrtBackward"; }
@@ -148,7 +148,8 @@ struct RsqrtBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // -0.5 * grad * result^3
-        auto result_cubed = dbl::mul(dbl::mul(result_, result_), result_);
+        Tensor r = saved_output(result_);
+        auto result_cubed = dbl::mul(dbl::mul(r, r), r);
         auto result = dbl::mul(dbl::mul(grad, result_cubed), Scalar(-0.5));
         return {result};
     }
@@ -185,7 +186,7 @@ struct ExpBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = dbl::mul(grad, result_);
+        auto result = dbl::mul(grad, saved_output(result_));
         return {result};
     }
     std::string name() const override { return "ExpBackward"; }
@@ -296,7 +297,7 @@ struct TanBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // 1 + tan^2(x)
-        auto sec_squared = dbl::add(dbl::square(result_), Scalar(1.0));
+        auto sec_squared = dbl::add(dbl::square(saved_output(result_)), Scalar(1.0));
         auto result = dbl::mul(grad, sec_squared);
         return {result};
     }
@@ -317,7 +318,7 @@ struct TanhBackward : public Node {
         if (!grad.defined()) return {Tensor()};
         // 1 - tanh^2(x) = -(tanh^2(x)) + 1
         // Use tensor ops that auto-dispatch to CUDA
-        auto one_minus_tanh_sq = dbl::add(dbl::neg(dbl::square(result_)), Scalar(1.0));
+        auto one_minus_tanh_sq = dbl::add(dbl::neg(dbl::square(saved_output(result_))), Scalar(1.0));
         auto result = dbl::mul(grad, one_minus_tanh_sq);
         return {result};
     }
@@ -338,8 +339,9 @@ struct SigmoidBackward : public Node {
         if (!grad.defined()) return {Tensor()};
         // sigmoid(x) * (1 - sigmoid(x))
         // Use tensor ops: (1 - result_) = -result_ + 1
-        auto one_minus = dbl::add(dbl::neg(result_), Scalar(1.0));
-        auto result = dbl::mul(dbl::mul(grad, result_), one_minus);
+        Tensor r = saved_output(result_);
+        auto one_minus = dbl::add(dbl::neg(r), Scalar(1.0));
+        auto result = dbl::mul(dbl::mul(grad, r), one_minus);
         return {result};
     }
     std::string name() const override { return "SigmoidBackward"; }
@@ -389,7 +391,7 @@ struct ReciprocalBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // -grad * result^2
-        auto result = dbl::neg(dbl::mul(grad, dbl::square(result_)));
+        auto result = dbl::neg(dbl::mul(grad, dbl::square(saved_output(result_))));
         return {result};
     }
     std::string name() const override { return "ReciprocalBackward"; }
@@ -882,8 +884,9 @@ struct PowBackward : public Node {
         if (!grad.defined()) return {Tensor(), Tensor()};
 
         if (dbl::on()) {
-            Tensor gs = dbl::div(dbl::mul(dbl::mul(grad, exponent_), result_), self_);
-            Tensor ge = dbl::mul(dbl::mul(grad, result_), dbl::log(self_));
+            Tensor res = saved_output(result_);
+            Tensor gs = dbl::div(dbl::mul(dbl::mul(grad, exponent_), res), self_);
+            Tensor ge = dbl::mul(dbl::mul(grad, res), dbl::log(self_));
             return {dbl::reduce_to(gs, self_.sizes().vec()), dbl::reduce_to(ge, exponent_.sizes().vec())};
         }
         // d/da = b * a^(b-1) = b * result / a
