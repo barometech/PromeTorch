@@ -207,7 +207,7 @@ into the Western Empire and the Eastern Empire»). CUDA-graph по-прежне�
   v4 SIMD path в `q8_soa4_gemv` через `pmaddubsh`/`pmaddh`/`paddw`
   (2-lane vs 4-lane на v5+). Commit `597d0a9`. Не валидирован — нет
   ssh к [коллега]у машине.
-* **E16C v6** (e16c.ru:22014) — впервые подключили. VM 8/16 cores,
+* **E16C v6** (стенд коллеги) — впервые подключили. VM 8/16 cores,
   1-NUMA, disk 99%. EML library помечена `elbrus-2c3` → loader
   блокирует. **OpenBLAS НАЙДЕН** — `libopenblas-0.3.27-alt1.e2kv6`
   нативно собран. Добавил CMake auto-detect (try_run probe +
@@ -279,7 +279,7 @@ defines на основе реального capability компилятора, 
 - 20 optimizers (L706) → 16 (соответствует L93 таблице)
 
 **Privacy/cleanup:**
-- `filter-repo --invert-paths "НТЦ МОДУЛЬ БЕСЕДЫ"` — папка с перепиской удалена из всей истории
+- `filter-repo --invert-paths "<приватная папка>"` — приватная папка удалена из всей истории
 - `git push --force` (history rewritten, force-with-lease невозможен на переписанной)
 - CLAUDE.md уже untracked + в `.gitignore` (commit `6fca6ae`)
 - CLAUDE.md.bak / consult_gemini_rmsnorm.py / gemini_rmsnorm_response.md — не существуют
@@ -2332,7 +2332,7 @@ DDR: ~2GB/chip (39.8% от 5GB). Ожидаем тренировку до loss 1
 ## 2026-03-18: Закрытие 4 блоков требований партнёра НТЦ "Модуль"
 
 ### Контекст
-Стенографические данные обсуждений с НТЦ "Модуль" содержали 4 блока
+Партнёр НТЦ "Модуль" сформулировал 4 блока
 технических требований для аудита PromeTorch. Все 4 блока закрыты.
 
 ### Блок 1: Pipeline Validation (векторный код) ✅
@@ -3657,20 +3657,20 @@ LCC fixes:
 
 ### 2026-04-24 — Git history deep-scrub (filter-repo round 2)
 
-User reported: "папку НТЦ МОДУЛЬ БЕСЕДЫ удалил, имена заредактил — но в .git/objects
+User reported: "приватную папку удалил, личные данные заредактил — но в .git/objects
 всё ещё живёт история". Verified, was correct:
-  * Commit subject `50d4e72` still contained "НТЦ МОДУЛЬ БЕСЕДЫ"
+  * Commit subject `50d4e72` still contained the private folder name
   * Commit bodies still mentioned "<user> username"
   * Blobs 3395793b / 8abaee65 / 46a249a0 still held the deleted folder
   * `<user>` username alive in `examples/nmquad/profile_nmquad.cpp` +
     `docs/elbrus/README_ELBRUS_RU.md` across ~10 historical commits
 
 Ran git-filter-repo 2.47.0 with three passes combined in one run:
-  1. `--invert-paths --path 'НТЦ МОДУЛЬ БЕСЕДЫ' --path-glob '.../​*'` — wipe
+  1. `--invert-paths --path '<private folder>' --path-glob '.../​*'` — wipe
       folder from every historical commit
   2. `--replace-text` with rules file covering: <user> → user,
-     [researcher]/Pugachev/Konstantin → partner, BENCH_KONSTANTIN → BENCH_ELBRUS,
-     "НТЦ МОДУЛЬ БЕСЕДЫ" → "partner folder", "NTC Module" → "partner"
+     <personal names> → partner, BENCH_<name> → BENCH_ELBRUS,
+     "<private folder>" → "partner folder", "NTC Module" → "partner"
   3. `--message-callback` with same pattern set applied to every commit
      subject + body
 
@@ -3680,9 +3680,9 @@ Force-pushed to origin/main.
 
 Post-scrub verification against remote:
   * `git log --format='%H %s' | grep ...surnames/<user>/BENCH_K/НТЦ/NTC` → empty
-  * `git rev-list --all --objects | grep НТЦ|БЕСЕДЫ` → empty
+  * `git rev-list --all --objects | grep <private folder>` → empty
   * `git grep -l '<user>' origin/main` → empty
-  * `git grep -il '[researcher]|Pugachev|Konstantin A\.'` → empty
+  * `git grep -il '<personal names>'` → empty
 
 Caveats:
   * Any clone taken before this force-push still has the old objects locally.

@@ -23,7 +23,7 @@
 Архивированы 2026-06-10 (запрос: «без хардкода путей чтобы народ не
 обосрался»): `build_cnn.sh`, `do_build.sh`, `do_build.py`,
 `build_pybind_cpu.cmd`, `tokenize_dataset.py` (ссылался на внешний
-RUKALLAMA токенайзер).
+внутренний токенайзер).
 
 Известные оставшиеся хардкоды (нишевые, не блокируют сборку, follow-up):
 `examples/nmcard/train_nanogpt_nmcard.py`, `docs/elbrus_report/make_diagrams.py`.

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Блокирует push, если в публикуемых коммитах есть приватные данные.
+# Установка: git config core.hooksPath scripts/git-hooks
+# Локальный список приватных строк: .privacy-denylist в корне (в .gitignore).
+set -e
+root="$(git rev-parse --show-toplevel)"
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  if [ "$remote_sha" = "$zero" ]; then range="$local_sha"; else range="$remote_sha..$local_sha"; fi
+  python3 "$root/scripts/privacy_check.py" --root "$root" --history "$range" || {
+    echo "pre-push: приватные данные в $range — push остановлен" >&2; exit 1; }
+done
+python3 "$root/scripts/privacy_check.py" --root "$root"

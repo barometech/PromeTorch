@@ -188,7 +188,7 @@ classes specifically.
 ## §6 Test infrastructure gaps
 
 - Test:LOC ratio is 434:110K (≈ 1:250). Industry norm is 1:50–1:100.
-  Proposal: backport integration tests from RUKALLAMA so end-to-end
+  Proposal: backport integration tests from an internal project so end-to-end
   PIR / GGUF / autograd convergence is captured by CI.
 - No CI runner configured for `build_cudnn` (currently manual).
 - LeNet CPU Conv convergence bug needs a regression test before fixing.
@@ -212,7 +212,7 @@ Items 4-7 in the original list closed already. New ordered queue:
    verify mixed-precision training delivers actual speedup.
 5. **§5 row 9** — fix TransformerEncoderLayer CUDA forward (unblocks GPU
    transformer training; transformer agent confirmed CPU-OK, CUDA crash).
-6. **§6** — backport RUKALLAMA integration tests, set up CI for
+6. **§6** — backport internal integration tests, set up CI for
    build_cudnn.
 7. **§5 row 5** — FlashAttention rewrite (already partially done in audit
    sprint; verify, re-enable callsites, switch sdpa_forward_cuda away
