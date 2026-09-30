@@ -450,6 +450,14 @@ inline Tensor jvp(std::function<Tensor(Tensor)> f,
     DualLevel lvl;
     Tensor x = make_dual(primal, tangent);
     Tensor y = f(x);
+    // An output without a tangent means f used ops that do not propagate
+    // forward-mode tangents (only the ops of this namespace do). unpack_dual()
+    // reports a zero tangent for such a tensor, which here would be a silently
+    // wrong JVP (audit A03, R22): refuse, like the Python binding.
+    PT_CHECK_MSG(detail::TangentMap::instance().has(y.unsafeGetTensorImpl()),
+                 "jvp: the output of f carries no forward-mode tangent; f must be built "
+                 "from torch::autograd::forward_ad ops (ordinary Tensor ops do not "
+                 "propagate tangents)");
     auto unpacked = unpack_dual(y);
     return unpacked.tangent;  // == df/dx . v
 }
