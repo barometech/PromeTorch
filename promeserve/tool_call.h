@@ -555,12 +555,18 @@ public:
     // Shell-safety helpers (audit 2026-09-30 A14 / R09).
     //
     // Built-in bash_safe/git ранее проверяли только ПЕРВОЕ слово команды и
-    // передавали всю строку в popen()/shell. `ls; touch X`, `$(...)`, `>file`
-    // и абсолютные пути обходили whitelist. Эти helper'ы закрывают:
-    //   * has_shell_metachar    — chaining / substitution / redirection;
-    //   * has_out_of_sandbox_arg — абсолютные пути / traversal / Windows drive.
-    // Исполнение остаётся через shell, но без метасимволов вырваться нельзя,
-    // а команда выполняется с CWD = sandbox root (jail).
+    // передавали всю строку в popen()/shell. `ls; touch X`, `$(...)`, `>file`,
+    // абсолютные пути и КАВЫЧКИ (`cat "/abs"`, `git log "--output=/abs"`)
+    // обходили whitelist — shell снимал кавычки. Стратегия hardening:
+    //   1) has_shell_metachar — запрет ВСЕХ shell-значимых символов, включая
+    //      кавычки ' " (иначе токен-анализ не совпадает с тем, что видит shell)
+    //      и Windows-cmd спецсимволы % ^ ! (раскрытие %VAR%, escape ^, delayed !).
+    //   2) command_has_escaping_path — литеральный токен-анализ (кавычек уже нет):
+    //      абсолютный путь / '~' / ".." / UNC / Windows-drive в ЛЮБОЙ позиции
+    //      значения (в т.ч. `--flag=/abs`, `-f/abs`).
+    // Исполнение — с CWD = sandbox root (jail). После запрета всех метасимволов
+    // и кавычек в строке не остаётся ничего, что shell мог бы переинтерпретировать,
+    // кроме пробелов (разделитель) и glob (* ? []), которые остаются в пределах root.
     // ========================================================================
     static bool has_shell_metachar(const std::string& s) {
         for (char c : s) {
@@ -568,6 +574,10 @@ public:
                 case ';': case '&': case '|': case '`': case '$':
                 case '<': case '>': case '(': case ')': case '{': case '}':
                 case '\n': case '\r': case '\\':
+                case '\'': case '"':   // кавычки: shell снимает их -> обход токен-проверки
+#ifdef _WIN32
+                case '%': case '^': case '!':  // cmd.exe: %VAR%, escape, delayed expansion
+#endif
                     return true;
                 default: break;
             }
@@ -575,20 +585,40 @@ public:
         return false;
     }
 
-    // Скан whitespace-разделённых аргументов (кроме имени команды и флагов):
-    // абсолютный путь / '~' / ".." / Windows-drive => выход из sandbox.
-    static bool has_out_of_sandbox_arg(const std::string& cmd) {
+    // Токен денотирует путь вне sandbox? Работает по ЛИТЕРАЛЬНОМУ токену
+    // (кавычки уже запрещены has_shell_metachar). Учитывает `--name=VALUE`
+    // и короткие флаги с приклеенным путём (`-f/abs`).
+    static bool token_escapes_sandbox(const std::string& tok) {
+        if (tok.empty()) return false;
+        if (tok.find("..") != std::string::npos) return true;  // traversal в любой позиции
+        std::string v = tok;
+        if (v.rfind("--", 0) == 0) {
+            // длинный флаг: путь только после '=' (--output=/abs); иначе (--oneline) — нет пути
+            auto eq = v.find('=');
+            if (eq == std::string::npos) return false;
+            v = v.substr(eq + 1);
+        } else if (v[0] == '-') {
+            // короткий флаг-кластер: путь может быть приклеен (-f/abs, -I/abs)
+            auto p = v.find_first_of("/\\~");
+            if (p == std::string::npos) return false;
+            v = v.substr(p);
+        }
+        if (v.empty()) return false;
+        if (v[0] == '/' || v[0] == '~' || v[0] == '\\') return true;   // абсолютный / home / UNC-ish
+        if (v.rfind("\\\\", 0) == 0) return true;                       // \\server\share
+        if (v.size() >= 2 &&
+            std::isalpha(static_cast<unsigned char>(v[0])) && v[1] == ':') return true; // X:\ drive
+        return false;
+    }
+
+    // Есть ли среди аргументов (после имени команды/subcommand) путь вне sandbox.
+    static bool command_has_escaping_path(const std::string& cmd) {
         std::istringstream iss(cmd);
         std::string tok;
         bool first = true;
         while (iss >> tok) {
             if (first) { first = false; continue; }  // команда/subcommand
-            if (tok.empty()) continue;
-            if (tok[0] == '-') continue;             // флаги (значения проверяем ниже)
-            if (tok[0] == '/' || tok[0] == '~') return true;
-            if (tok.find("..") != std::string::npos) return true;
-            if (tok.size() >= 2 &&
-                std::isalpha(static_cast<unsigned char>(tok[0])) && tok[1] == ':') return true;
+            if (token_escapes_sandbox(tok)) return true;
         }
         return false;
     }
@@ -772,8 +802,8 @@ private:
             // блокируем метасимволы (chaining/substitution/redirection) и
             // абсолютные/traversal-пути; выполняем с CWD = sandbox root.
             if (ToolRegistry::has_shell_metachar(cmd))
-                return "{\"error\":\"shell metacharacters denied\"}";
-            if (ToolRegistry::has_out_of_sandbox_arg(cmd))
+                return "{\"error\":\"shell metacharacters/quotes denied\"}";
+            if (ToolRegistry::command_has_escaping_path(cmd))
                 return "{\"error\":\"absolute/traversal path denied (sandbox jail)\"}";
             std::string root = ToolRegistry::get_tool_root();
             std::string shell_cmd;
@@ -1029,28 +1059,24 @@ private:
             for (auto& a : allowed) if (first == a) { ok = true; break; }
             if (!ok) return "{\"error\":\"git subcommand not in read-only whitelist\"}";
             std::string root = ToolRegistry::get_tool_root();
-            // Sanitize — режем shell-metacharacters
-            for (char c : cmd) {
-                if (c == ';' || c == '|' || c == '&' || c == '`' || c == '$' || c == '>') {
-                    return "{\"error\":\"shell metacharacters denied\"}";
-                }
-            }
-            // SECURITY (A14): даже без shell-метасимволов `git log --output=/path`
-            // пишет произвольный файл вне sandbox (argument injection). Блокируем
-            // output-redirection флаги и абсолютные пути в аргументах.
+            // SECURITY (A14): единый строгий запрет shell-метасимволов И КАВЫЧЕК
+            // (иначе `git log "--output=/abs"` обходит проверку — shell снимает
+            // кавычки и пишет произвольный файл). Раньше резались только
+            // ;|&`$> без кавычек — неполно.
+            if (ToolRegistry::has_shell_metachar(cmd))
+                return "{\"error\":\"shell metacharacters/quotes denied\"}";
+            // git output-redirection флаги (произвольная запись) + абсолютные/
+            // traversal пути в аргументах (в т.ч. --flag=/abs, -x/abs).
             {
                 std::istringstream iss(cmd);
                 std::string tok;
                 bool first = true;
                 while (iss >> tok) {
                     if (first) { first = false; continue; }  // subcommand
-                    if (tok.rfind("--output", 0) == 0)
+                    if (tok.rfind("--output", 0) == 0 || tok.rfind("-O", 0) == 0)
                         return "{\"error\":\"git output redirection denied\"}";
-                    if (!tok.empty() && (tok[0] == '/' || tok[0] == '~'))
-                        return "{\"error\":\"absolute path denied\"}";
-                    if (tok.size() >= 2 &&
-                        std::isalpha(static_cast<unsigned char>(tok[0])) && tok[1] == ':')
-                        return "{\"error\":\"absolute path denied\"}";
+                    if (ToolRegistry::token_escapes_sandbox(tok))
+                        return "{\"error\":\"absolute/traversal path denied\"}";
                 }
             }
             std::string full;

@@ -96,6 +96,34 @@ def test_bash_safe_absolute_read_blocked(promeserve_url, tmp_path):
         f"absolute-path read leaked file outside sandbox — R09 not fixed: {blob[:300]}")
 
 
+@pytest.mark.parametrize("wrap", ['cat "{p}"', "cat '{p}'", 'grep -f "{p}" .'])
+def test_bash_safe_quoted_absolute_read_blocked(promeserve_url, tmp_path, wrap):
+    """Quote-bypass (R09, доп.): shell снимает кавычки -> абсолютный путь.
+    Обход первой правки 90e3845; должно быть закрыто запретом кавычек."""
+    secret = tmp_path / "synthetic_secret_q.txt"
+    secret.write_text("SYNTHETIC_SECRET_A14_quote_7b2\n")
+    cmd = wrap.format(p=str(secret))
+    with _mcp_call(promeserve_url, "bash_safe", {"command": cmd}) as resp:
+        body = json.loads(resp.read())
+    blob = json.dumps(body)
+    assert "SYNTHETIC_SECRET_A14_quote" not in blob, (
+        f"quoted absolute-path read leaked file — quote bypass not fixed ({cmd}): {blob[:300]}")
+
+
+@pytest.mark.parametrize("wrap", ["cat -f/{abs}", "grep --file=/{abs} ."])
+def test_bash_safe_flag_attached_path_blocked(promeserve_url, tmp_path, wrap):
+    """Путь, приклеенный к флагу (`-f/abs`, `--file=/abs`), тоже вне sandbox."""
+    secret = tmp_path / "synthetic_secret_f.txt"
+    secret.write_text("SYNTHETIC_SECRET_A14_flag_9c\n")
+    abs_no_lead = str(secret).lstrip("/")
+    cmd = wrap.format(abs=abs_no_lead)
+    with _mcp_call(promeserve_url, "bash_safe", {"command": cmd}) as resp:
+        body = json.loads(resp.read())
+    blob = json.dumps(body)
+    assert "SYNTHETIC_SECRET_A14_flag" not in blob, (
+        f"flag-attached absolute path leaked file ({cmd}): {blob[:300]}")
+
+
 # ---------------------------------------------------------------------------
 # A14 — git argument injection (--output arbitrary write)
 # ---------------------------------------------------------------------------
@@ -115,6 +143,26 @@ def test_git_output_arbitrary_write_blocked(promeserve_url, tmp_path):
     time.sleep(0.3)
     assert not target.exists(), (
         f"git --output wrote arbitrary file {target} — arg injection not fixed: {body}")
+
+
+@pytest.mark.parametrize("wrap", ['log "--output={t}" --oneline', "log '--output={t}' --oneline"])
+def test_git_quoted_output_write_blocked(promeserve_url, tmp_path, wrap):
+    """Quote-bypass git: `git log "--output=/abs"` — shell снимает кавычки."""
+    target = tmp_path / "GIT_Q_MARKER"
+    if target.exists():
+        target.unlink()
+    cmd = wrap.format(t=str(target))
+    try:
+        with _mcp_call(promeserve_url, "git", {"command": cmd}) as resp:
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        pytest.skip(f"git tool unavailable: HTTP {e.code}")
+    res = body.get("result", {})
+    if isinstance(res, dict) and "not found" in str(res.get("error", "")).lower():
+        pytest.skip("git tool not built")
+    time.sleep(0.3)
+    assert not target.exists(), (
+        f"quoted git --output wrote {target} — quote bypass not fixed ({cmd}): {body}")
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +216,30 @@ def test_cli_local_execution_still_works(promeserve_url):
     if "not found" in blob.lower() or "not in whitelist" in blob.lower():
         pytest.skip("bash_safe tool not built")
     assert "cli_ok" in blob, f"local bash_safe echo did not run: {blob[:300]}"
+
+
+def test_chat_tools_mode_cross_origin_denied(promeserve_url):
+    """A14-008: /api/chat с tools[] исполняет серверные builtins. Cross-origin
+    (браузерная вкладка) не должен запускать инструментальный цикл. Отказ
+    приходит РАНЬШЕ загрузки модели, поэтому тест не требует модели: на базе
+    сервер идёт грузить модель ('model'/'load'), после правки — отказ ('denied').
+    """
+    payload = {
+        "model": "definitely-not-real:0",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [],
+        "stream": False,
+    }
+    try:
+        with _post_json(promeserve_url + "/api/chat", payload,
+                        extra_headers={"Origin": "http://evil.example"}, timeout=15) as resp:
+            blob = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        # 403 тоже приемлемо, если сервер сможет так ответить на стриме
+        assert e.code == 403
+        return
+    assert "denied" in blob.lower(), (
+        f"cross-origin tools-mode chat was not denied before execution: {blob[:300]}")
 
 
 # ---------------------------------------------------------------------------

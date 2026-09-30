@@ -497,6 +497,19 @@ private:
         if (p == std::string::npos) return false;
         return host_is_loopback_(origin.substr(p + 3));
     }
+    // Предикат: запрос НЕ локальный (cross-origin из браузера ИЛИ non-loopback
+    // Host без opt-in) — используется и для не-стримовых executing-маршрутов
+    // (deny_nonlocal_), и для tools-режима стримового /api/chat.
+    bool request_is_nonlocal_(const HttpRequest& req) {
+        std::string origin = req.get_header("origin", "");
+        if (!origin.empty() && !origin_is_loopback_(origin)) return true;
+        const char* allow_remote = std::getenv("PROMESERVE_ALLOW_REMOTE_TOOLS");
+        bool remote_ok = allow_remote && (allow_remote[0] == '1' || allow_remote[0] == 't' ||
+                                          allow_remote[0] == 'T' || allow_remote[0] == 'y');
+        std::string host = req.get_header("host", "");
+        if (!remote_ok && !host.empty() && !host_is_loopback_(host)) return true;
+        return false;
+    }
     // Возвращает true и заполняет `deny`, если запрос надо отклонить.
     bool deny_nonlocal_(const HttpRequest& req, HttpResponse& deny) {
         std::string origin = req.get_header("origin", "");
@@ -920,6 +933,21 @@ private:
         std::cerr << "[Chat] Parsed: model=\"" << model_name
                   << "\" stream=" << stream << std::endl;
 #endif
+
+        // SECURITY (A14-008): tools[] включает серверное исполнение builtin-
+        // инструментов (bash_safe/git/fetch_url/...). Этот путь — исполняющая
+        // трастовая граница, как /api/mcp/call, поэтому cross-origin (браузер)
+        // и non-loopback Host тут запрещены (prompt-injection из вкладки не
+        // должен гонять builtins). Обычный чат (без tools[]) не затронут.
+        // Стрим уже отправил 200-заголовки, поэтому отказ отдаём NDJSON-чанком.
+        const bool tools_mode_early = body.has("tools") && body["tools"].is_array();
+        if (tools_mode_early && request_is_nonlocal_(req)) {
+            writer.write("{\"error\":\"cross-origin/non-loopback tool execution denied\","
+                         "\"done\":true}\n");
+            writer.finish();
+            HttpResponse deny; deny.status = 200; deny.set_ndjson_streaming();
+            return deny;
+        }
 
         // Parse messages array
         std::string formatted_prompt;
