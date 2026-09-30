@@ -114,6 +114,12 @@ struct TransformerConfig {
     int64_t expert_shared_count = 0;   // always-applied shared experts (e.g. 1)
     int64_t leading_dense_block_count = 0; // first N blocks are dense (e.g. 1)
     int64_t expert_feed_forward_length = 0; // per-expert intermediate size
+    int64_t expert_gating_func = 0;    // 0/1 = softmax, 2 = sigmoid (LLAMA_EXPERT_GATING_FUNC_TYPE)
+    float   expert_weights_scale = 0.0f;  // 0 = без масштабирования
+    bool    expert_weights_norm = false;  // нормировать веса выбранных экспертов
+    int64_t expert_group_count = 0;    // group-limited routing (DeepSeek-V3): число групп
+    int64_t expert_group_used_count = 0;  // сколько групп оставлять
+    int64_t q_lora_rank = 0;           // > 0: attn_q_a/attn_q_b (не поддерживается)
 
     // YaRN RoPE (deepseek2): theta scaling with corrected attention factor
     bool   rope_yarn = false;          // rope.scaling.type == "yarn"
@@ -239,6 +245,24 @@ struct TransformerConfig {
             leading_dense_block_count  = reader.get_arch_int("leading_dense_block_count", 0);
             expert_feed_forward_length = reader.get_arch_int("expert_feed_forward_length", 0);
             is_moe = expert_count > 0;
+            // Маршрутизация MoE (llama.cpp build_moe_ffn): раньше всегда sigmoid +
+            // нормировка, без exp_probs_b, weights_scale и групп — роутер выбирал
+            // не тех экспертов и с другими весами.
+            expert_gating_func      = reader.get_arch_int("expert_gating_func", 0);
+            expert_weights_scale    = reader.get_arch_float("expert_weights_scale", 0.0f);
+            {
+                // Ключ BOOL: get_int() для BOOL вернул бы значение по умолчанию.
+                const std::string k = architecture + ".expert_weights_norm";
+                if (reader.has_metadata(k)) {
+                    const auto& v = reader.get_metadata(k);
+                    expert_weights_norm = (v.type == gguf::GGUFValueType::BOOL)
+                        ? v.as_bool() : (reader.get_int(k, 0) != 0);
+                }
+            }
+            expert_group_count      = reader.get_arch_int("expert_group_count", 0);
+            expert_group_used_count = reader.get_arch_int("expert_group_used_count", 0);
+            q_lora_rank             = reader.get_arch_int("attention.q_lora_rank", 0);
+            if (rope_dim > 0 && kv_lora_rank > 0) key_length_rope = rope_dim;
 
             // YaRN parameters
             std::string scale_type = reader.get_string(architecture + ".rope.scaling.type", "");
@@ -251,6 +275,7 @@ struct TransformerConfig {
                     reader.get_arch_float("rope.scaling.yarn_log_multiplier", 0.0f);
                 yarn_orig_ctx    = reader.get_arch_int(
                     "rope.scaling.original_context_length", 0);
+                if (yarn_orig_ctx <= 0) yarn_orig_ctx = context_length;  // как n_ctx_orig_yarn в llama.cpp
             }
 
             // For deepseek2 MLA the metadata fields mean:
@@ -447,6 +472,9 @@ struct TransformerLayer {
     QuantizedWeight q_ffn_gate_shexp;
     QuantizedWeight q_ffn_up_shexp;
     QuantizedWeight q_ffn_down_shexp;
+    // Смещение выбора экспертов (DeepSeek-V3 / GigaChat3 `exp_probs_b.bias`, F32 [n_experts]):
+    // добавляется к вероятностям только для top-k, но не к весам экспертов.
+    Tensor ffn_exp_probs_b;
 };
 
 // ============================================================================
@@ -2068,6 +2096,24 @@ public:
                         reader.load_tensor(prefix + "attn_kv_a_norm.weight");
                 }
                 map_quant_mmap(prefix + "attn_k_b.weight", layer.q_attn_k_b);
+                // attn_k_b читается построчной деквантизацией (транспонированный
+                // GEMV), GEMV-ядро не нужно — отображаем сырые байты любого типа.
+                if (!layer.q_attn_k_b.valid && reader.has_tensor(prefix + "attn_k_b.weight")) {
+                    const auto& info = reader.get_tensor_info(prefix + "attn_k_b.weight");
+                    uint64_t nbytes = 0;
+                    const void* ptr = mmap_tensor_span_(reader, info, nbytes);
+                    auto shape = info.shape();
+                    QuantizedWeight& kb = layer.q_attn_k_b;
+                    kb.rows = shape.size() >= 3 ? shape[1] : (shape.size() == 2 ? shape[0] : 1);
+                    kb.cols = shape.back();
+                    kb.row_stride_bytes = kb.cols / gguf::ggml_block_size(info.type) *
+                                          gguf::ggml_type_block_bytes(info.type);
+                    kb.total_bytes = static_cast<int64_t>(nbytes);
+                    kb.quant_type = info.type;
+                    kb.cpu_data = const_cast<void*>(ptr);
+                    kb.mmap_owned = true;
+                    kb.valid = true;
+                }
                 map_quant_mmap(prefix + "attn_v_b.weight", layer.q_attn_v_b);
                 map_quant_mmap(prefix + "attn_output.weight", layer.q_attn_output);
 
@@ -2232,6 +2278,17 @@ public:
     // Load from GGUF file path
     // ========================================================================
 
+    // Ширина строки KV-кэша для этой модели (для kv_cache.allocate у вызывающих):
+    // llama-семейство — n_kv_heads*head_dim; MLA (deepseek2) — max(n_heads*key_length_mla,
+    // n_heads*value_length_mla).
+    int64_t kv_cache_row_width() const {
+        if (config.is_mla) {
+            return std::max(config.num_heads * config.key_length_mla,
+                            config.num_heads * config.value_length_mla);
+        }
+        return config.num_kv_heads * config.head_dim;
+    }
+
     // Архитектуры, чей forward реализован и сверен с llama.cpp (аудит A13).
     // Раньше любая иная архитектура (qwen3moe, gemma2, gpt2, falcon, ...)
     // молча исполнялась как «generic LLaMA» — неверные логиты без ошибки.
@@ -2248,6 +2305,31 @@ public:
         if (config.architecture != "deepseek2" && reader.get_arch_int("expert_count", 0) > 0) {
             throw std::runtime_error("GGUF: mixture-of-experts is not supported for architecture '" +
                                      config.architecture + "'");
+        }
+        if (config.architecture == "deepseek2") {
+            if (config.q_lora_rank > 0) {
+                throw std::runtime_error("GGUF: deepseek2 with q_lora_rank > 0 (attn_q_a/attn_q_b) is not supported");
+            }
+            if (config.kv_lora_rank <= 0 || config.key_length_mla <= config.key_length_rope ||
+                config.key_length_rope <= 0 || config.key_length_rope % 2 != 0 ||
+                config.value_length_mla <= 0) {
+                throw std::runtime_error("GGUF: deepseek2 MLA dimensions are missing or inconsistent");
+            }
+            if (config.expert_count > 0 &&
+                (config.expert_used_count <= 0 || config.expert_used_count > config.expert_count ||
+                 config.expert_feed_forward_length <= 0)) {
+                throw std::runtime_error("GGUF: deepseek2 MoE dimensions are inconsistent");
+            }
+            if (config.expert_gating_func > 2) {
+                throw std::runtime_error("GGUF: unsupported expert_gating_func " +
+                                         std::to_string(config.expert_gating_func));
+            }
+            if (config.expert_group_count > 1 &&
+                (config.expert_count % config.expert_group_count != 0 ||
+                 config.expert_group_used_count <= 0 ||
+                 config.expert_group_used_count > config.expert_group_count)) {
+                throw std::runtime_error("GGUF: deepseek2 expert grouping is inconsistent");
+            }
         }
         if (config.architecture == "gemma3" || config.architecture == "gemma2") {
             if (reader.get_arch_float("attn_logit_softcapping", 0.0f) != 0.0f ||
@@ -4961,13 +5043,14 @@ public:
 
         // Reset KV cache — allocate pre-sized buffers if not yet done
         kv_cache.reset();
-        int64_t kv_dim = config.num_kv_heads * config.head_dim;
+        // MLA (deepseek2): строка кэша = max(n_heads*key_length_mla, n_heads*value_length_mla).
+        int64_t kv_dim = kv_cache_row_width();
         int64_t max_total_seq = n_prompt + static_cast<int64_t>(max_tokens);
         if (max_total_seq < static_cast<int64_t>(max_tokens) + 2048) {
             max_total_seq = static_cast<int64_t>(max_tokens) + 2048;  // прежний минимум (без перевыделений)
         }
         if (max_total_seq > ctx_limit) max_total_seq = ctx_limit;
-        if (!kv_cache.allocated || kv_cache.max_seq < max_total_seq) {
+        if (!kv_cache.allocated || kv_cache.max_seq < max_total_seq || kv_cache.kv_dim_ < kv_dim) {
             kv_cache.allocate(config.num_layers, max_total_seq, kv_dim, use_cuda_);
         }
         if (std::getenv("PT_DUMP_TOKENS")) {
@@ -7132,6 +7215,9 @@ public:
                         reader.load_tensor(prefix + "attn_kv_a_norm.weight");
                 }
                 layer.ffn_norm = reader.load_tensor(prefix + "ffn_norm.weight");
+                if (reader.has_tensor(prefix + "exp_probs_b.bias")) {
+                    layer.ffn_exp_probs_b = reader.load_tensor(prefix + "exp_probs_b.bias");
+                }
                 if (i + 1 == config.num_layers || (i + 1) % 5 == 0) {
                     std::cout << "  Layer " << (i + 1) << "/" << config.num_layers
                               << " (deepseek2 MLA"
@@ -8166,40 +8252,38 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
     };
     const int64_t H        = config.hidden_size;
     const int64_t n_heads  = config.num_heads;
-    const int64_t head_full = config.head_dim;          // 256 = no_rope+rope
-    const int64_t v_dim    = config.value_length_mla;   // 192
-    const int64_t E_FF     = config.expert_feed_forward_length;
-    const int64_t INTER    = config.intermediate_size;
-    const int64_t past_len = kv_cache.seq_len;
+    const int64_t head_full = config.key_length_mla;    // qk_nope + qk_rope
+    const int64_t v_dim    = config.value_length_mla;
     const float   eps      = config.rms_norm_eps;
 
-    // Allocate KV cache lazily — MLA layout: K=[T, n_heads*256], V=[T, n_heads*192].
-    // Pick the larger of the two so a single Tensor pair fits both.
+    // KV cache — MLA layout: K=[T, n_heads*key_length_mla], V=[T, n_heads*value_length_mla]
+    // в строках одного шага (максимум из двух). Ленивое выделение, если кэш не
+    // выделен; если выделен вызывающим (generate/PromeServe: kv_dim =
+    // n_kv_heads*head_dim) — шаг строки обязан вмещать K и V, иначе запись
+    // шла бы в соседние строки/за буфер. Ёмкость проверяется до записи.
+    const int64_t kv_dim_max = std::max(n_heads * head_full, n_heads * v_dim);
     if (!kv_cache.allocated) {
-        const int64_t kv_dim_max = std::max(n_heads * head_full,
-                                             n_heads * v_dim);
         const int64_t max_total_seq = config.context_length > 0
             ? std::min<int64_t>(config.context_length, 8192) : 8192;
         kv_cache.allocate(config.num_layers, max_total_seq, kv_dim_max,
                           /*use_cuda*/false);
+    } else if (kv_cache.kv_dim_ < kv_dim_max && kv_cache.seq_len == 0) {
+        // Кэш выделен вызывающим по llama-формуле (n_kv_heads*head_dim) и ещё пуст:
+        // перевыделить с шириной MLA-строки, сохранив ёмкость.
+        kv_cache.allocate(config.num_layers, kv_cache.max_seq, kv_dim_max, /*use_cuda*/false);
     }
+    if (kv_cache.kv_dim_ < kv_dim_max) {
+        throw std::runtime_error("GGUFModel::forward_decode_cpu_deepseek2: KV cache row width " +
+            std::to_string(kv_cache.kv_dim_) + " < required " + std::to_string(kv_dim_max));
+    }
+    kv_cache.check_capacity(1, "GGUFModel::forward_decode_cpu_deepseek2");
+    const int64_t past_len = kv_cache.seq_len;
 
     // Persistent scratch buffer (resized once on first call).
-    static thread_local std::vector<float> scratch;
     static thread_local std::vector<float> x_resid;
     static thread_local std::vector<float> x_norm_buf;
     static thread_local std::vector<float> attn_out_buf;
     static thread_local std::vector<float> ffn_out_buf;
-    // MLA scratch: q_full + kv_compr + k_nope_all + v_all + attn_out
-    const size_t mla_scratch =
-        n_heads * head_full + (config.kv_lora_rank + config.key_length_rope) +
-        n_heads * config.key_length_mla + n_heads * v_dim +
-        n_heads * v_dim;
-    // MoE scratch: router(E) + gate(E_FF) + up(E_FF) + acc(H) + sh_buf(E_FF) + sh_out(H)
-    const size_t moe_scratch =
-        config.expert_count + 3 * E_FF + 2 * H + INTER /*for dense path*/;
-    const size_t need = std::max(mla_scratch, moe_scratch);
-    if (scratch.size() < need)        scratch.resize(need);
     if (x_resid.size()   < (size_t)H) x_resid.resize(H);
     if (x_norm_buf.size()< (size_t)H) x_norm_buf.resize(H);
     if (attn_out_buf.size()< (size_t)H) attn_out_buf.resize(H);
@@ -8236,7 +8320,7 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
             mla_attention_forward_decode(
                 x_norm_buf.data(), layer, config,
                 K_layer, V_layer, past_len,
-                attn_out_buf.data(), scratch.data(),
+                attn_out_buf.data(), nullptr,
                 cache_stride);
         }
         if (ds2_dbg && (i == 0 || i == 1 || i == 12 || i == 25)) {
@@ -8271,10 +8355,10 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
             std::memset(ffn_out_buf.data(), 0, H * sizeof(float));
         } else if (layer.is_moe_layer) {
             moe_ffn_forward_decode(x_norm_buf.data(), layer, config,
-                                    ffn_out_buf.data(), scratch.data());
+                                    ffn_out_buf.data(), nullptr);
         } else {
             dense_ffn_forward_decode(x_norm_buf.data(), layer, config,
-                                      ffn_out_buf.data(), scratch.data());
+                                      ffn_out_buf.data(), nullptr);
         }
         if (ds2_dbg && (i == 0 || i == 1 || i == 2 || i == 5 || i == 12 || i == 25)) {
             char tag[40]; std::snprintf(tag, sizeof(tag), "L%lld %s_ffn_out",
@@ -8299,13 +8383,11 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
     //    GigaChat3 uses tied embeddings → q_output_weight points at quantized
     //    token_embd; the loader sets this in load_quantized_mmap when
     //    config.tie_word_embeddings is true.
+    //    Невалидный квант-вес (тип без ядра) раньше давал cpu_quant_gemv на
+    //    nullptr — теперь FP32-копия output_weight или явная ошибка.
     Tensor logits = at::empty({1, config.vocab_size});
-    cpu_quant::cpu_quant_gemv(
-        q_output_weight.quant_type,
-        q_output_weight.cpu_data,
-        x_norm_buf.data(), logits.data_ptr<float>(),
-        H, config.vocab_size,
-        q_output_weight.row_stride_bytes, nullptr);
+    decode_gemv_(q_output_weight, output_weight, x_norm_buf.data(), logits.mutable_data_ptr<float>(),
+                 H, config.vocab_size, nullptr, "output");
 
     // Diagnostic: top-5 logits + few raw values for bisect.
     static const bool ds2_logits_dbg = []{ const char* e = std::getenv("PT_DS2_LOGITS"); return e && e[0]=='1'; }();

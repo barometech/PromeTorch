@@ -661,6 +661,241 @@ TEST(GgufInference, MappedTensorBeyondEofIsRejected) {
     std::remove(path.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// 7. deepseek2 (MLA + MoE), F32: раньше attn_k_b читался как Q5_0 (F32 ->
+//    чтение за тензором), RoPE q_pe/k_pe был NeoX вместо NORM (llama.cpp),
+//    роутер: всегда sigmoid + нормировка без exp_probs_b/weights_scale,
+//    а BOOL-ключ expert_weights_norm читался как «нет». FP64-эталон ниже.
+// ---------------------------------------------------------------------------
+namespace {
+struct Ds2Dims {
+    int H = 32, V = 32, L = 2, nh = 2, kvl = 16, nope = 8, rope = 4, vhd = 8;
+    int FF = 32, E = 4, used = 2, EFF = 16;
+    float wscale = 2.5f;
+    int hk() const { return nope + rope; }
+};
+
+struct Ds2Ref {
+    Ds2Dims d;
+    std::vector<double> emb, out_norm;
+    Mat out;
+    struct Layer {
+        std::vector<double> attn_norm, kv_norm, ffn_norm, probs_b;
+        Mat q, kva, o, gate, up, down, gate_inp, sh_gate, sh_up, sh_down;
+        std::vector<Mat> kb, vb, eg, eu, ed;  // по головам / экспертам
+    };
+    std::vector<Layer> layers;
+};
+
+std::vector<Mat> add_tensor3(GgufWriter& g, std::mt19937& rng, const std::string& name, int n, int rows,
+                             int cols, float scale) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<Mat> out(n);
+    std::vector<uint8_t> bytes;
+    for (int s = 0; s < n; ++s) {
+        out[s].rows = rows; out[s].cols = cols;
+        std::vector<float> x(static_cast<size_t>(rows) * cols);
+        for (auto& v : x) v = nd(rng) * scale;
+        auto b = encode_row(T_F32, x.data(), static_cast<int64_t>(x.size()), out[s].w);
+        bytes.insert(bytes.end(), b.begin(), b.end());
+    }
+    g.tensor(name, {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows), static_cast<uint64_t>(n)},
+             T_F32, std::move(bytes));
+    return out;
+}
+
+Ds2Ref write_deepseek2(const std::string& path) {
+    Ds2Ref r;
+    const Ds2Dims& d = r.d;
+    GgufWriter g;
+    g.str("general.architecture", "deepseek2");
+    g.u32("deepseek2.context_length", 256);
+    g.u32("deepseek2.embedding_length", d.H);
+    g.u32("deepseek2.block_count", d.L);
+    g.u32("deepseek2.feed_forward_length", d.FF);
+    g.u32("deepseek2.attention.head_count", d.nh);
+    g.u32("deepseek2.attention.head_count_kv", 1);  // узкая llama-формула KV у вызывающих
+    g.u32("deepseek2.attention.kv_lora_rank", d.kvl);
+    g.u32("deepseek2.attention.key_length", d.kvl + d.rope);
+    g.u32("deepseek2.attention.value_length", d.kvl);
+    g.u32("deepseek2.attention.key_length_mla", d.hk());
+    g.u32("deepseek2.attention.value_length_mla", d.vhd);
+    g.u32("deepseek2.rope.dimension_count", d.rope);
+    g.f32("deepseek2.rope.freq_base", 10000.0f);
+    g.f32("deepseek2.attention.layer_norm_rms_epsilon", 1e-5f);
+    g.u32("deepseek2.leading_dense_block_count", 1);
+    g.u32("deepseek2.expert_count", d.E);
+    g.u32("deepseek2.expert_used_count", d.used);
+    g.u32("deepseek2.expert_shared_count", 1);
+    g.u32("deepseek2.expert_feed_forward_length", d.EFF);
+    g.f32("deepseek2.expert_weights_scale", d.wscale);
+    g.boolean("deepseek2.expert_weights_norm", true);
+    g.u32("deepseek2.expert_gating_func", 2);  // sigmoid
+    add_vocab(g, d.V);
+    std::mt19937 rng(99);
+    {
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> e(static_cast<size_t>(d.V) * d.H);
+        for (auto& v : e) v = nd(rng);
+        g.tensor("token_embd.weight", {static_cast<uint64_t>(d.H), static_cast<uint64_t>(d.V)}, T_F32,
+                 encode_row(T_F32, e.data(), static_cast<int64_t>(e.size()), r.emb));
+    }
+    r.out_norm = add_vector(g, rng, "output_norm.weight", d.H, 1.0f, 0.1f);
+    r.out = add_matrix(g, rng, "output.weight", d.V, d.H, T_F32, 0.2f);
+    const float ws = 1.0f / std::sqrt(static_cast<float>(d.H));
+    for (int l = 0; l < d.L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        Ds2Ref::Layer L;
+        L.attn_norm = add_vector(g, rng, p + "attn_norm.weight", d.H, 1.0f, 0.1f);
+        L.q = add_matrix(g, rng, p + "attn_q.weight", d.nh * d.hk(), d.H, T_F32, ws);
+        L.kva = add_matrix(g, rng, p + "attn_kv_a_mqa.weight", d.kvl + d.rope, d.H, T_F32, ws);
+        L.kv_norm = add_vector(g, rng, p + "attn_kv_a_norm.weight", d.kvl, 1.0f, 0.1f);
+        L.kb = add_tensor3(g, rng, p + "attn_k_b.weight", d.nh, d.kvl, d.nope, 0.25f);
+        L.vb = add_tensor3(g, rng, p + "attn_v_b.weight", d.nh, d.vhd, d.kvl, 0.25f);
+        L.o = add_matrix(g, rng, p + "attn_output.weight", d.H, d.nh * d.vhd, T_F32, 0.3f);
+        L.ffn_norm = add_vector(g, rng, p + "ffn_norm.weight", d.H, 1.0f, 0.1f);
+        if (l == 0) {
+            L.gate = add_matrix(g, rng, p + "ffn_gate.weight", d.FF, d.H, T_F32, ws);
+            L.up = add_matrix(g, rng, p + "ffn_up.weight", d.FF, d.H, T_F32, ws);
+            L.down = add_matrix(g, rng, p + "ffn_down.weight", d.H, d.FF, T_F32, 0.2f);
+        } else {
+            L.gate_inp = add_matrix(g, rng, p + "ffn_gate_inp.weight", d.E, d.H, T_F32, 3.0f * ws);
+            L.probs_b = add_vector(g, rng, p + "exp_probs_b.bias", d.E, 0.0f, 0.3f);
+            L.eg = add_tensor3(g, rng, p + "ffn_gate_exps.weight", d.E, d.EFF, d.H, ws);
+            L.eu = add_tensor3(g, rng, p + "ffn_up_exps.weight", d.E, d.EFF, d.H, ws);
+            L.ed = add_tensor3(g, rng, p + "ffn_down_exps.weight", d.E, d.H, d.EFF, 0.25f);
+            L.sh_gate = add_matrix(g, rng, p + "ffn_gate_shexp.weight", d.EFF, d.H, T_F32, ws);
+            L.sh_up = add_matrix(g, rng, p + "ffn_up_shexp.weight", d.EFF, d.H, T_F32, ws);
+            L.sh_down = add_matrix(g, rng, p + "ffn_down_shexp.weight", d.H, d.EFF, T_F32, 0.25f);
+        }
+        r.layers.push_back(std::move(L));
+    }
+    g.write(path);
+    return r;
+}
+
+std::vector<double> swiglu(const Mat& gate, const Mat& up, const Mat& down, const std::vector<double>& x) {
+    std::vector<double> gv, uv, y;
+    matvec(gate, x, gv); matvec(up, x, uv);
+    for (size_t i = 0; i < gv.size(); ++i) gv[i] = gv[i] / (1.0 + std::exp(-gv[i])) * uv[i];
+    matvec(down, gv, y);
+    return y;
+}
+
+class Ds2Runner {
+public:
+    explicit Ds2Runner(const Ds2Ref& r) : r_(r), kc_(r.d.L), vc_(r.d.L) {}
+    std::vector<double> step(int token) {
+        const Ds2Dims& d = r_.d;
+        const int hk = d.hk();
+        std::vector<double> x(r_.emb.begin() + static_cast<size_t>(token) * d.H,
+                              r_.emb.begin() + static_cast<size_t>(token + 1) * d.H);
+        std::vector<double> h, q, kvp, kv, att(d.nh * d.vhd), o;
+        for (int l = 0; l < d.L; ++l) {
+            const auto& L = r_.layers[l];
+            rmsnorm(x, L.attn_norm, 1e-5, h);
+            matvec(L.q, h, q);
+            matvec(L.kva, h, kvp);
+            std::vector<double> lat(kvp.begin(), kvp.begin() + d.kvl), kpe(kvp.begin() + d.kvl, kvp.end());
+            rmsnorm(lat, L.kv_norm, 1e-5, kv);
+            // NORM RoPE (пары 2i, 2i+1) на k_pe и на q_pe каждой головы
+            auto rope = [&](double* v) {
+                for (int i = 0; i < d.rope / 2; ++i) {
+                    const double th = pos_ * std::pow(10000.0, -2.0 * i / d.rope);
+                    const double c = std::cos(th), s = std::sin(th), a = v[2 * i], b = v[2 * i + 1];
+                    v[2 * i] = a * c - b * s; v[2 * i + 1] = a * s + b * c;
+                }
+            };
+            rope(kpe.data());
+            for (int hh = 0; hh < d.nh; ++hh) rope(q.data() + hh * hk + d.nope);
+            std::vector<double> krow(d.nh * hk), vrow(d.nh * d.vhd);
+            for (int hh = 0; hh < d.nh; ++hh) {
+                for (int c = 0; c < d.nope; ++c) {
+                    double acc = 0;
+                    for (int rr = 0; rr < d.kvl; ++rr) acc += kv[rr] * L.kb[hh].w[static_cast<size_t>(rr) * d.nope + c];
+                    krow[hh * hk + c] = acc;
+                }
+                for (int c = 0; c < d.rope; ++c) krow[hh * hk + d.nope + c] = kpe[c];
+                std::vector<double> vv;
+                matvec(L.vb[hh], kv, vv);
+                for (int c = 0; c < d.vhd; ++c) vrow[hh * d.vhd + c] = vv[c];
+            }
+            kc_[l].push_back(krow); vc_[l].push_back(vrow);
+            const int T = pos_ + 1;
+            for (int hh = 0; hh < d.nh; ++hh) {
+                std::vector<double> sc(T);
+                double mx = -1e300;
+                for (int t = 0; t < T; ++t) {
+                    double dot = 0;
+                    for (int c = 0; c < hk; ++c) dot += q[hh * hk + c] * kc_[l][t][hh * hk + c];
+                    sc[t] = dot / std::sqrt(static_cast<double>(hk)); mx = std::max(mx, sc[t]);
+                }
+                double se = 0;
+                for (int t = 0; t < T; ++t) { sc[t] = std::exp(sc[t] - mx); se += sc[t]; }
+                for (int c = 0; c < d.vhd; ++c) {
+                    double acc = 0;
+                    for (int t = 0; t < T; ++t) acc += sc[t] * vc_[l][t][hh * d.vhd + c];
+                    att[hh * d.vhd + c] = acc / se;
+                }
+            }
+            matvec(L.o, att, o);
+            for (int i = 0; i < d.H; ++i) x[i] += o[i];
+            rmsnorm(x, L.ffn_norm, 1e-5, h);
+            std::vector<double> f;
+            if (l == 0) {
+                f = swiglu(L.gate, L.up, L.down, h);
+            } else {
+                std::vector<double> lg;
+                matvec(L.gate_inp, h, lg);
+                std::vector<double> pr(d.E), sel(d.E);
+                for (int e = 0; e < d.E; ++e) { pr[e] = 1.0 / (1.0 + std::exp(-lg[e])); sel[e] = pr[e] + L.probs_b[e]; }
+                std::vector<int> idx(d.E);
+                for (int e = 0; e < d.E; ++e) idx[e] = e;
+                std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return sel[a] > sel[b]; });
+                double wsum = 0;
+                for (int k = 0; k < d.used; ++k) wsum += pr[idx[k]];
+                f.assign(d.H, 0.0);
+                for (int k = 0; k < d.used; ++k) {
+                    const int e = idx[k];
+                    const double w = pr[e] / std::max(wsum, 6.103515625e-5) * d.wscale;
+                    const auto y = swiglu(L.eg[e], L.eu[e], L.ed[e], h);
+                    for (int i = 0; i < d.H; ++i) f[i] += w * y[i];
+                }
+                const auto ys = swiglu(L.sh_gate, L.sh_up, L.sh_down, h);
+                for (int i = 0; i < d.H; ++i) f[i] += ys[i];
+            }
+            for (int i = 0; i < d.H; ++i) x[i] += f[i];
+        }
+        rmsnorm(x, r_.out_norm, 1e-5, h);
+        std::vector<double> logits;
+        matvec(r_.out, h, logits);
+        ++pos_;
+        return logits;
+    }
+
+private:
+    const Ds2Ref& r_;
+    std::vector<std::vector<std::vector<double>>> kc_, vc_;
+    int pos_ = 0;
+};
+}  // namespace
+
+TEST(GgufInference, Deepseek2MlaMoeMatchesReference) {
+    const std::string path = temp_path("ds2");
+    Ds2Ref ref = write_deepseek2(path);
+    tio::GGUFModel m;
+    m.load(path);
+    // KV как у generate()/PromeServe до правки: n_kv_heads*head_dim (узко для MLA).
+    m.kv_cache.allocate(m.config.num_layers, 32, m.config.num_kv_heads * m.config.head_dim, false);
+    Ds2Runner rr(ref);
+    for (size_t i = 0; i < kTokens.size() && !::testing::Test::HasFailure(); ++i) {
+        const int t = kTokens[i] % ref.d.V;
+        at::Tensor lg = m.forward_decode_cpu(t);
+        expect_logits_close(lg.data_ptr<float>(), rr.step(t), "deepseek2 pos " + std::to_string(i));
+    }
+    std::remove(path.c_str());
+}
+
 #ifndef _WIN32
 // ---------------------------------------------------------------------------
 // 7. TP: K-срез attn_output по квант-блокам не совпадал с головами ранга
