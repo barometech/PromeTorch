@@ -75,6 +75,42 @@ struct AdamKillerParamState : public OptimizerParamState {
     Tensor grad_diff_ema;  // EMA of gradient differences (for prediction)
     double layer_lr_scale = 1.0;  // Per-layer lr multiplier
     double current_beta1 = 0.9;   // Current adaptive beta1
+
+    // Checkpoint support (save_optimizer_state / load_optimizer_state). Scalars are
+    // 0-dim float tensors like the other optimizers' "step".
+    std::unordered_map<std::string, Tensor> save() const override {
+        std::unordered_map<std::string, Tensor> out;
+        auto scalar = [](double v) {
+            Tensor t = at::zeros({});
+            t.mutable_data_ptr<float>()[0] = static_cast<float>(v);
+            return t;
+        };
+        out["step"] = scalar(static_cast<double>(step));
+        out["layer_lr_scale"] = scalar(layer_lr_scale);
+        out["current_beta1"] = scalar(current_beta1);
+        if (m.defined()) out["m"] = m;
+        if (v.defined()) out["v"] = v;
+        if (prev_grad.defined()) out["prev_grad"] = prev_grad;
+        if (grad_diff_ema.defined()) out["grad_diff_ema"] = grad_diff_ema;
+        return out;
+    }
+
+    void load(const std::unordered_map<std::string, Tensor>& in) override {
+        auto it = in.find("step");
+        if (it != in.end()) step = static_cast<int64_t>(it->second.item().toDouble());
+        it = in.find("layer_lr_scale");
+        if (it != in.end()) layer_lr_scale = it->second.item().toDouble();
+        it = in.find("current_beta1");
+        if (it != in.end()) current_beta1 = it->second.item().toDouble();
+        it = in.find("m");
+        if (it != in.end()) m = it->second.clone();
+        it = in.find("v");
+        if (it != in.end()) v = it->second.clone();
+        it = in.find("prev_grad");
+        if (it != in.end()) prev_grad = it->second.clone();
+        it = in.find("grad_diff_ema");
+        if (it != in.end()) grad_diff_ema = it->second.clone();
+    }
 };
 
 // ============================================================================
@@ -336,6 +372,12 @@ public:
                       << " lr_scale=" << state->layer_lr_scale
                       << std::endl;
         }
+    }
+
+protected:
+    // Needed by Optimizer::load_state_dict to recreate per-parameter state.
+    std::unique_ptr<OptimizerParamState> create_param_state() const override {
+        return std::make_unique<AdamKillerParamState>();
     }
 
 private:

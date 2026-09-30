@@ -1751,3 +1751,33 @@ TEST(OptimizersA06, EMAFloat64Parameters) {
     const std::vector<double> expect{2.0, -1.0, 0.0};
     for (size_t i = 0; i < 3; ++i) EXPECT_NEAR(sh[i], expect[i], 1e-12) << i;
 }
+
+// E14: N continuous steps == K steps + save_optimizer_state -> new optimizer ->
+// load_optimizer_state + (N - K) steps, for every optimizer. Baseline AdamKiller had
+// no state serialization: the resumed run silently restarted m, v and the step count
+// (|delta w| ~ 1e-2 right after the resume).
+TEST(OptimizersA06, ResumeMatchesContinuousRun) {
+    const std::string path = ::testing::TempDir() + "a06_resume.ptor";
+    for (auto& nf : a06::param_factories()) {
+        const auto init = a06::det_vals(33, 61);
+        nn::Parameter pc(a06::make_vec(init)), pr(a06::make_vec(init));
+        auto oc = nf.second({&pc});
+        auto orr = nf.second({&pr});
+        for (int s = 0; s < 6; ++s) {
+            const auto g = a06::det_vals(33, 1000 + static_cast<uint32_t>(s));
+            pc.set_grad(a06::make_vec(g));
+            oc->step();
+            pr.set_grad(a06::make_vec(g));
+            orr->step();
+            if (s == 2) {
+                orr->save_optimizer_state(path);
+                orr = nf.second({&pr});
+                orr->load_optimizer_state(path);
+            }
+        }
+        const auto want = a06::to_vec(pc.data());
+        a06::expect_close(a06::to_vec(pr.data()), std::vector<double>(want.begin(), want.end()),
+                          nf.first + " resumed after 3 steps");
+    }
+    std::remove(path.c_str());
+}
