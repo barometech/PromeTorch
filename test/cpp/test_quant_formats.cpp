@@ -282,3 +282,207 @@ TEST(GgufDequant, UndeclaredFormatsRefuseExplicitly) {
     }
 }
 
+// ============================================================================
+// CPU quantized GEMV
+// ============================================================================
+namespace {
+struct Mat { gg::GGMLType t; int64_t N, K, rb; std::vector<uint8_t> w; std::vector<float> wf, x; };
+
+Mat make_mat(gg::GGMLType t, int64_t N, int64_t K, uint32_t seed) {
+    Mat m; m.t = t; m.N = N; m.K = K;
+    const int64_t be = gg::ggml_block_size(t), bb = gg::ggml_type_block_bytes(t);
+    m.rb = K / be * bb;
+    m.w = random_blocks(t, static_cast<int>(N * K / be), seed);
+    // bounded magnitudes: rescale fp16 scale fields to ~0.004 so dot products stay O(1)
+    for (int64_t i = 0; i < N * K / be; ++i) {
+        uint8_t* b = m.w.data() + i * bb;
+        auto put = [&](int off, uint16_t h) { b[off] = h & 0xFF; b[off + 1] = h >> 8; };
+        const uint16_t d = static_cast<uint16_t>(0x1C00 | (b[5] & 0x3FF)), dm = static_cast<uint16_t>(0x1800 | (b[6] & 0x3FF));
+        switch (t) {
+            case gg::GGML_TYPE_Q3_K: put(108, d); break;
+            case gg::GGML_TYPE_Q2_K: put(80, d); put(82, dm); break;
+            case gg::GGML_TYPE_Q6_K: put(208, d); break;
+            case gg::GGML_TYPE_Q4_K: case gg::GGML_TYPE_Q5_K: put(0, d); put(2, dm); break;
+            default: put(0, d); break;
+        }
+    }
+    m.wf.resize(N * K);
+    for (int64_t i = 0; i < N * K; ++i)
+        m.wf[i] = ref_elem(t, m.w.data() + (i / be) * bb, static_cast<int>(i % be));
+    std::mt19937 rng(seed ^ 0x9e3779b9u);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    m.x.resize(K);
+    for (auto& v : m.x) v = nd(rng);
+    m.x[rng() % K] *= 40.f;  // one outlier channel
+    return m;
+}
+
+// |y - W x|_fp64 <= c * (K + 16) * 2^-24 * S,  S = sum_k (|w_k| + 2|m_k|) |x_k|
+// (m_k: K-quant min term, formed separately by the kernels). Q8-activation kernels are
+// checked against W @ xhat (xhat = their documented per-32-block int8 rounding of x).
+void expect_gemv_close(const Mat& m, const std::vector<float>& y, const std::vector<float>& xref,
+                       const char* what, int64_t n_rows = -1) {
+    if (n_rows < 0) n_rows = m.N;
+    const double u = std::ldexp(1.0, -24);
+    for (int64_t n = 0; n < n_rows; ++n) {
+        double ref = 0, S = 0;
+        for (int64_t k = 0; k < m.K; ++k) {
+            double mk = 0;
+            if (m.t == gg::GGML_TYPE_Q4_K || m.t == gg::GGML_TYPE_Q5_K || m.t == gg::GGML_TYPE_Q2_K)
+                mk = 64.0 * std::ldexp(1.0, -8);  // |dmin*m| <= fp16(0x1BFF)*63 < 0.25 -> generous
+            ref += static_cast<double>(m.wf[n * m.K + k]) * xref[k];
+            S += (std::fabs(static_cast<double>(m.wf[n * m.K + k])) + 2 * mk) * std::fabs(static_cast<double>(xref[k]));
+        }
+        ASSERT_TRUE(std::isfinite(y[n])) << what << " row " << n;
+        EXPECT_LE(std::fabs(y[n] - ref), 4.0 * (m.K + 16) * u * S) << what << " row " << n << " got " << y[n] << " ref " << ref;
+    }
+}
+
+std::vector<float> xhat_q8_32(const std::vector<float>& x) {
+    std::vector<float> h(x.size());
+    for (size_t b = 0; b < x.size() / 32; ++b) {
+        float amax = 0; for (int j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(x[b * 32 + j]));
+        const float d = amax / 127.0f, id = d > 0 ? 1.0f / d : 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float v = std::nearbyint(x[b * 32 + j] * id);
+            h[b * 32 + j] = d * std::fmin(127.f, std::fmax(-127.f, v));
+        }
+    }
+    return h;
+}
+}  // namespace
+
+TEST(CpuQuantGemv, FloatActivationKernelsMatchReference) {
+    auto q4 = make_mat(gg::GGML_TYPE_Q4_K, 7, 768, 1), q5 = make_mat(gg::GGML_TYPE_Q5_K, 7, 768, 2),
+         q6 = make_mat(gg::GGML_TYPE_Q6_K, 7, 768, 3), q8 = make_mat(gg::GGML_TYPE_Q8_0, 5, 160, 4);
+    std::vector<float> y;
+    y.assign(q4.N, -1); cq::q4k_gemv_scalar(q4.w.data(), q4.x.data(), y.data(), q4.K, q4.N, q4.rb);
+    expect_gemv_close(q4, y, q4.x, "q4k_gemv_scalar");
+    y.assign(q4.N, -1); cq::q4k_gemv_k_slice_scalar(q4.w.data(), q4.x.data(), y.data(), q4.K / 256, q4.N, q4.rb);
+    expect_gemv_close(q4, y, q4.x, "q4k_gemv_k_slice_scalar");
+    y.assign(q5.N, -1); cq::q5k_gemv_scalar(q5.w.data(), q5.x.data(), y.data(), q5.K, q5.N, q5.rb);
+    expect_gemv_close(q5, y, q5.x, "q5k_gemv_scalar");
+    y.assign(q6.N, -1); cq::q6k_gemv_scalar(q6.w.data(), q6.x.data(), y.data(), q6.K, q6.N, q6.rb);
+    expect_gemv_close(q6, y, q6.x, "q6k_gemv_scalar");
+    y.assign(q8.N, -1); cq::q8_0_gemv_scalar(q8.w.data(), q8.x.data(), y.data(), q8.K, q8.N, q8.rb);
+    expect_gemv_close(q8, y, q8.x, "q8_0_gemv_scalar");
+    for (auto* m : {&q5, &q6, &q8}) {  // dispatcher (AVX2 when compiled in)
+        y.assign(m->N, -1); cq::cpu_quant_gemv(m->t, m->w.data(), m->x.data(), y.data(), m->K, m->N, m->rb);
+        expect_gemv_close(*m, y, m->x, "cpu_quant_gemv dispatcher");
+    }
+}
+
+// Speculative-decode batched kernel for non-AVX2 builds (E2K): used an interleaved
+// nibble layout instead of Q4_K's (low nibbles = even sub-block, high = odd).
+TEST(CpuQuantGemv, Q4KBatchedScalarMatchesReference) {
+    auto m = make_mat(gg::GGML_TYPE_Q4_K, 5, 512, 21);
+    std::vector<float> xb(2 * m.K), yb(2 * m.N, -1);
+    for (int b = 0; b < 2; ++b) std::memcpy(xb.data() + b * m.K, m.x.data(), m.K * 4);
+    cq::q4k_gemv_batched_scalar(m.w.data(), xb.data(), yb.data(), 2, m.K, m.N, m.rb);
+    for (int b = 0; b < 2; ++b)
+        expect_gemv_close(m, std::vector<float>(yb.begin() + b * m.N, yb.begin() + (b + 1) * m.N), m.x,
+                          "q4k_gemv_batched_scalar");
+}
+
+// dpair_buf[80*2] stack buffer overflowed for K > 256*80 (ASan: stack-buffer-overflow).
+TEST(CpuQuantGemv, Q4KScalarKernelsLargeK) {
+    auto m = make_mat(gg::GGML_TYPE_Q4_K, 2, 256 * 84, 31);  // 21504 = gemma3-27B ffn_down K
+    std::vector<float> y(m.N, -1);
+    cq::q4k_gemv_scalar(m.w.data(), m.x.data(), y.data(), m.K, m.N, m.rb);
+    expect_gemv_close(m, y, m.x, "q4k_gemv_scalar K=21504");
+    y.assign(m.N, -1);
+    cq::q4k_gemv_k_slice_scalar(m.w.data(), m.x.data(), y.data(), m.K / 256, m.N, m.rb);
+    expect_gemv_close(m, y, m.x, "q4k_gemv_k_slice_scalar K=21504");
+    y.assign(m.N, -1);
+    cq::q4k_gemv_batched_scalar(m.w.data(), m.x.data(), y.data(), 1, m.K, m.N, m.rb);
+    expect_gemv_close(m, y, m.x, "q4k_gemv_batched_scalar K=21504");
+}
+
+#ifdef __AVX2__
+TEST(CpuQuantGemv, Q8ActivationKernelsMatchInt8Contract) {
+    auto m = make_mat(gg::GGML_TYPE_Q4_K, 7, 768, 41);
+    const auto xh = xhat_q8_32(m.x);
+    std::vector<float> y(m.N, -1);
+    cq::q4k_gemv_avx2(m.w.data(), m.x.data(), y.data(), m.K, m.N, m.rb);
+    expect_gemv_close(m, y, xh, "q4k_gemv_avx2");
+    y.assign(m.N, -1);
+    cq::q4k_gemv_avx2(m.w.data(), m.x.data(), y.data(), m.K, 1, m.rb);
+    expect_gemv_close(m, y, xh, "q4k_gemv_avx2 N=1", 1);
+    // PT_Q4K_V2=1 kernel: paired qs[16..31] low nibbles with x_hi and vice versa
+    y.assign(m.N, -1);
+    cq::q4k_gemv_sse41_v(m.w.data(), m.x.data(), y.data(), m.K, m.N, m.rb);
+    expect_gemv_close(m, y, xh, "q4k_gemv_sse41_v (PT_Q4K_V2)");
+    // fused Q/K/V over 3 row slices of one matrix (3 + 2 + 2 rows)
+    std::vector<float> yq(3, -1), yk(2, -1), yv(2, -1);
+    cq::cpu_quant_gemv_batched_qkv(12, m.w.data(), m.w.data() + 3 * m.rb, m.w.data() + 5 * m.rb, m.x.data(),
+                                   yq.data(), yk.data(), yv.data(), m.K, 3, 2, 2, m.rb);
+    y = {yq[0], yq[1], yq[2], yk[0], yk[1], yv[0], yv[1]};
+    expect_gemv_close(m, y, xh, "cpu_quant_gemv_batched_qkv");
+}
+#endif
+
+// load_quantized_to_cpu() marks Q4_0 tensors valid, PT8 maps F32 tensors to type 0;
+// the decode loop calls cpu_quant_gemv() directly for every valid weight. Unknown
+// types used to leave y untouched (silent garbage).
+TEST(CpuQuantGemv, DispatcherComputesOrRefuses) {
+    auto m = make_mat(gg::GGML_TYPE_Q4_0, 5, 160, 51);
+    std::vector<float> y(m.N, -12345.f);
+    cq::cpu_quant_gemv(gg::GGML_TYPE_Q4_0, m.w.data(), m.x.data(), y.data(), m.K, m.N, m.rb);
+    expect_gemv_close(m, y, m.x, "cpu_quant_gemv(Q4_0)");
+
+    std::vector<float> wf32(3 * 40), x(40), yf(3, -12345.f);
+    for (size_t i = 0; i < wf32.size(); ++i) wf32[i] = 0.01f * static_cast<float>(i % 17) - 0.05f;
+    for (size_t i = 0; i < x.size(); ++i) x[i] = 0.1f * static_cast<float>(i % 7) - 0.3f;
+    cq::cpu_quant_gemv(gg::GGML_TYPE_F32, wf32.data(), x.data(), yf.data(), 40, 3, 40 * 4);
+    for (int n = 0; n < 3; ++n) {
+        double r = 0; for (int k = 0; k < 40; ++k) r += static_cast<double>(wf32[n * 40 + k]) * x[k];
+        EXPECT_NEAR(yf[n], r, 1e-5) << "F32 row " << n;
+    }
+    for (uint32_t t : {10u, 11u, 3u, 0x164u}) {  // Q2_K, Q3_K, Q4_1, PT8 Q4K_SOA4
+        std::vector<uint8_t> w(4096, 0);
+        std::vector<float> xx(256, 1.f), yy(2, -12345.f);
+        EXPECT_THROW(cq::cpu_quant_gemv(t, w.data(), xx.data(), yy.data(), 256, 2, 128), std::runtime_error)
+            << "type " << t;
+    }
+}
+
+TEST(Q8SoA4, RepackIsLosslessAndGemvFollowsItsContract) {
+    auto m = make_mat(gg::GGML_TYPE_Q4_K, 4, 512, 61);
+    cq::Q8SoA4 s;
+    ASSERT_TRUE(cq::repack_q4k_to_q8soa4(m.w.data(), 4, m.K, m.rb, &s));
+    for (int64_t b = 0; b < m.K / 32; ++b) {
+        const uint8_t* blk = s.mem + b * SOA4_GROUP_BYTES;
+        const float* dw = reinterpret_cast<const float*>(blk);
+        const float* dm = reinterpret_cast<const float*>(blk + 16);
+        const int32_t* sq = reinterpret_cast<const int32_t*>(blk + 32);
+        const int8_t* W = reinterpret_cast<const int8_t*>(blk + 48);
+        for (int r = 0; r < 4; ++r) {
+            int32_t sum = 0;
+            for (int k = 0; k < 32; ++k) {
+                const int8_t q = W[(k / 4) * 16 + r * 4 + (k % 4)];
+                sum += q;
+                ASSERT_TRUE(same_bits(dw[r] * static_cast<float>(q) - dm[r], m.wf[r * m.K + b * 32 + k]))
+                    << "row " << r << " k " << b * 32 + k;
+            }
+            ASSERT_EQ(sum, sq[r]);
+        }
+    }
+    const bool pb = cq::q8_soa4_per_block_scale_enabled();
+    std::vector<uint8_t> a(m.K * 4);
+    std::vector<int32_t> sa(m.K / 32);
+    std::vector<float> sc(m.K / 32 + 1), y(4, -1);
+    cq::q8_soa4_quant_activation(m.x.data(), m.K, a.data(), sa.data(), sc.data());
+    cq::q8_soa4_gemv(&s, a.data(), sa.data(), sc.data(), y.data());
+    std::vector<float> xh(m.K);  // documented activation rule (per-tensor or per-32-block absmax/127)
+    auto quant = [&](int64_t i0, int64_t len) {
+        float mx = 0; for (int64_t i = i0; i < i0 + len; ++i) mx = std::fmax(mx, std::fabs(m.x[i]));
+        const float sa_ = mx > 0 ? mx / 127.0f : 1.0f, inv = 1.0f / sa_;
+        for (int64_t i = i0; i < i0 + len; ++i) {
+            long v = std::lrint(m.x[i] * inv); v = v > 127 ? 127 : (v < -127 ? -127 : v);
+            xh[i] = sa_ * static_cast<float>(v);
+        }
+    };
+    if (pb) { for (int64_t b = 0; b < m.K / 32; ++b) quant(b * 32, 32); } else { quant(0, m.K); }
+    expect_gemv_close(m, y, xh, pb ? "q8_soa4_gemv per-block" : "q8_soa4_gemv per-tensor");
+}
+
