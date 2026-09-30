@@ -55,11 +55,38 @@ jobs:
     # _build_ci #6). Если ядро не проходит тесты — CI обязан краснеть.
     - name: Run C++ Tests (core suites)
       working-directory: build
-      # Только core-сьюты (совпадает с build.yml). Bare `ctest` гонял ВСЕ 13
-      # зарегистрированных тестов, включая несобранные backend-специфичные →
-      # «13 of 13 failed». Эти четыре аудит верифицировал как проходящие
-      # (c10 — после фикса ArrayRef-тестов P1-4).
-      run: ctest --output-on-failure -C Release -R "c10_tests|aten_tests|autograd_full_tests|optimizer_tests"
+      # Только core-сьюты (совпадает с build.yml). Имена CTest-тестов имеют вид
+      # "<исполняемый>.<Suite>.<Test>" (TEST_PREFIX в CMakeLists.txt), поэтому
+      # фильтр — по префиксу; "<исполняемый>_NOT_BUILT" (бинарь не собран) тоже
+      # попадает в выборку и валит шаг. Аудит 1fe1c4a (R11): прежний regex
+      # "c10_tests|aten_tests|..." не совпадал ни с одним discovered-именем
+      # ("ScalarTypeTest.ElementSize"), ctest печатал "No tests were found!!!" и
+      # выходил с кодом 0 — гейт был зелёным при нуле выполненных тестов.
+      # --no-tests=error: пустая выборка = провал; --timeout: зависание = провал.
+      run: ctest --output-on-failure -C Release -R '^(c10_tests|aten_tests|autograd_full_tests|optimizer_tests)([.]|_NOT_BUILT$)' --no-tests=error --timeout 300
+
+  # Остальные CPU-сьюты (метки cpu / standalone / posix-multiproc, см. tests/README.md).
+  # До аудита A01 они не собирались и не запускались ни одним workflow. Job пока
+  # advisory (continue-on-error): известный провал standalone.test_to_autograd
+  # (CPU Tensor::to(Half) → "Unsupported dtype: Half", карточка A05). Перевод в
+  # обязательный гейт — решение владельца (DECISION NEEDED в отчёте A01).
+  cpu-extended:
+    name: C++ CPU suites (extended, advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build libomp-dev
+    - name: Configure
+      run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPT_BUILD_TESTS=ON -DPT_USE_CUDA=OFF
+    - name: Build all test targets
+      run: cmake --build build -j "$(nproc)"
+    - name: Run extended CPU suites
+      working-directory: build
+      run: ctest --output-on-failure -L '^(cpu|standalone|posix-multiproc)$' --no-tests=error --timeout 300
 
   # STATS drift gate — STATS.md/json должны совпадать с реальным кодом.
   # Ловит расхождения числовых claim'ов (audit 2026-06-02 _claims_drift:
@@ -100,4 +127,7 @@ jobs:
     - name: Run PromeServe pytest battery
       env:
         PROMESERVE_BIN: ${{ github.workspace }}/build/promeserve/promeserve
-      run: pytest -v tests/promeserve/
+        # Строгий режим conftest: занятый порт — ошибка, а не skip всей сессии;
+        # 0 прошедших тестов — провал (иначе pytest выходит 0 при 100% skipped).
+        PROMESERVE_STRICT: "1"
+      run: pytest -v -rs tests/promeserve/

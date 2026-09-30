@@ -31,6 +31,22 @@ TEST_PORT = int(os.environ.get("PROMESERVE_TEST_PORT", "18434"))
 HOST = "127.0.0.1"
 BASE_URL = f"http://{HOST}:{TEST_PORT}"
 
+# Строгий режим (CI выставляет PROMESERVE_STRICT=1): инфраструктурная причина,
+# из-за которой session-фикстура пропустила бы ВСЕ тесты (порт занят), — ошибка,
+# а сессия без единого прошедшего теста — провал. Без этого `pytest` выходит с
+# кодом 0 при 100% skipped, и CI-гейт зеленеет, ничего не проверив (аудит A01).
+STRICT = os.environ.get("PROMESERVE_STRICT") == "1"
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if not STRICT or exitstatus != 0:
+        return
+    tr = session.config.pluginmanager.get_plugin("terminalreporter")
+    passed = len(tr.stats.get("passed", [])) if tr is not None else 0
+    if passed == 0:
+        print("\nPROMESERVE_STRICT=1: ни один тест не прошёл (все пропущены) — провал гейта.")
+        session.exitstatus = 1
+
 
 def find_promeserve_bin() -> Path:
     env = os.environ.get("PROMESERVE_BIN")
@@ -83,7 +99,10 @@ def wait_for_server(timeout: float = 30.0) -> bool:
 def promeserve_url() -> str:
     """Стартует promeserve один раз для всей сессии. Возвращает base URL."""
     if port_in_use(HOST, TEST_PORT):
-        pytest.skip(f"port {TEST_PORT} занят — отдельный promeserve уже работает?")
+        msg = f"port {TEST_PORT} занят — отдельный promeserve уже работает?"
+        if STRICT:
+            pytest.fail(msg + " (PROMESERVE_STRICT=1: skip всей сессии запрещён)")
+        pytest.skip(msg)
 
     bin_path = find_promeserve_bin()
     log_dir = REPO_ROOT / "tests" / "promeserve" / "_logs"

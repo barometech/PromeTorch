@@ -1198,6 +1198,22 @@ if(PT_BUILD_TESTS)
 
     FetchContent_MakeAvailable(googletest)
 
+    include(GoogleTest)
+    # Регистрация gtest-кейсов в CTest. Имя кейса = "<исполняемый>.<Suite>.<Test>"
+    # (TEST_PREFIX): CI выбирает сьюты по имени исполняемого файла
+    # (ctest -R "^(c10_tests|...)([.]|_NOT_BUILT$)" --no-tests=error). Без префикса
+    # имена были вида "ScalarTypeTest.ElementSize", regex CI не совпадал ни с одним
+    # тестом, и ctest выходил с кодом 0 при нуле выполненных тестов (аудит R11).
+    # Несобранный бинарь CMake регистрирует как "<исполняемый>_NOT_BUILT" — тот же
+    # фильтр его ловит, и гейт краснеет.
+    # Метка (одна на тест): core — обязательный CPU-гейт CI; cpu — прочие CPU-сьюты;
+    # все CPU-тесты: ctest -L "^(core|cpu)$".
+    function(pt_gtest_discover target label)
+        gtest_discover_tests(${target}
+            TEST_PREFIX "${target}."
+            PROPERTIES LABELS "${label}")
+    endfunction()
+
     # c10 Test executable
     add_executable(c10_tests
         test/cpp/test_scalar_type.cpp
@@ -1214,8 +1230,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    include(GoogleTest)
-    gtest_discover_tests(c10_tests)
+    pt_gtest_discover(c10_tests core)
 
     # ATen Test executable.
     # test_tensor.cpp uses Tensor::add()/sub()/mul() which inline
@@ -1235,7 +1250,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(aten_tests)
+    pt_gtest_discover(aten_tests core)
 
     # Autograd Test executable
     add_executable(autograd_tests
@@ -1249,7 +1264,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(autograd_tests)
+    pt_gtest_discover(autograd_tests cpu)
 
     # NN Module Test executable (standalone, not using GTest)
     add_executable(nn_tests
@@ -1266,6 +1281,7 @@ if(PT_BUILD_TESTS)
     endif()
 
     add_test(NAME nn_tests COMMAND nn_tests)
+    set_tests_properties(nn_tests PROPERTIES LABELS cpu)
 
     # Optimizer Test executable
     add_executable(optim_tests
@@ -1279,7 +1295,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(optim_tests)
+    pt_gtest_discover(optim_tests cpu)
 
     # Comprehensive Optimizer Tests (all 9 optimizers)
     add_executable(optimizer_tests
@@ -1293,7 +1309,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(optimizer_tests)
+    pt_gtest_discover(optimizer_tests core)
 
     # Data Loading Test executable
     add_executable(data_tests
@@ -1307,7 +1323,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(data_tests)
+    pt_gtest_discover(data_tests cpu)
 
     # Comprehensive All-Ops Test.
     # Same GradMode singleton issue as aten_tests — Tensor API inlines
@@ -1324,7 +1340,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(all_ops_tests)
+    pt_gtest_discover(all_ops_tests cpu)
 
     # Auto-generated comprehensive op test suite (parameterized across
     # ops x shapes x layouts). Targets 5000+ gtest cases.
@@ -1345,6 +1361,7 @@ if(PT_BUILD_TESTS)
         )
 
         add_test(NAME test_ops_generated COMMAND test_ops_generated)
+        set_tests_properties(test_ops_generated PROPERTIES LABELS generated)
     endif()
 
     # Comprehensive Autograd Test
@@ -1359,7 +1376,7 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(autograd_full_tests)
+    pt_gtest_discover(autograd_full_tests core)
 
     # NN Modules Test
     add_executable(nn_modules_tests
@@ -1377,7 +1394,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(nn_modules_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
 
-    gtest_discover_tests(nn_modules_tests)
+    pt_gtest_discover(nn_modules_tests cpu)
 
     # Attention / SDPA Test (forward + backward, bool/causal/additive masks, dropout)
     add_executable(attention_tests
@@ -1393,7 +1410,7 @@ if(PT_BUILD_TESTS)
     if(PT_USE_OPENMP AND OpenMP_CXX_FOUND)
         target_link_libraries(attention_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
-    gtest_discover_tests(attention_tests)
+    pt_gtest_discover(attention_tests cpu)
 
     # NN Functional Test
     add_executable(nn_functional_tests
@@ -1411,7 +1428,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(nn_functional_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
 
-    gtest_discover_tests(nn_functional_tests)
+    pt_gtest_discover(nn_functional_tests cpu)
 
     # Edge Cases Test.
     # Same GradMode singleton issue as aten_tests — Tensor API inlines
@@ -1428,7 +1445,38 @@ if(PT_BUILD_TESTS)
         GTest::gtest_main
     )
 
-    gtest_discover_tests(edge_case_tests)
+    pt_gtest_discover(edge_case_tests cpu)
+
+    # ------------------------------------------------------------------------
+    # Standalone self-tests из tests/*.cpp (printf-проверки, код выхода != 0 при
+    # провале). До аудита A01 их не собирал ни один сборщик (ни CMake, ни scripts/).
+    # Имя в CTest: "standalone.test_<имя>", метка standalone. В обязательный
+    # CPU-гейт CI (метка core) не входят — политика в tests/README.md.
+    # tests/test_transformer_cuda_forward.cpp сюда НЕ входит: он CUDA-only (без
+    # PT_USE_CUDA печатает "Skipping" и выходит 0 — на CPU-сборке это был бы ложный
+    # PASS); собирается в examples/transformer и регистрируется там только при
+    # PT_USE_CUDA (метка cuda).
+    # ------------------------------------------------------------------------
+    foreach(_pt_st audio autocast_wiring ddp_no_sync new_ops_2026_04_18
+                   param_groups pipeline_parallel to_autograd)
+        add_executable(test_${_pt_st} tests/test_${_pt_st}.cpp)
+        target_link_libraries(test_${_pt_st} PRIVATE torch_extras)
+        add_test(NAME standalone.test_${_pt_st} COMMAND test_${_pt_st})
+        set_tests_properties(standalone.test_${_pt_st} PROPERTIES LABELS standalone)
+    endforeach()
+
+    # test/cpp без цели до аудита A01: gtest-сьют расширенных ops и self-test
+    # in-process (многопоточного) distributed-API. Оба собираются и проходят на CPU.
+    add_executable(ops_expansion_tests test/cpp/test_ops_expansion.cpp)
+    target_link_libraries(ops_expansion_tests PRIVATE aten torch_autograd GTest::gtest GTest::gtest_main)
+    pt_gtest_discover(ops_expansion_tests cpu)
+
+    add_executable(distributed_tests test/cpp/test_distributed.cpp)
+    target_link_libraries(distributed_tests PRIVATE torch_nn)
+    add_test(NAME distributed_tests COMMAND distributed_tests)
+    set_tests_properties(distributed_tests PROPERTIES LABELS cpu)
+    # test/cpp/test_mps.cpp — только Apple (MPS), test/cpp/test_gguf_ddp.cpp — нужен
+    # GGUF-файл модели; политика — tests/README.md.
 
     # DDP (TCP-socket distributed) self-test — fork-based, POSIX only.
     add_executable(ddp_tests
@@ -1437,6 +1485,7 @@ if(PT_BUILD_TESTS)
     target_link_libraries(ddp_tests PRIVATE torch_autograd)
     if(NOT WIN32)
         add_test(NAME ddp_tests COMMAND ddp_tests)
+        set_tests_properties(ddp_tests PROPERTIES LABELS posix-multiproc)
     endif()
 
     # FSDP / ZeRO self-test — fork-based, POSIX only.
@@ -1446,6 +1495,7 @@ if(PT_BUILD_TESTS)
     target_link_libraries(fsdp_tests PRIVATE torch_autograd)
     if(NOT WIN32)
         add_test(NAME fsdp_tests COMMAND fsdp_tests)
+        set_tests_properties(fsdp_tests PROPERTIES LABELS posix-multiproc)
     endif()
 
     # Tensor-parallel GGUF inference self-test — fork-based, POSIX only.
@@ -1478,6 +1528,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(deepspeed_tests PRIVATE torch_autograd)
         if(NOT WIN32)
             add_test(NAME deepspeed_tests COMMAND deepspeed_tests)
+            set_tests_properties(deepspeed_tests PROPERTIES LABELS posix-multiproc)
         endif()
     endif()
 
@@ -1491,6 +1542,7 @@ if(PT_BUILD_TESTS)
             aten
         )
         add_test(NAME nmcard_tests COMMAND nmcard_tests)
+        set_tests_properties(nmcard_tests PROPERTIES LABELS nmcard-emulator)
     endif()
 
     # LinQ H1M Emulator Test (only when LinQ is enabled)
@@ -1503,6 +1555,7 @@ if(PT_BUILD_TESTS)
             aten
         )
         add_test(NAME linq_tests COMMAND linq_tests)
+        set_tests_properties(linq_tests PROPERTIES LABELS linq-emulator)
     endif()
 
     # TUDA CPU Architecture Test (full, использует Tensor API → нужен autograd).
@@ -1519,6 +1572,7 @@ if(PT_BUILD_TESTS)
             torch_autograd
         )
         add_test(NAME tuda_tests COMMAND tuda_tests)
+        set_tests_properties(tuda_tests PROPERTIES LABELS cpu)
 
         # Standalone TUDA test — без autograd/Tensor API. Используется для
         # быстрой проверки сборки на новых платформах (Эльбрус Альт/Astra,
@@ -1534,6 +1588,7 @@ if(PT_BUILD_TESTS)
             target_link_libraries(tuda_tests_standalone PRIVATE OpenMP::OpenMP_CXX)
         endif()
         add_test(NAME tuda_tests_standalone COMMAND tuda_tests_standalone)
+        set_tests_properties(tuda_tests_standalone PROPERTIES LABELS cpu)
     endif()
 endif()
 

@@ -36,13 +36,16 @@ jobs:
 
       # Core unit tests — БЕЗ `|| true`. Это контракт: ядро обязано проходить
       # тесты, иначе badge краснеет (audit 2026-05-20 _build_ci #6 / 2026-06-02).
+      # Фильтр по префиксу имени "<исполняемый>." (TEST_PREFIX в CMakeLists.txt)
+      # плюс "<исполняемый>_NOT_BUILT"; --no-tests=error — пустая выборка = провал
+      # (аудит 1fe1c4a R11: `-R c10_tests` не совпадал ни с одним тестом → exit 0).
       - name: Run c10 unit tests
         working-directory: build
-        run: ctest --output-on-failure -R c10_tests
+        run: ctest --output-on-failure -R '^c10_tests([.]|_NOT_BUILT$)' --no-tests=error --timeout 300
 
       - name: Run ATen unit tests
         working-directory: build
-        run: ctest --output-on-failure -R aten_tests
+        run: ctest --output-on-failure -R '^aten_tests([.]|_NOT_BUILT$)' --no-tests=error --timeout 300
 
   # Examples собираются отдельной advisory-job: видны в списке проверок, но
   # НЕ валят основной build (они зависят от per-platform toolchain, часть —
