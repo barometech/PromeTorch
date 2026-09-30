@@ -125,6 +125,9 @@ inline std::vector<int64_t> compute_output_shape(const Tensor& self,
     for (int64_t i = 0; i < npad; ++i) {
         int64_t d = ndim - 1 - i;
         out_shape[d] += pad[2 * i] + pad[2 * i + 1];
+        // A02: negative padding crops (PyTorch); cropping more than the dim holds is an error.
+        PT_CHECK_MSG(out_shape[d] >= 0,
+            "pad: padding (", pad[2 * i], ", ", pad[2 * i + 1], ") gives a negative size for dim ", d);
     }
     return out_shape;
 }
@@ -146,22 +149,26 @@ inline Tensor pad_constant(const Tensor& self,
         begin[d] = pad[2 * i];
     }
 
+    // A02 fix: iterate over OUTPUT positions and copy the source element when it exists.
+    // The old loop walked the source and wrote dst[(c + begin) * stride]; with a negative
+    // (cropping) pad that offset went below 0 or past the end (heap out-of-bounds write) and
+    // corrupted neighbouring rows in multi-dim tensors.
     PT_DISPATCH_ALL_TYPES(self.dtype(), "pad_constant", [&] {
         const scalar_t* src = self_c.data_ptr<scalar_t>();
         scalar_t* dst = out.mutable_data_ptr<scalar_t>();
-        int64_t n = self_c.numel();
-        std::vector<int64_t> coord(ndim, 0);
-        for (int64_t i = 0; i < n; ++i) {
-            // linearize src coord -> dst offset with begin shift
+        const int64_t on = out.numel();
+        for (int64_t i = 0; i < on; ++i) {
             int64_t rem = i;
-            int64_t dst_off = 0;
+            int64_t src_off = 0;
+            bool inside = true;
             for (int64_t d = ndim - 1; d >= 0; --d) {
-                int64_t c = rem % self_c.size(d);
-                rem /= self_c.size(d);
-                coord[d] = c;
-                dst_off += (c + begin[d]) * out.stride(d);
+                const int64_t oc = rem % out.size(d);
+                rem /= out.size(d);
+                const int64_t sc = oc - begin[d];
+                if (sc < 0 || sc >= self_c.size(d)) { inside = false; break; }
+                src_off += sc * self_c.stride(d);
             }
-            dst[dst_off] = src[i];
+            if (inside) dst[i] = src[src_off];
         }
     });
     return out;
@@ -186,6 +193,16 @@ inline Tensor pad(const Tensor& self,
     for (int64_t i = 0; i < npad; ++i) {
         int64_t d = ndim - 1 - i;
         begin[d] = pad[2 * i];
+        // A02: a single reflection is only defined for padding < dim size (PyTorch raises);
+        // larger padding used to produce silent zeros. Replicate needs a non-empty dim.
+        if (mode == "reflect") {
+            PT_CHECK_MSG(pad[2 * i] < self.size(d) && pad[2 * i + 1] < self.size(d),
+                "pad: padding size should be less than the corresponding input dimension, "
+                "but got padding (", pad[2 * i], ", ", pad[2 * i + 1], ") at dimension ", d,
+                " of input with size ", self.size(d));
+        } else if (pad[2 * i] > 0 || pad[2 * i + 1] > 0) {
+            PT_CHECK_MSG(self.size(d) > 0, "pad: replicate padding of an empty dimension ", d);
+        }
     }
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "pad_reflect_replicate", [&] {
@@ -256,14 +273,17 @@ inline Tensor unfold_window(const Tensor& self,
         int64_t inner = 1;
         for (int64_t d = dim + 1; d < ndim; ++d) inner *= self_c.size(d);
 
+        // A02 fix: the output is declared [outer..., n_windows, inner..., size] (window
+        // elements are the LAST axis, like Tensor.unfold), but it was filled in
+        // [outer, n_windows, size, inner] order — silently wrong whenever dim was not the last
+        // axis (unfold(0, 2, 1) of a 3x4 tensor put 1 where 4 belongs).
         for (int64_t o = 0; o < outer; ++o) {
             for (int64_t w = 0; w < n_windows; ++w) {
-                for (int64_t k = 0; k < size; ++k) {
-                    int64_t src_pos = (o * src_len + w * step + k) * inner;
-                    int64_t dst_pos = ((o * n_windows + w) * size + k) * inner;
-                    std::memcpy(dst + dst_pos,
-                                src + src_pos,
-                                inner * sizeof(scalar_t));
+                for (int64_t j = 0; j < inner; ++j) {
+                    for (int64_t k = 0; k < size; ++k) {
+                        dst[((o * n_windows + w) * inner + j) * size + k] =
+                            src[(o * src_len + w * step + k) * inner + j];
+                    }
                 }
             }
         }
@@ -280,8 +300,15 @@ inline Tensor fold_window(const Tensor& windows,
     PT_CHECK_MSG(ndim >= 2, "fold_window: need >=2 dim tensor");
     if (dim < 0) dim += ndim - 1;  // output has 1 fewer dims
     PT_CHECK(dim >= 0 && dim < ndim - 1);
+    // A02: a non-positive step let `w * step + k < src_len` pass for negative offsets
+    // (dst[-1] += ... : heap out-of-bounds write); src_len must be positive.
+    PT_CHECK_MSG(step > 0, "fold_window: step must be > 0");
+    PT_CHECK_MSG(src_len > 0, "fold_window: src_len must be > 0");
 
-    int64_t n_windows = windows.size(ndim - 2);
+    // A02 fix: windows are laid out as unfold_window produces them —
+    // [outer..., n_windows (at `dim`), inner..., size]. n_windows was read from axis ndim-2
+    // regardless of `dim`, which for dim != ndim-2 over-counted and read past the input.
+    int64_t n_windows = windows.size(dim);
     int64_t size      = windows.size(ndim - 1);
 
     std::vector<int64_t> out_shape(windows.sizes().begin(),
@@ -302,11 +329,10 @@ inline Tensor fold_window(const Tensor& windows,
         for (int64_t o = 0; o < outer; ++o) {
             for (int64_t w = 0; w < n_windows; ++w) {
                 for (int64_t k = 0; k < size; ++k) {
-                    int64_t dst_pos = (o * src_len + w * step + k) * inner;
-                    int64_t src_pos = ((o * n_windows + w) * size + k) * inner;
-                    if (w * step + k < src_len) {
-                        for (int64_t j = 0; j < inner; ++j)
-                            dst[dst_pos + j] += src[src_pos + j];
+                    if (w * step + k >= src_len) continue;
+                    for (int64_t j = 0; j < inner; ++j) {
+                        dst[(o * src_len + w * step + k) * inner + j] +=
+                            src[((o * n_windows + w) * inner + j) * size + k];
                     }
                 }
             }
@@ -352,17 +378,28 @@ inline Tensor cartesian_prod(const std::vector<Tensor>& ts) {
         total *= t.size(0);
     }
     int64_t n = static_cast<int64_t>(ts.size());
+    // A02: every input is read through ts[0]'s scalar_t (a narrower input was read past its
+    // buffer); PyTorch requires one dtype ("meshgrid expects all tensors to have the same dtype").
+    for (const auto& t : ts) {
+        PT_CHECK_MSG(t.dtype() == ts[0].dtype(),
+            "cartesian_prod: expects all tensors to have the same dtype");
+    }
     Tensor out = empty({total, n},
                        TensorOptions().dtype(ts[0].dtype()).device(ts[0].device()));
+
+    // A02 fix: keep the contiguous copies alive for the whole kernel. The loop used to take
+    // `c.data_ptr()` of a loop-local `Tensor c = ts[i].contiguous()`, which is destroyed at the
+    // end of each iteration whenever the input is non-contiguous (use-after-free read).
+    std::vector<Tensor> cont(ts.size());
+    for (int64_t i = 0; i < n; ++i) cont[i] = ts[i].is_contiguous() ? ts[i] : ts[i].contiguous();
 
     PT_DISPATCH_ALL_TYPES(ts[0].dtype(), "cartesian_prod", [&] {
         scalar_t* dst = out.mutable_data_ptr<scalar_t>();
         std::vector<const scalar_t*> ptrs(n);
         std::vector<int64_t> sizes(n);
         for (int64_t i = 0; i < n; ++i) {
-            Tensor c = ts[i].contiguous();
-            ptrs[i] = c.data_ptr<scalar_t>();
-            sizes[i] = c.size(0);
+            ptrs[i] = cont[i].data_ptr<scalar_t>();
+            sizes[i] = cont[i].size(0);
         }
         for (int64_t row = 0; row < total; ++row) {
             int64_t rem = row;
@@ -411,10 +448,22 @@ inline Tensor index_add(const Tensor& self,
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
                  "index_add: index must be Long");
     PT_CHECK_MSG(index.dim() == 1, "index_add: index must be 1D");
+    // A02: src is read through self's scalar_t with self's row length (`inner`): a src of a
+    // different dtype or with a different non-indexed shape was read out of bounds. PyTorch:
+    // same dtype, and source shape == self shape except along `dim`.
+    PT_CHECK_MSG(src.dtype() == self.dtype(),
+        "index_add_(): self (", c10::toString(self.dtype()), ") and source (",
+        c10::toString(src.dtype()), ") must have the same scalar type");
+    PT_CHECK_MSG(src.dim() == ndim, "index_add: source must have the same number of dims as self");
+    for (int64_t d = 0; d < ndim; ++d) {
+        if (d != dim) PT_CHECK_MSG(src.size(d) == self.size(d),
+            "index_add: source tensor shape must match self tensor shape, excluding the specified dimension");
+    }
 
     Tensor out = self.clone();
     Tensor src_c = src.is_contiguous() ? src : src.contiguous();
-    const int64_t* idx = index.data_ptr<int64_t>();
+    const Tensor index_c = index.is_contiguous() ? index : index.contiguous();   // A02: linear read
+    const int64_t* idx = index_c.data_ptr<int64_t>();
     int64_t ni = index.size(0);
     PT_CHECK_MSG(src.size(dim) == ni,
                  "index_add: src.size(dim) must equal index length");
@@ -453,10 +502,24 @@ inline Tensor index_copy(const Tensor& self,
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
                  "index_copy: index must be Long");
     PT_CHECK_MSG(index.dim() == 1, "index_copy: index must be 1D");
+    // A02: no shape/dtype validation existed — memcpy read `inner` elements per index from a
+    // src of any shape/dtype (index_copy(zeros[4,8], 0, idx[3], ones[1,8]) read past src).
+    PT_CHECK_MSG(src.dtype() == self.dtype(),
+        "index_copy_(): self and source expected to have the same dtype, but got (self) ",
+        c10::toString(self.dtype()), " and (source) ", c10::toString(src.dtype()));
+    PT_CHECK_MSG(src.dim() == ndim, "index_copy: source must have the same number of dims as self");
+    for (int64_t d = 0; d < ndim; ++d) {
+        if (d != dim) PT_CHECK_MSG(src.size(d) == self.size(d),
+            "index_copy: source tensor shape must match self tensor shape, excluding the specified dimension");
+    }
+    PT_CHECK_MSG(src.size(dim) == index.size(0),
+        "index_copy_(): Number of indices (", index.size(0), ") should be equal to source.size(dim) (",
+        src.size(dim), ")");
 
     Tensor out = self.clone();
     Tensor src_c = src.is_contiguous() ? src : src.contiguous();
-    const int64_t* idx = index.data_ptr<int64_t>();
+    const Tensor index_c = index.is_contiguous() ? index : index.contiguous();   // A02: linear read
+    const int64_t* idx = index_c.data_ptr<int64_t>();
     int64_t ni = index.size(0);
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "index_copy", [&] {
@@ -490,6 +553,11 @@ inline Tensor masked_scatter(const Tensor& self,
                  "masked_scatter: mask must be Bool");
     PT_CHECK_MSG(mask.sizes() == self.sizes(),
                  "masked_scatter: mask must match self shape");
+    // A02: source was read through self's scalar_t (a narrower source past its buffer; the
+    // "too short" check counts elements, not bytes). PyTorch requires equal dtypes.
+    PT_CHECK_MSG(source.dtype() == self.dtype(),
+        "masked_scatter: expected self and source to have same dtypes but got ",
+        c10::toString(self.dtype()), " and ", c10::toString(source.dtype()));
     Tensor out = self.clone();
     Tensor mask_c = mask.is_contiguous() ? mask : mask.contiguous();
     Tensor src_c = source.is_contiguous() ? source : source.contiguous();
@@ -566,12 +634,15 @@ inline Tensor kron(const Tensor& a, const Tensor& b) {
                  "kron: only 2D supported in OpsExpansion (expand later)");
     int64_t ar = a.size(0), ac = a.size(1);
     int64_t br = b.size(0), bc = b.size(1);
+    // A02: kron promotes (PyTorch: f64 (x) f32 -> f64). `b` used to be read through a's
+    // scalar_t (a narrower b past its buffer: OOB read).
+    const c10::ScalarType rt = c10::promoteTypes(a.dtype(), b.dtype());
     Tensor out = empty({ar * br, ac * bc},
-                       TensorOptions().dtype(a.dtype()).device(a.device()));
-    Tensor ac_t = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc_t = b.is_contiguous() ? b : b.contiguous();
+                       TensorOptions().dtype(rt).device(a.device()));
+    Tensor ac_t = a.dtype() == rt ? (a.is_contiguous() ? a : a.contiguous()) : a.to(rt);
+    Tensor bc_t = b.dtype() == rt ? (b.is_contiguous() ? b : b.contiguous()) : b.to(rt);
 
-    PT_DISPATCH_FLOATING_TYPES(a.dtype(), "kron", [&] {
+    PT_DISPATCH_FLOATING_TYPES(rt, "kron", [&] {
         const scalar_t* ap = ac_t.data_ptr<scalar_t>();
         const scalar_t* bp = bc_t.data_ptr<scalar_t>();
         scalar_t* op = out.mutable_data_ptr<scalar_t>();
@@ -702,6 +773,10 @@ inline Tensor isclose(const Tensor& a, const Tensor& b,
                       bool equal_nan = false) {
     PT_CHECK_MSG(a.sizes() == b.sizes(),
                  "isclose: shape mismatch (expand first)");
+    // A02: `b` was read through a's scalar_t (OOB read for a narrower b). PyTorch requires
+    // equal dtypes ("Double did not match Float").
+    PT_CHECK_MSG(a.dtype() == b.dtype(),
+        "isclose: ", c10::toString(a.dtype()), " did not match ", c10::toString(b.dtype()));
     Tensor ac = a.is_contiguous() ? a : a.contiguous();
     Tensor bc = b.is_contiguous() ? b : b.contiguous();
     Tensor out = empty(a.sizes(),
@@ -718,7 +793,10 @@ inline Tensor isclose(const Tensor& a, const Tensor& b,
             if (std::isnan(x) && std::isnan(y)) { op[i] = equal_nan; continue; }
             scalar_t diff = std::abs(x - y);
             scalar_t tol = atol_s + rtol_s * std::abs(y);
-            op[i] = diff <= tol;
+            // A02: PyTorch semantics — exactly equal values (incl. equal infinities) are close;
+            // otherwise the error must be finite and within tolerance. Previously
+            // isclose(inf, inf) was false (diff = NaN) and isclose(5, inf) was true (inf <= inf).
+            op[i] = (x == y) || (std::isfinite(diff) && diff <= tol);
         }
     });
     return out;
@@ -730,6 +808,11 @@ inline Tensor isclose(const Tensor& a, const Tensor& b,
 
 inline Tensor lerp(const Tensor& start, const Tensor& end, Scalar weight) {
     PT_CHECK_MSG(start.sizes() == end.sizes(), "lerp: shape mismatch");
+    // A02: `end` was read through start's scalar_t (OOB read for a narrower end). PyTorch
+    // requires equal dtypes ("expected dtype double for `end` but got dtype float").
+    PT_CHECK_MSG(start.dtype() == end.dtype(),
+        "lerp: expected dtype ", c10::toString(start.dtype()), " for `end` but got dtype ",
+        c10::toString(end.dtype()));
     Tensor sc = start.is_contiguous() ? start : start.contiguous();
     Tensor ec = end.is_contiguous() ? end : end.contiguous();
     Tensor out = empty(start.sizes(),
@@ -747,11 +830,13 @@ inline Tensor lerp(const Tensor& start, const Tensor& end, Scalar weight) {
 
 inline Tensor hypot(const Tensor& a, const Tensor& b) {
     PT_CHECK_MSG(a.sizes() == b.sizes(), "hypot: shape mismatch");
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+    // A02: hypot promotes (PyTorch: f64, f32 -> f64); b used to be read via a's scalar_t.
+    const c10::ScalarType rt = c10::promoteTypes(a.dtype(), b.dtype());
+    Tensor ac = a.dtype() == rt ? (a.is_contiguous() ? a : a.contiguous()) : a.to(rt);
+    Tensor bc = b.dtype() == rt ? (b.is_contiguous() ? b : b.contiguous()) : b.to(rt);
     Tensor out = empty(a.sizes(),
-                       TensorOptions().dtype(a.dtype()).device(a.device()));
-    PT_DISPATCH_FLOATING_TYPES(a.dtype(), "hypot", [&] {
+                       TensorOptions().dtype(rt).device(a.device()));
+    PT_DISPATCH_FLOATING_TYPES(rt, "hypot", [&] {
         const scalar_t* ap = ac.data_ptr<scalar_t>();
         const scalar_t* bp = bc.data_ptr<scalar_t>();
         scalar_t* op = out.mutable_data_ptr<scalar_t>();
@@ -763,11 +848,13 @@ inline Tensor hypot(const Tensor& a, const Tensor& b) {
 
 inline Tensor atan2(const Tensor& y, const Tensor& x) {
     PT_CHECK_MSG(y.sizes() == x.sizes(), "atan2: shape mismatch");
-    Tensor yc = y.is_contiguous() ? y : y.contiguous();
-    Tensor xc = x.is_contiguous() ? x : x.contiguous();
+    // A02: atan2 promotes (PyTorch: f64, f32 -> f64); x used to be read via y's scalar_t.
+    const c10::ScalarType rt = c10::promoteTypes(y.dtype(), x.dtype());
+    Tensor yc = y.dtype() == rt ? (y.is_contiguous() ? y : y.contiguous()) : y.to(rt);
+    Tensor xc = x.dtype() == rt ? (x.is_contiguous() ? x : x.contiguous()) : x.to(rt);
     Tensor out = empty(y.sizes(),
-                       TensorOptions().dtype(y.dtype()).device(y.device()));
-    PT_DISPATCH_FLOATING_TYPES(y.dtype(), "atan2", [&] {
+                       TensorOptions().dtype(rt).device(y.device()));
+    PT_DISPATCH_FLOATING_TYPES(rt, "atan2", [&] {
         const scalar_t* yp = yc.data_ptr<scalar_t>();
         const scalar_t* xp = xc.data_ptr<scalar_t>();
         scalar_t* op = out.mutable_data_ptr<scalar_t>();
@@ -879,7 +966,24 @@ inline Tensor floor_divide(const Tensor& a, const Tensor& b) {
             const scalar_t* bp = bc.data_ptr<scalar_t>();
             scalar_t* op = out.mutable_data_ptr<scalar_t>();
             for (int64_t i = 0; i < n; ++i) {
-                op[i] = std::floor(ap[i] / bp[i]);
+                // A02 fix: PyTorch's div_floor for floating point is fmod-based; the naive
+                // floor(a / b) rounds the quotient first and gets e.g. floor_divide(1, 0.1) = 10
+                // (PyTorch: 9) and floor_divide(-1, inf) = -0 (PyTorch: -1).
+                const scalar_t a_v = ap[i], b_v = bp[i];
+                if (b_v == scalar_t(0)) { op[i] = a_v / b_v; continue; }   // +/-inf or NaN, as PyTorch
+                scalar_t mod = std::fmod(a_v, b_v);
+                scalar_t div = (a_v - mod) / b_v;
+                if (mod != scalar_t(0) && ((b_v < scalar_t(0)) != (mod < scalar_t(0)))) {
+                    div -= scalar_t(1);
+                }
+                scalar_t floordiv;
+                if (div != scalar_t(0)) {
+                    floordiv = std::floor(div);
+                    if (div - floordiv > scalar_t(0.5)) floordiv += scalar_t(1);
+                } else {
+                    floordiv = std::copysign(scalar_t(0), a_v / b_v);
+                }
+                op[i] = floordiv;
             }
         });
     } else {
