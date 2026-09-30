@@ -31,8 +31,19 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
     }
 #endif
 
-    // FAST PATH: both trusted (float32, contiguous, CPU) — skip all checks
+    // FAST PATH: both trusted (float32, contiguous, CPU).
+    // A02 fix: trusted only promises dtype/contiguity/device — NOT shape. Since at::empty()
+    // marks every Float CPU tensor trusted, this is the *normal* mm path, so an unchecked
+    // shape mismatch (self.size(1) != other.size(0), or a non-2D operand) read past B's
+    // storage (OOB read) or produced silently wrong results. Validate shape here too; the
+    // checks are a handful of integer compares, negligible next to the GEMM.
     if (self.is_trusted() && other.is_trusted()) {
+        PT_CHECK_MSG(self.dim() == 2 && other.dim() == 2,
+            "mm requires 2D tensors, got ", self.dim(), "D and ", other.dim(), "D");
+        PT_CHECK_MSG(self.size(1) == other.size(0),
+            "mm: mat1 and mat2 shapes cannot be multiplied (",
+            self.size(0), "x", self.size(1), " and ",
+            other.size(0), "x", other.size(1), ")");
         int64_t M = self.size(0), K = self.size(1), N = other.size(1);
         Tensor result = at::empty({M, N});
         hot::sgemm(M, K, N, 1.0f, self.data_ptr<float>(), K,
@@ -47,6 +58,12 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
         "mm: mat1 and mat2 shapes cannot be multiplied (",
         self.size(0), "x", self.size(1), " and ",
         other.size(0), "x", other.size(1), ")");
+    // A02 fix: the non-float fallback reads both operands as promoteTypes(self,other); a
+    // narrower operand (e.g. Float self, Double other) was then read through a wider pointer
+    // (OOB read). PyTorch requires matching dtypes for mm — enforce that.
+    PT_CHECK_MSG(self.dtype() == other.dtype(),
+        "mm: expected both operands to have the same dtype, got ",
+        c10::toString(self.dtype()), " and ", c10::toString(other.dtype()));
 
     int64_t M = self.size(0);
     int64_t K = self.size(1);
@@ -129,8 +146,15 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
 // ============================================================================
 
 inline Tensor mv(const Tensor& self, const Tensor& vec) {
-    // FAST PATH: trusted tensors skip all checks and contiguous()
+    // FAST PATH: trusted tensors skip contiguous().
+    // A02 fix: trusted does not promise shape. Validate matrix/vector rank and the inner
+    // dimension here too, otherwise a mismatched vector length read past vec's storage
+    // (OOB read) — and this is the normal path since at::empty() marks Float CPU trusted.
     if (self.is_trusted() && vec.is_trusted()) {
+        PT_CHECK_MSG(self.dim() == 2, "mv requires matrix to be 2D");
+        PT_CHECK_MSG(vec.dim() == 1, "mv requires vector to be 1D");
+        PT_CHECK_MSG(self.size(1) == vec.size(0),
+            "mv: matrix and vector shapes cannot be multiplied");
         int64_t M = self.size(0), N = self.size(1);
         Tensor result = at::zeros({M});
         hot::sgemv(M, N, 1.0f, self.data_ptr<float>(), N, vec.data_ptr<float>(),
@@ -142,6 +166,11 @@ inline Tensor mv(const Tensor& self, const Tensor& vec) {
     PT_CHECK_MSG(vec.dim() == 1, "mv requires vector to be 1D");
     PT_CHECK_MSG(self.size(1) == vec.size(0),
         "mv: matrix and vector shapes cannot be multiplied");
+    // A02 fix: non-float fallback reads both operands as promoteTypes — reject dtype mismatch
+    // (PyTorch requires matching dtypes for mv) to avoid reading a narrow operand as wide.
+    PT_CHECK_MSG(self.dtype() == vec.dtype(),
+        "mv: expected matrix and vector to have the same dtype, got ",
+        c10::toString(self.dtype()), " and ", c10::toString(vec.dtype()));
 
     // Make tensors contiguous for correct memory access
     Tensor A = self.contiguous();
