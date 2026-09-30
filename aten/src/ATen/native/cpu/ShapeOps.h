@@ -914,6 +914,9 @@ inline Tensor roll(const Tensor& self, c10::IntArrayRef shifts, c10::IntArrayRef
         PT_CHECK(dim >= 0 && dim < result.dim());
 
         int64_t dim_size = result.size(dim);
+        // A02: rolling an empty dimension is a no-op (PyTorch returns the empty tensor);
+        // `shift % 0` was an integer division by zero (SIGFPE).
+        if (dim_size == 0) continue;
         shift = ((shift % dim_size) + dim_size) % dim_size;  // normalize
         if (shift == 0) continue;
 
@@ -1071,7 +1074,18 @@ inline std::tuple<Tensor, Tensor, Tensor> unique(
 
         // Collect unique values
         std::vector<scalar_t> vals(data, data + n);
-        if (sorted) std::sort(vals.begin(), vals.end());
+        // A02: std::unique only removes *adjacent* duplicates, so with sorted=false the result
+        // kept repeats ([3,1,3] -> [3,1,3]). Always sort (PyTorch's CPU unique returns sorted
+        // values for sorted=false too); the order is unspecified for sorted=false anyway.
+        // NaN-aware comparator: plain `<` is not a strict weak ordering with NaN (UB in sort).
+        std::sort(vals.begin(), vals.end(), [](scalar_t a, scalar_t b) {
+            if constexpr (std::is_floating_point<scalar_t>::value) {
+                if (std::isnan(a)) return false;
+                if (std::isnan(b)) return true;
+            }
+            return a < b;
+        });
+        (void)sorted;
         vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
 
         int64_t num_unique = static_cast<int64_t>(vals.size());
@@ -1170,15 +1184,27 @@ inline Tensor unfold_im2col(const Tensor& input,
     int64_t pH = padding[0], pW = padding[1];
     int64_t sH = stride[0], sW = stride[1];
 
+    // A02: parameter validation like PyTorch (a zero stride divided by zero below; negative
+    // padding / non-positive kernel or dilation produced negative or bogus extents).
+    PT_CHECK_MSG(kH > 0 && kW > 0, "unfold: kernel size should be greater than zero");
+    PT_CHECK_MSG(dH > 0 && dW > 0, "unfold: dilation should be greater than zero");
+    PT_CHECK_MSG(sH > 0 && sW > 0, "unfold: stride should be greater than zero");
+    PT_CHECK_MSG(pH >= 0 && pW >= 0, "unfold: padding should be non-negative");
+
     int64_t out_H = (H + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
     int64_t out_W = (W + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+    PT_CHECK_MSG(out_H > 0 && out_W > 0,
+        "unfold: calculated shape of the array of sliding blocks is too small (non-positive)");
     int64_t L = out_H * out_W;
     int64_t col_channels = C * kH * kW;
 
-    Tensor output = at::zeros({N, col_channels, L});
+    // A02: the kernel read any dtype through a float* (Double -> garbage; Half -> read past the
+    // buffer) and always returned Float. Dispatch on the input dtype and keep it for the output.
+    Tensor output = at::zeros({N, col_channels, L}, TensorOptions().dtype(inp.dtype()).device(inp.device()));
 
-    const float* in_data = inp.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
+    PT_DISPATCH_FLOATING_TYPES(inp.dtype(), "unfold_im2col", [&] {
+    const scalar_t* in_data = inp.data_ptr<scalar_t>();
+    scalar_t* out_data = output.mutable_data_ptr<scalar_t>();
 
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t c = 0; c < C; ++c) {
@@ -1191,7 +1217,7 @@ inline Tensor unfold_im2col(const Tensor& input,
                             int64_t iw = ow * sW - pW + kw * dW;
                             int64_t l_idx = oh * out_W + ow;
 
-                            float val = 0.0f;
+                            scalar_t val = scalar_t(0);
                             if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
                                 val = in_data[((n * C + c) * H + ih) * W + iw];
                             }
@@ -1202,6 +1228,7 @@ inline Tensor unfold_im2col(const Tensor& input,
             }
         }
     }
+    });
 
     return output;
 }
@@ -1230,17 +1257,27 @@ inline Tensor fold_col2im(const Tensor& input,
     int64_t pH = padding[0], pW = padding[1];
     int64_t sH = stride[0], sW = stride[1];
 
+    // A02: parameter validation like PyTorch (kH*kW == 0 divided by zero; zero stride too).
+    PT_CHECK_MSG(kH > 0 && kW > 0, "fold: kernel size should be greater than zero");
+    PT_CHECK_MSG(dH > 0 && dW > 0, "fold: dilation should be greater than zero");
+    PT_CHECK_MSG(sH > 0 && sW > 0, "fold: stride should be greater than zero");
+    PT_CHECK_MSG(pH >= 0 && pW >= 0, "fold: padding should be non-negative");
+    PT_CHECK_MSG(oH > 0 && oW > 0, "fold: output size should be greater than zero");
+
     int64_t C = col_channels / (kH * kW);
     PT_CHECK_MSG(C * kH * kW == col_channels, "fold: col_channels must be divisible by kH*kW");
 
     int64_t out_H_calc = (oH + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
     int64_t out_W_calc = (oW + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
-    PT_CHECK_MSG(out_H_calc * out_W_calc == L, "fold: L doesn't match output_size");
+    PT_CHECK_MSG(out_H_calc > 0 && out_W_calc > 0 && out_H_calc * out_W_calc == L,
+        "fold: L doesn't match output_size");
 
-    Tensor output = at::zeros({N, C, oH, oW});
+    // A02: dispatch on the input dtype (was a float* read of any dtype, Float output always).
+    Tensor output = at::zeros({N, C, oH, oW}, TensorOptions().dtype(inp.dtype()).device(inp.device()));
 
-    const float* in_data = inp.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
+    PT_DISPATCH_FLOATING_TYPES(inp.dtype(), "fold_col2im", [&] {
+    const scalar_t* in_data = inp.data_ptr<scalar_t>();
+    scalar_t* out_data = output.mutable_data_ptr<scalar_t>();
 
     for (int64_t n = 0; n < N; ++n) {
         for (int64_t c = 0; c < C; ++c) {
@@ -1263,6 +1300,7 @@ inline Tensor fold_col2im(const Tensor& input,
             }
         }
     }
+    });
 
     return output;
 }

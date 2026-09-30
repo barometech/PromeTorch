@@ -62,7 +62,9 @@ inline Tensor narrow(const Tensor& self, int64_t dim, int64_t start, int64_t len
     if (start < 0) start += dim_size;
     PT_CHECK_MSG(start >= 0 && start < dim_size,
         "narrow: start ", start, " out of range");
-    PT_CHECK_MSG(length >= 0 && start + length <= dim_size,
+    // A02 / R14: `start + length` overflowed int64 for a huge length (UB) and could pass the
+    // bound, producing a view far larger than the storage. Compare without adding.
+    PT_CHECK_MSG(length >= 0 && length <= dim_size - start,
         "narrow: length ", length, " out of range");
 
     // Same dimensions, but size along dim is reduced
@@ -116,13 +118,16 @@ inline Tensor slice(const Tensor& self, int64_t dim, int64_t start, int64_t end,
         return empty(new_sizes, TensorOptions().dtype(self.dtype()).device(self.device()));
     }
 
-    int64_t new_dim_size = (end - start + step - 1) / step;
+    // A02 / R14: `end - start + step - 1` overflowed int64 for a huge step (UB; yielded size 0
+    // instead of 1). end > start here, so this form cannot overflow.
+    int64_t new_dim_size = (end - start - 1) / step + 1;
 
     std::vector<int64_t> new_sizes(self.sizes().begin(), self.sizes().end());
     new_sizes[dim] = new_dim_size;
 
     std::vector<int64_t> new_strides(self.strides().begin(), self.strides().end());
-    new_strides[dim] = self.stride(dim) * step;
+    // A single-element dim never uses its stride; avoid the stride*step overflow for huge steps.
+    new_strides[dim] = (new_dim_size == 1) ? self.stride(dim) : self.stride(dim) * step;
 
     int64_t new_offset = self.storage_offset() + start * self.stride(dim);
 
@@ -174,7 +179,10 @@ inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index)
 
     Tensor result = empty(result_shape, TensorOptions().dtype(self_c.dtype()).device(self_c.device()));
 
-    const int64_t* idx_data = index.data_ptr<int64_t>();
+    // A02: idx_data[idx] is read linearly — a strided/expanded 1-D index was read in physical
+    // order (silently wrong; past the storage for a zero-stride index). Use a contiguous copy.
+    const Tensor index_c = index.is_contiguous() ? index : index.contiguous();
+    const int64_t* idx_data = index_c.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES(self_c.dtype(), "index_select", [&] {
         const scalar_t* src = self_c.data_ptr<scalar_t>();
@@ -230,24 +238,28 @@ inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index)
 inline Tensor masked_select(const Tensor& self, const Tensor& mask) {
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "masked_select: mask must be BoolTensor");
-    // A02 fix: the kernel iterates over mask.numel() and reads self linearly (src[i]).
-    // Without this equality the loop reads past self's storage (OOB read) when the mask has
-    // more elements than self. This impl does not broadcast; require matching element counts.
-    PT_CHECK_MSG(self.numel() == mask.numel(),
-        "masked_select: self.numel()=", self.numel(), " must equal mask.numel()=", mask.numel());
+    // A02 fix: PyTorch broadcasts self and mask. The kernel used to iterate over mask.numel()
+    // and read self linearly (src[i]): a mask with more elements than self read past self's
+    // storage (OOB read), one with fewer silently dropped elements. Broadcast both to the
+    // common shape (non-broadcastable shapes raise from broadcast_shapes).
+    const std::vector<int64_t> shape = detail::broadcast_shapes(self.sizes(), mask.sizes());
+    const c10::IntArrayRef shape_ref(shape);
+    Tensor self_c = (self.sizes() == shape_ref && self.is_contiguous())
+                        ? self : self.expand(shape_ref).contiguous();
 
-    // Ensure contiguous for sequential data[i] access
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
-    Tensor mask_c = mask.is_contiguous() ? mask : mask.contiguous();
-
-    // First count true elements
+    // Materialize the (possibly broadcast / strided) Bool mask with a stride walk — contiguous()
+    // has no Bool kernel.
+    int64_t n = 1;
+    for (int64_t s : shape) n *= s;
+    std::vector<uint8_t> mask_flat(static_cast<size_t>(n));
+    const bool* mask_src = mask.data_ptr<bool>();
     int64_t count = 0;
-    const bool* mask_data = mask_c.data_ptr<bool>();
-    int64_t n = mask_c.numel();
-
     for (int64_t i = 0; i < n; ++i) {
-        if (mask_data[i]) ++count;
+        const bool m = mask_src[detail::broadcast_index(i, shape_ref, mask.sizes(), mask.strides())];
+        mask_flat[static_cast<size_t>(i)] = m ? 1 : 0;
+        if (m) ++count;
     }
+    const uint8_t* mask_data = mask_flat.data();
 
     Tensor result = empty({count}, TensorOptions().dtype(self.dtype()).device(self.device()));
 
@@ -495,23 +507,35 @@ inline Tensor gather(const Tensor& self, int64_t dim, const Tensor& index) {
 //   * read src_data[i]/idx_data[i] linearly for i in [0, index.numel()): if src is smaller
 //     than index, or index/src are non-contiguous views, this reads out of range / in the
 //     wrong physical order.
-// Returns contiguous index/src so the linear reads are valid.
+// Returns a contiguous index (read linearly). `src` is read at the SAME coordinates as the index
+// element (PyTorch semantics: self[index[i][j]][j] = src[i][j] for dim 0), via src's strides —
+// so a src larger than index, or a non-contiguous src, is read correctly. (An earlier revision
+// of this fix still read src linearly, which is silently wrong when src is larger than index
+// with a different shape: scatter_(0, idx[2,2], src[4,4]) must take src[1][0], not src[0][2].)
 inline void check_and_prepare_scatter(const char* op, const Tensor& self, int64_t dim,
                                       const Tensor& index, const Tensor& src,
-                                      Tensor& index_c, Tensor& src_c) {
+                                      Tensor& index_c) {
     PT_CHECK_MSG(src.dtype() == self.dtype(), op, ": src dtype must match self dtype");
     PT_CHECK_MSG(index.dim() == self.dim(), op, ": index must have the same ndim as self");
+    PT_CHECK_MSG(src.dim() == self.dim(), op, ": src must have the same ndim as self");
     for (int64_t d = 0; d < self.dim(); ++d) {
         if (d != dim) {
             PT_CHECK_MSG(index.size(d) <= self.size(d),
                 op, ": index.size(", d, ")=", index.size(d),
                 " exceeds self.size(", d, ")=", self.size(d));
         }
+        PT_CHECK_MSG(index.size(d) <= src.size(d),
+            op, ": index.size(", d, ")=", index.size(d),
+            " exceeds src.size(", d, ")=", src.size(d));
     }
-    PT_CHECK_MSG(src.numel() >= index.numel(),
-        op, ": src has fewer elements (", src.numel(), ") than index (", index.numel(), ")");
     index_c = index.is_contiguous() ? index : index.contiguous();
-    src_c   = src.is_contiguous()   ? src   : src.contiguous();
+}
+
+// Offset of the src element that corresponds to index coordinates `coords`.
+inline int64_t scatter_src_offset(const std::vector<int64_t>& coords, const Tensor& src) {
+    int64_t off = 0;
+    for (size_t d = 0; d < coords.size(); ++d) off += coords[d] * src.stride(static_cast<int64_t>(d));
+    return off;
 }
 
 inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
@@ -521,13 +545,13 @@ inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Te
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
         "scatter_: index must be LongTensor");
 
-    Tensor index_cc, src_cc;
-    check_and_prepare_scatter("scatter_", self, dim, index, src, index_cc, src_cc);
+    Tensor index_cc;
+    check_and_prepare_scatter("scatter_", self, dim, index, src, index_cc);
     const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src_cc.data_ptr<scalar_t>();
+        const scalar_t* src_data = src.data_ptr<scalar_t>();
 
         int64_t n = index.numel();
 
@@ -550,7 +574,7 @@ inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Te
                 dst_idx += coord * self.stride(d);
             }
 
-            dst[dst_idx] = src_data[i];
+            dst[dst_idx] = src_data[scatter_src_offset(idx_coords, src)];
         }
     });
 
@@ -574,13 +598,13 @@ inline Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, cons
     PT_CHECK_MSG(index.dtype() == c10::ScalarType::Long,
         "scatter_add_: index must be LongTensor");
 
-    Tensor index_cc, src_cc;
-    check_and_prepare_scatter("scatter_add_", self, dim, index, src, index_cc, src_cc);
+    Tensor index_cc;
+    check_and_prepare_scatter("scatter_add_", self, dim, index, src, index_cc);
     const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_add_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src_cc.data_ptr<scalar_t>();
+        const scalar_t* src_data = src.data_ptr<scalar_t>();
 
         int64_t n = index.numel();
 
@@ -603,7 +627,7 @@ inline Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, cons
                 dst_idx += coord * self.stride(d);
             }
 
-            dst[dst_idx] += src_data[i];
+            dst[dst_idx] += src_data[scatter_src_offset(idx_coords, src)];
         }
     });
 
@@ -624,7 +648,9 @@ inline Tensor index_with_tensor(const Tensor& self, int64_t dim, const Tensor& i
     // index can be any shape — output replaces dim with index.sizes()
     auto idx_sizes = index.sizes().vec();
     int64_t idx_numel = index.numel();
-    const int64_t* idx_data = index.data_ptr<int64_t>();
+    // A02: read the index through a contiguous copy (linear read of a strided index was wrong).
+    const Tensor index_c = index.is_contiguous() ? index : index.contiguous();
+    const int64_t* idx_data = index_c.data_ptr<int64_t>();
 
     // Build result shape: self.sizes[:dim] + index.sizes + self.sizes[dim+1:]
     std::vector<int64_t> result_sizes;
@@ -733,8 +759,37 @@ inline Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const 
 inline Tensor boolean_index(const Tensor& self, const Tensor& mask) {
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "boolean_index: mask must be BoolTensor");
-    // Flatten self and mask if needed, then masked_select
-    return masked_select(self.contiguous(), mask.contiguous());
+    PT_CHECK_MSG(mask.dim() <= self.dim(), "boolean_index: mask has more dims than self");
+    for (int64_t d = 0; d < mask.dim(); ++d) {
+        PT_CHECK_MSG(mask.size(d) == self.size(d),
+            "boolean_index: mask shape must match self's leading dims (dim ", d, ")");
+    }
+    if (mask.dim() == self.dim()) {
+        return masked_select(self, mask);           // full-shape mask: flat result
+    }
+    // A02 fix: x[mask] with a mask over the LEADING dims selects whole sub-tensors (PyTorch:
+    // x[4,3][mask[4]] -> [k,3]). The old code ran a flat masked_select, returning k scalars
+    // taken from the first mask.numel() elements of x (silently wrong).
+    int64_t lead = 1;
+    for (int64_t d = 0; d < mask.dim(); ++d) lead *= self.size(d);
+    int64_t inner = 1;
+    std::vector<int64_t> out_shape{0};
+    for (int64_t d = mask.dim(); d < self.dim(); ++d) { inner *= self.size(d); out_shape.push_back(self.size(d)); }
+    std::vector<int64_t> picked;
+    const bool* m = mask.data_ptr<bool>();
+    for (int64_t i = 0; i < lead; ++i) {
+        if (m[detail::broadcast_index(i, mask.sizes(), mask.sizes(), mask.strides())]) picked.push_back(i);
+    }
+    out_shape[0] = static_cast<int64_t>(picked.size());
+    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
+    Tensor result = empty(out_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
+    const size_t es = c10::elementSize(self.dtype());
+    const char* src = static_cast<const char*>(self_c.data_ptr());
+    char* dst = static_cast<char*>(result.mutable_data_ptr());
+    for (size_t k = 0; k < picked.size(); ++k) {
+        std::memcpy(dst + k * inner * es, src + picked[k] * inner * es, static_cast<size_t>(inner) * es);
+    }
+    return result;
 }
 
 // ============================================================================
@@ -797,8 +852,8 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
                  reduce == "amax" || reduce == "amin" || reduce == "mean",
         "scatter_reduce_: unsupported reduce '", reduce, "'");
 
-    Tensor index_cc, src_cc;
-    check_and_prepare_scatter("scatter_reduce_", self, dim, index, src, index_cc, src_cc);
+    Tensor index_cc;
+    check_and_prepare_scatter("scatter_reduce_", self, dim, index, src, index_cc);
     const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     // For "mean" we track counts in a buffer indexed by the SAME strided dst_idx as self.
@@ -813,7 +868,7 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_reduce_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src_cc.data_ptr<scalar_t>();
+        const scalar_t* src_data = src.data_ptr<scalar_t>();
         int64_t* cnt_data = (reduce == "mean") ? counts.mutable_data_ptr<int64_t>() : nullptr;
 
         int64_t n = index.numel();
@@ -837,7 +892,7 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
                 dst_idx += coord * self.stride(d);
             }
 
-            scalar_t val = src_data[i];
+            scalar_t val = src_data[scatter_src_offset(idx_coords, src)];
 
             if (reduce == "sum" || reduce == "add") {
                 dst[dst_idx] += val;
@@ -853,12 +908,15 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
             }
         }
 
-        // For mean, divide by counts
+        // For mean, divide by counts.
+        // A02 fix: PyTorch's default include_self=True averages the original self value
+        // together with the scattered values: (self + sum) / (1 + count). Dividing by count
+        // alone returned (10 + 1 + 1) / 2 = 6 instead of 4 for self=10, src=[1,1].
         if (reduce == "mean") {
             int64_t total = self.numel();
             for (int64_t j = 0; j < total; ++j) {
                 if (cnt_data[j] > 0) {
-                    dst[j] /= static_cast<scalar_t>(cnt_data[j]);
+                    dst[j] /= static_cast<scalar_t>(cnt_data[j] + 1);
                 }
             }
         }
@@ -876,10 +934,13 @@ inline Tensor searchsorted(const Tensor& sorted_sequence, const Tensor& values, 
 
     Tensor result = at::empty(values.sizes(), TensorOptions().dtype(c10::ScalarType::Long));
 
-    Tensor seq = sorted_sequence.contiguous();
-    Tensor vals = values.contiguous();
+    // A02: values were read through the boundaries' scalar_t (Float values under Double
+    // boundaries: 2x out-of-bounds read + garbage). PyTorch 2.6 compares in the common dtype.
+    const c10::ScalarType ct = c10::promoteTypes(sorted_sequence.dtype(), values.dtype());
+    Tensor seq = sorted_sequence.dtype() == ct ? sorted_sequence.contiguous() : sorted_sequence.to(ct);
+    Tensor vals = values.dtype() == ct ? values.contiguous() : values.to(ct);
 
-    PT_DISPATCH_FLOATING_TYPES(sorted_sequence.dtype(), "searchsorted", [&] {
+    PT_DISPATCH_FLOATING_TYPES(ct, "searchsorted", [&] {
         const scalar_t* seq_data = seq.data_ptr<scalar_t>();
         const scalar_t* val_data = vals.data_ptr<scalar_t>();
         int64_t* out_data = result.mutable_data_ptr<int64_t>();
