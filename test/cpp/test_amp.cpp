@@ -10,7 +10,8 @@
 // written back into param.grad, a second step() before update() is an error.
 // ============================================================================
 
-#include "torch/amp/grad_scaler.h"
+// First include on purpose: autocast_policy.h -> autocast.h must be self-contained.
+#include "torch/amp/autocast_policy.h"
 #include "torch/amp/amp.h"
 #include "torch/nn/nn.h"
 #include "torch/nn/modules/linear.h"
@@ -464,4 +465,119 @@ TEST(AmpGradScaler, TwoOptimizerTrainingMatchesFp32ReferenceAndResumes) {
         const auto s1 = snapshot(resumed);
         for (size_t i = 0; i < s1.size(); ++i) ASSERT_EQ(bits(s1[i]), bits(amp_traj[it][i])) << "resumed iter " << it;
     }
+}
+
+// ============================================================================
+// Autocast state
+// ============================================================================
+
+TEST(AmpAutocast, GuardNestingThreadLocalAndExceptionRestore) {
+    using namespace torch::amp;
+    ASSERT_FALSE(is_autocast_enabled(c10::DeviceType::CPU));
+    {
+        AutocastGuard g1(ScalarType::BFloat16, true, c10::DeviceType::CPU);
+        {
+            AutocastGuard g2(ScalarType::Half, false, c10::DeviceType::CPU);
+            EXPECT_FALSE(is_autocast_enabled(c10::DeviceType::CPU));
+        }
+        EXPECT_TRUE(is_autocast_enabled(c10::DeviceType::CPU));
+        EXPECT_EQ(get_autocast_dtype(c10::DeviceType::CPU), ScalarType::BFloat16);
+        EXPECT_FALSE(is_autocast_enabled(c10::DeviceType::CUDA));
+        bool other = true;
+        std::thread th([&] { other = is_autocast_enabled(c10::DeviceType::CPU); });
+        th.join();
+        EXPECT_FALSE(other);
+    }
+    try { AutocastGuard g(ScalarType::Half, true, c10::DeviceType::CPU); throw std::runtime_error("x"); }
+    catch (const std::runtime_error&) {}
+    EXPECT_FALSE(is_autocast_enabled(c10::DeviceType::CPU));
+    EXPECT_EQ(get_autocast_dtype(c10::DeviceType::CPU), ScalarType::Half);
+}
+
+TEST(AmpAutocast, OtherDevicesReportDisabledInsteadOfThrowing) {
+    using namespace torch::amp;
+    for (auto dt : {c10::DeviceType::PrivateUse1, c10::DeviceType::MPS, c10::DeviceType::XLA}) {
+        EXPECT_NO_THROW(EXPECT_FALSE(is_autocast_enabled(dt)));
+    }
+    // enabling autocast where it is not supported stays an explicit error
+    EXPECT_ANY_THROW(AutocastGuard(ScalarType::Half, true, c10::DeviceType::PrivateUse1));
+}
+
+namespace {
+struct HostBackedAllocator : c10::Allocator {
+    static void del(void* p, void*) { std::free(p); }
+    c10::DataPtr allocate(size_t n) override {
+        return c10::DataPtr(std::malloc(n ? n : 1), nullptr, &del, c10::Device(c10::DeviceType::PrivateUse1, 0));
+    }
+    void raw_deallocate(void* p) override { std::free(p); }
+    c10::DeleterFn raw_deleter() const override { return &del; }
+};
+} // namespace
+
+TEST(AmpAutocast, LinearRunsOnPrivateUse1DeviceTensor) {
+    // NMCard (PrivateUse1) keeps device memory in host RAM in emulator mode; a
+    // host-backed allocator is enough to exercise the Linear preamble.
+    static HostBackedAllocator alloc;
+    if (!c10::AllocatorRegistry::get().hasAllocator(c10::DeviceType::PrivateUse1))
+        c10::AllocatorRegistry::get().registerAllocator(c10::DeviceType::PrivateUse1, &alloc);
+    torch::nn::Linear lin(3, 2, true);
+    Tensor W = lin.get_parameter("weight")->data(), b = lin.get_parameter("bias")->data();
+    for (int i = 0; i < 6; ++i) W.mutable_data_ptr<float>()[i] = 0.5f * i - 1.0f;
+    b.mutable_data_ptr<float>()[0] = 0.25f; b.mutable_data_ptr<float>()[1] = -0.5f;
+    Tensor x = at::empty({2, 3}, at::TensorOptions().dtype(ScalarType::Float)
+                                     .device(c10::Device(c10::DeviceType::PrivateUse1, 0)));
+    for (int i = 0; i < 6; ++i) x.mutable_data_ptr<float>()[i] = 1.0f + i;
+    Tensor y;
+    ASSERT_NO_THROW(y = lin.forward(x));
+    for (int r = 0; r < 2; ++r) for (int o = 0; o < 2; ++o) {
+        double ref = b.data_ptr<float>()[o];
+        for (int k = 0; k < 3; ++k) ref += (double)x.data_ptr<float>()[r * 3 + k] * W.data_ptr<float>()[o * 3 + k];
+        EXPECT_NEAR(y.data_ptr<float>()[r * 2 + o], ref, 1e-5);
+    }
+}
+
+TEST(AmpAutocast, PromoteTypesFollowsPyTorch) {
+    auto t = [](ScalarType dt) { return at::empty({1}, at::TensorOptions().dtype(dt)); };
+    using torch::amp::promote_types;
+    EXPECT_EQ(promote_types({t(ScalarType::Half), t(ScalarType::BFloat16)}), ScalarType::Float);
+    EXPECT_EQ(promote_types({t(ScalarType::BFloat16), t(ScalarType::Half)}), ScalarType::Float);
+    EXPECT_EQ(promote_types({t(ScalarType::Half), t(ScalarType::Half)}), ScalarType::Half);
+    EXPECT_EQ(promote_types({t(ScalarType::BFloat16), t(ScalarType::Long)}), ScalarType::BFloat16);
+    EXPECT_EQ(promote_types({t(ScalarType::Half), t(ScalarType::Float)}), ScalarType::Float);
+    EXPECT_EQ(promote_types({t(ScalarType::Float), t(ScalarType::Double)}), ScalarType::Double);
+}
+
+TEST(AmpAutocast, AutocastSoftmaxComputesSoftmax) {
+    Tensor x = mat_f(2, 3, 1.0f);     // rows {1,2,3}, {4,5,6}
+    for (int64_t dim : {1, -1}) {
+        Tensor s = torch::amp::autocast_softmax(x, dim);
+        ASSERT_EQ(s.dtype(), ScalarType::Float);
+        for (int r = 0; r < 2; ++r) {
+            double z = 0; for (int k = 0; k < 3; ++k) z += std::exp(double(r * 3 + k + 1));
+            for (int k = 0; k < 3; ++k)
+                EXPECT_NEAR(s.data_ptr<float>()[r * 3 + k], std::exp(double(r * 3 + k + 1)) / z, 1e-6);
+        }
+    }
+    Tensor s0 = torch::amp::autocast_softmax(x, 0);   // along rows
+    for (int k = 0; k < 3; ++k) {
+        double z = std::exp(double(k + 1)) + std::exp(double(k + 4));
+        EXPECT_NEAR(s0.data_ptr<float>()[k], std::exp(double(k + 1)) / z, 1e-6);
+        EXPECT_NEAR(s0.data_ptr<float>()[3 + k], std::exp(double(k + 4)) / z, 1e-6);
+    }
+    EXPECT_ANY_THROW(torch::amp::autocast_softmax(x, 2));
+}
+
+// amp.h module helpers iterate named_parameters() -> Parameter*; they used to
+// fail to compile as soon as they were instantiated. Tensor::to has no Half/BF16
+// conversion, so on CPU the lower-precision casts must throw and leave the
+// module untouched.
+TEST(AmpHelpers, ModuleCastHelpersCompileAndFailLoudly) {
+    torch::nn::Linear lin(3, 2, true);
+    torch::amp::float32(lin);                              // Float params: no-op
+    EXPECT_EQ(lin.get_parameter("weight")->data().dtype(), ScalarType::Float);
+    EXPECT_ANY_THROW(torch::amp::half(lin));
+    EXPECT_ANY_THROW(torch::amp::bfloat16(lin));
+    EXPECT_EQ(lin.get_parameter("weight")->data().dtype(), ScalarType::Float);
+    EXPECT_EQ(lin.get_parameter("bias")->data().dtype(), ScalarType::Float);
+    EXPECT_TRUE(lin.get_parameter("weight")->data().requires_grad());
 }

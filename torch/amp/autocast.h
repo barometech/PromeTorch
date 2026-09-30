@@ -18,9 +18,14 @@
 //   auto y = model(x);
 //   set_autocast_enabled(false);
 
+#include "aten/src/ATen/ATen.h"   // at::Tensor, at::native::matmul, PT_ERROR
 #include "c10/core/ScalarType.h"
 #include "c10/core/Device.h"
 #include <stack>
+#include <string>
+#include <tuple>
+#include <unordered_set>
+#include <vector>
 
 namespace torch {
 namespace amp {
@@ -37,6 +42,11 @@ struct AutocastState {
     c10::ScalarType dtype = c10::ScalarType::Half;  // Default: FP16
     bool cache_enabled = true;
 };
+
+// Device types that carry an autocast state (CPU and CUDA only).
+inline bool autocast_device_supported(c10::DeviceType device_type) {
+    return device_type == c10::DeviceType::CUDA || device_type == c10::DeviceType::CPU;
+}
 
 // Get thread-local autocast state
 inline AutocastState& get_autocast_state(c10::DeviceType device_type) {
@@ -65,8 +75,15 @@ inline bool is_autocast_enabled() {
     return detail::get_autocast_state(c10::DeviceType::CUDA).enabled;
 }
 
-// Check if autocast is enabled for specific device type
+// Check if autocast is enabled for specific device type.
+// Devices without autocast support (NMCard/PrivateUse1, LinQ, MPS, ...) report
+// "disabled" instead of throwing: Linear/Conv2d ask this for their input device
+// on every forward, so throwing here would break those backends entirely.
+// Enabling autocast on such a device (set_* / AutocastGuard) still throws.
 inline bool is_autocast_enabled(c10::DeviceType device_type) {
+    if (!detail::autocast_device_supported(device_type)) {
+        return false;
+    }
     return detail::get_autocast_state(device_type).enabled;
 }
 
@@ -313,28 +330,33 @@ inline at::Tensor autocast_cast(
     return tensor;
 }
 
-// Promote multiple tensors to their common dtype
+// Promote multiple tensors to their common floating dtype (PyTorch
+// promote_types semantics): Double > Float > {BFloat16, Half}; Half together
+// with BFloat16 promotes to Float (neither holds the other's values).
+// Non-floating / undefined tensors are ignored; no floating input -> Half.
 inline c10::ScalarType promote_types(
     const std::vector<at::Tensor>& tensors
 ) {
-    c10::ScalarType result = c10::ScalarType::Half;
+    bool has_half = false, has_bf16 = false, has_float = false;
 
     for (const auto& t : tensors) {
         if (t.defined()) {
             auto t_dtype = t.dtype();
-            // FP32/FP64 > BF16 > FP16
             if (t_dtype == c10::ScalarType::Double) {
                 return c10::ScalarType::Double;
             } else if (t_dtype == c10::ScalarType::Float) {
-                result = c10::ScalarType::Float;
-            } else if (t_dtype == c10::ScalarType::BFloat16 &&
-                       result == c10::ScalarType::Half) {
-                result = c10::ScalarType::BFloat16;
+                has_float = true;
+            } else if (t_dtype == c10::ScalarType::BFloat16) {
+                has_bf16 = true;
+            } else if (t_dtype == c10::ScalarType::Half) {
+                has_half = true;
             }
         }
     }
 
-    return result;
+    if (has_float || (has_half && has_bf16)) return c10::ScalarType::Float;
+    if (has_bf16) return c10::ScalarType::BFloat16;
+    return c10::ScalarType::Half;
 }
 
 // ============================================================================
@@ -365,10 +387,16 @@ inline at::Tensor autocast_softmax(
         ? input.to(c10::ScalarType::Float)
         : input;
 
-    // Inline reference softmax (autocast_softmax is unused example code;
-    // avoid pulling in functional.h here to keep this header dependency-free).
-    // result = exp(x - max(x)) / sum(exp(x - max(x))) along `dim`.
-    at::Tensor result = input_fp32; (void)dim;
+    // Numerically stable softmax in FP32 along `dim`:
+    //   result = exp(x - max(x)) / sum(exp(x - max(x)))
+    // (plain Tensor ops; functional.h is not pulled in to keep this header light).
+    PT_CHECK_MSG(input_fp32.dim() > 0, "autocast_softmax: input must have at least 1 dimension");
+    const int64_t ndim = input_fp32.dim();
+    const int64_t d = dim < 0 ? dim + ndim : dim;
+    PT_CHECK_MSG(d >= 0 && d < ndim, "autocast_softmax: dim ", dim, " out of range for ", ndim, "-D input");
+    at::Tensor row_max = std::get<0>(input_fp32.max(d, /*keepdim=*/true));
+    at::Tensor e = input_fp32.sub(row_max).exp();
+    at::Tensor result = e.div(e.sum(d, /*keepdim=*/true));
 
     // Cast back to input dtype if autocast is enabled
     if (is_autocast_enabled(input.device().type()) &&
