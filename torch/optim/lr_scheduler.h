@@ -436,6 +436,11 @@ public:
             // Phase 1: Linear warmup from initial_lr to max_lr
             double progress = static_cast<double>(step_count_) / warmup_steps;
             lr = initial_lr_ + progress * (max_lr_ - initial_lr_);
+        } else if (step_count_ >= total_steps_) {
+            // The cycle is over: stay at min_lr. Continuing the cosine past
+            // total_steps would raise the lr back towards max_lr (and divides by
+            // zero when warmup covers all steps). torch's OneCycleLR raises here.
+            lr = min_lr_;
         } else {
             // Phase 2: Cosine annealing from max_lr to min_lr
             int64_t anneal_step = step_count_ - warmup_steps;

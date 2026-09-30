@@ -1885,3 +1885,24 @@ TEST(OptimizersA06, LBFGSFreshParametersCallsClosureAndConverges) {
     for (int i = 0; i < N; ++i) err += (v[i] - xs[i]) * (v[i] - xs[i]);
     EXPECT_LT(std::sqrt(err), 1e-4) << "LBFGS did not reach the minimizer";
 }
+
+// OneCycleLR (documented: linear warmup to max_lr, cosine annealing to
+// min_lr = max_lr / div_factor / final_div_factor over total_steps). Steps past
+// total_steps must keep min_lr: baseline continued the cosine (lr climbed back to
+// 0.0495, 0.188, ... of max_lr) and with pct_start = 1 divided by zero (NaN).
+TEST(OptimizersA06, OneCycleLRStaysAtMinAfterTotalSteps) {
+    nn::Parameter p(a06::make_vec({0.0f}));
+    SGD opt(std::vector<nn::Parameter*>{&p}, SGDOptions(0.1));
+    OneCycleLR sched(opt, /*max_lr=*/1.0, /*total_steps=*/10, /*pct_start=*/0.3, 25.0, 1e4);
+    const double min_lr = 1.0 / 25.0 / 1e4;
+    for (int s = 1; s <= 15; ++s) {
+        sched.step();
+        if (s >= 10) EXPECT_NEAR(sched.get_last_lr(), min_lr, 1e-15) << "after step " << s;
+    }
+    SGD opt2(std::vector<nn::Parameter*>{&p}, SGDOptions(0.1));
+    OneCycleLR all_warmup(opt2, 1.0, 10, /*pct_start=*/1.0, 25.0, 1e4);
+    for (int s = 1; s <= 12; ++s) {
+        all_warmup.step();
+        EXPECT_TRUE(std::isfinite(all_warmup.get_last_lr())) << "pct_start=1, step " << s;
+    }
+}
