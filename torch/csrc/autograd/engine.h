@@ -443,8 +443,14 @@ inline void Engine::accumulate_grad(
 
     NoGradGuard no_grad;
     const int64_t n = existing.numel();
-    if (n != grad.numel()) {
-        // Shape-mismatched contributions (broadcast leftovers): let add() decide.
+    if (n != grad.numel() || !existing.is_contiguous()) {
+        // Shape-mismatched contributions (broadcast leftovers), or a stored
+        // gradient that is a view: backward formulas return transposed views
+        // (T/Transpose) and expand()ed views whose elements share one memory
+        // location (SumDim/MeanDim/Expand). An in-place add into an expanded
+        // view wrote several sums to the same location, e.g.
+        // sum(x*d) + sum(sum(x,1)*c) gave a wrong x.grad (audit A03).
+        // Out-of-place add() returns a dense tensor.
         existing = existing.add(grad);
         return;
     }
@@ -598,13 +604,16 @@ inline void Engine::execute_node(
                     meta->grad_ = inputs[slot].clone().getIntrusivePtr();
                 }
             } else {
+                // Out-of-place, like PyTorch's retain_grad hook: after a
+                // create_graph backward .grad is a graph tensor shared with
+                // that backward's buffers and must not be mutated in place.
                 Tensor existing(meta->grad_);
                 if (task.create_graph) {
                     EnableGradGuard eg;
                     meta->grad_ = existing.add(inputs[slot]).getIntrusivePtr();
                 } else {
                     NoGradGuard ng;
-                    existing.add_(inputs[slot]);
+                    meta->grad_ = existing.detach().add(inputs[slot]).getIntrusivePtr();
                 }
             }
         }
