@@ -55,6 +55,7 @@
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 
 #include "Futex.h"
 
@@ -64,17 +65,110 @@
 #  endif
 #  include <sched.h>
 #  include <pthread.h>
-#  if __has_include(<numa.h>)
-#    include <numa.h>
-#    define C10_HAS_LIBNUMA 1
-#  else
-#    define C10_HAS_LIBNUMA 0
-#  endif
-#else
-#  define C10_HAS_LIBNUMA 0
 #endif
 
 namespace c10 {
+
+namespace detail {
+
+// Список CPU/узлов в формате ядра Linux ("0-3,8-11,15\n").
+// При синтаксической ошибке — пустой вектор (вызывающий считает
+// топологию неизвестной).
+inline std::vector<int> parse_cpu_list(const char* s) {
+    std::vector<int> out;
+    if (!s) return out;
+    const char* p = s;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (*p == '\0') break;
+        if (*p < '0' || *p > '9') return {};
+        char* q = nullptr;
+        const long a = std::strtol(p, &q, 10);
+        long b = a;
+        if (*q == '-') {
+            p = q + 1;
+            if (*p < '0' || *p > '9') return {};
+            b = std::strtol(p, &q, 10);
+        }
+        if (a < 0 || b < a || b > 65535) return {};
+        for (long c = a; c <= b; ++c) out.push_back(static_cast<int>(c));
+        p = q;
+        if (*p == ',') { ++p; continue; }
+        if (*p != '\0' && *p != '\n' && *p != '\r' && *p != ' ' && *p != '\t') return {};
+    }
+    return out;
+}
+
+inline bool read_small_file(const std::string& path, std::string& out) {
+    out.clear();
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char buf[1024];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    std::fclose(f);
+    return true;
+}
+
+// Карта cpu → NUMA-узел из sysfs: <root>/online + <root>/node<N>/cpulist.
+// Пустой результат — топология недоступна (не Linux, /sys не смонтирован).
+// libnuma НЕ нужна: numa_node_of_cpu() в libnuma читает те же файлы.
+inline std::vector<int> read_cpu_to_node_map(const std::string& root) {
+    std::vector<int> map;
+    std::string text;
+    if (!read_small_file(root + "/online", text)) return map;
+    const std::vector<int> nodes = parse_cpu_list(text.c_str());
+    for (int node : nodes) {
+        if (!read_small_file(root + "/node" + std::to_string(node) + "/cpulist", text)) continue;
+        for (int cpu : parse_cpu_list(text.c_str())) {
+            if (cpu >= static_cast<int>(map.size())) map.resize(static_cast<size_t>(cpu) + 1, -1);
+            map[static_cast<size_t>(cpu)] = node;
+        }
+    }
+    return map;
+}
+
+inline const std::vector<int>& system_cpu_to_node_map() {
+#if defined(__linux__) && !defined(_WIN32)
+    static const std::vector<int> m = read_cpu_to_node_map("/sys/devices/system/node");
+#else
+    static const std::vector<int> m;
+#endif
+    return m;
+}
+
+// NUMA-узел CPU. Явный PT_CORES_PER_NODE (эмуляция многоузловой машины)
+// имеет приоритет; иначе реальная топология; неизвестно → 0.
+inline int cpu_numa_node(int cpu, const std::vector<int>& map) {
+    if (cpu < 0) return 0;
+    const char* env = std::getenv("PT_CORES_PER_NODE");
+    if (env && env[0]) {
+        const int v = std::atoi(env);
+        if (v > 0) return cpu / v;
+    }
+    if (cpu < static_cast<int>(map.size()) && map[static_cast<size_t>(cpu)] >= 0) {
+        return map[static_cast<size_t>(cpu)];
+    }
+    return 0;
+}
+
+// CPU, на которых процессу/потоку разрешено исполняться (numactl, taskset,
+// cgroup cpuset сужают этот набор). Пусто — неизвестно (не Linux).
+inline std::vector<int> allowed_cpus() {
+    std::vector<int> v;
+#if defined(__linux__) && !defined(_WIN32)
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &cs)) v.push_back(c);
+        }
+    }
+#endif
+    return v;
+}
+
+}  // namespace detail
 
 // Per-thread NUMA node id. Cached; populated lazily on first call.
 inline thread_local int t_numa_node = -1;
@@ -82,24 +176,12 @@ inline thread_local int t_numa_node = -1;
 inline int current_numa_node() {
     if (t_numa_node >= 0) return t_numa_node;
 #if defined(__linux__) && !defined(_WIN32)
-    int cpu = sched_getcpu();
-    if (cpu < 0) { t_numa_node = 0; return 0; }
-#  if C10_HAS_LIBNUMA
-    if (numa_available() >= 0) {
-        int n = numa_node_of_cpu(cpu);
-        t_numa_node = (n < 0) ? 0 : n;
-        return t_numa_node;
-    }
-#  endif
-    int cores_per = 8;
-    const char* env = std::getenv("PT_CORES_PER_NODE");
-    if (env && env[0]) { int v = std::atoi(env); if (v > 0) cores_per = v; }
-    t_numa_node = cpu / cores_per;
-    return t_numa_node;
+    const int cpu = sched_getcpu();
+    t_numa_node = detail::cpu_numa_node(cpu, detail::system_cpu_to_node_map());
 #else
     t_numa_node = 0;
-    return 0;
 #endif
+    return t_numa_node;
 }
 
 // I4 reentrancy guard. thread_local — каждый воркер свой, master свой.
@@ -108,12 +190,19 @@ inline thread_local bool t_in_parallel = false;
 class ThreadPool {
 public:
     explicit ThreadPool(int num_threads = 0) {
+        allowed_cpus_ = detail::allowed_cpus();
         if (num_threads <= 0) {
             const char* env = std::getenv("PT_NUM_THREADS");
             if (!env || !env[0]) env = std::getenv("OMP_NUM_THREADS");
             if (env && env[0]) {
                 int n = std::atoi(env);
                 if (n > 0) num_threads = n;
+            }
+            if (num_threads <= 0) {
+                // Столько, сколько CPU реально разрешено процессу (numactl /
+                // taskset / cgroup), а не все CPU машины: hardware_concurrency()
+                // под numactl --cpunodebind давал 32 потока на 8 ядер ранга.
+                num_threads = static_cast<int>(allowed_cpus_.size());
             }
             if (num_threads <= 0) {
                 num_threads = static_cast<int>(std::thread::hardware_concurrency());
@@ -309,15 +398,13 @@ private:
 
     void worker_loop(int worker_id) {
 #if defined(__linux__) && !defined(_WIN32)
-        // Pin доступен через PT_PIN_THREADS=1, но для TP-режима
-        // (numactl --cpunodebind) НЕ устанавливается — иначе воркеры
-        // ranks 1-3 пытаются pin'нуться вне их cpuset → kernel клампит
-        // их на одно ядро (см. scripts/run_tp_elbrus.sh guard).
+        // PT_PIN_THREADS=1: воркер i закрепляется на i-м CPU из РАЗРЕШЁННОГО
+        // процессу набора (sched_getaffinity), а не на абсолютном CPU i.
+        // Раньше под numactl --cpunodebind=N воркеры рангов 1..3 уезжали на
+        // CPU узла 0 (1.4 tok/s в TP-4, bisect 2026-04-30).
         const char* pin = std::getenv("PT_PIN_THREADS");
-        if (pin && pin[0] == '1') {
-            int ncpu = static_cast<int>(std::thread::hardware_concurrency());
-            if (ncpu <= 0) ncpu = 1;
-            int cpu = worker_id % ncpu;
+        if (pin && pin[0] == '1' && !allowed_cpus_.empty()) {
+            const int cpu = allowed_cpus_[static_cast<size_t>(worker_id) % allowed_cpus_.size()];
             cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(cpu, &cs);
             pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
         }
@@ -365,6 +452,7 @@ private:
 
     int num_workers_ = 0;
     uint32_t watchdog_ms_ = 0;
+    std::vector<int> allowed_cpus_;   // affinity процесса на момент создания
 
     // Workers
     std::vector<std::thread>  workers_;

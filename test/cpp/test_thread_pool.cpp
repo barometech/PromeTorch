@@ -28,6 +28,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 // Запускает body; если не завершилось за timeout — печатает причину и
@@ -106,6 +114,50 @@ void expect_concurrent_callers_ok(int pool_threads, int callers, int iters) {
         EXPECT_EQ(st[static_cast<size_t>(c)].alien, 0) << "caller " << c << ": its fn was called on another caller's range";
     }
 }
+
+#if defined(__linux__)
+std::vector<int> mask_cpus(const cpu_set_t& s) {
+    std::vector<int> v;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &s)) v.push_back(c);
+    }
+    return v;
+}
+
+// Сужает affinity ТЕКУЩЕГО потока до последних k разрешённых CPU (потоки
+// пула наследуют её) и восстанавливает в деструкторе.
+struct ScopedAffinity {
+    cpu_set_t saved;
+    cpu_set_t narrowed;
+    bool ok = false;
+    explicit ScopedAffinity(int k) {
+        CPU_ZERO(&saved);
+        CPU_ZERO(&narrowed);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) != 0) return;
+        const std::vector<int> all = mask_cpus(saved);
+        if (static_cast<int>(all.size()) < k + 1) return;
+        for (size_t i = all.size() - static_cast<size_t>(k); i < all.size(); ++i) CPU_SET(all[i], &narrowed);
+        ok = pthread_setaffinity_np(pthread_self(), sizeof(narrowed), &narrowed) == 0;
+    }
+    ~ScopedAffinity() {
+        if (ok) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+    }
+};
+
+struct ScopedEnv {
+    std::string name;
+    bool had = false;
+    std::string old;
+    ScopedEnv(const char* n, const char* value) : name(n) {
+        const char* v = std::getenv(n);
+        if (v) { had = true; old = v; }
+        if (value) setenv(n, value, 1); else unsetenv(n);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(name.c_str(), old.c_str(), 1); else unsetenv(name.c_str());
+    }
+};
+#endif
 
 }  // namespace
 
@@ -239,4 +291,143 @@ TEST(ThreadPoolTest, ExceptionInCallerChunkWaitsForWorkersAndResetsNesting) {
         ids.insert(std::this_thread::get_id());
     }, 256);
     EXPECT_GT(ids.size(), 1u) << "next parallel_for on this thread ran serially";
+}
+
+#if defined(__linux__)
+// ----------------------------------------------------------------------------
+// Affinity / cpuset / numactl
+// ----------------------------------------------------------------------------
+
+TEST(ThreadPoolTest, PinnedWorkersStayInsideAllowedCpus) {
+    // Как ранг TP под numactl --cpunodebind=N: процессу разрешена часть CPU.
+    // База: PT_PIN_THREADS=1 закреплял воркер i на абсолютном CPU i — вне набора.
+    ScopedAffinity aff(2);
+    if (!aff.ok) GTEST_SKIP() << "need >= 3 CPUs and permission to change affinity";
+    ScopedEnv pin("PT_PIN_THREADS", "1");
+    c10::ThreadPool pool(2);
+    const auto caller = std::this_thread::get_id();
+    std::mutex mu;
+    std::vector<std::vector<int>> masks;
+    for (int attempt = 0; attempt < 10 && masks.empty(); ++attempt) {
+        pool.parallel_for(0, 1 << 16, [&](int64_t, int64_t) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            if (std::this_thread::get_id() == caller) return;
+            cpu_set_t m;
+            CPU_ZERO(&m);
+            pthread_getaffinity_np(pthread_self(), sizeof(m), &m);
+            std::lock_guard<std::mutex> g(mu);
+            masks.push_back(mask_cpus(m));
+        }, 256);
+    }
+    if (masks.empty()) GTEST_SKIP() << "no chunk ever ran on a worker thread (overloaded machine)";
+    for (const auto& m : masks) {
+        ASSERT_FALSE(m.empty());
+        for (int c : m) {
+            EXPECT_TRUE(CPU_ISSET(c, &aff.narrowed)) << "worker pinned to CPU " << c << " outside the allowed set";
+        }
+    }
+}
+
+TEST(ThreadPoolTest, DefaultSizeRespectsAllowedCpus) {
+    // База: hardware_concurrency() — все CPU машины (под numactl ранг на 8
+    // ядрах получал 32 потока).
+    ScopedAffinity aff(2);
+    if (!aff.ok) GTEST_SKIP() << "need >= 3 CPUs and permission to change affinity";
+    ScopedEnv a("PT_NUM_THREADS", nullptr);
+    ScopedEnv b("OMP_NUM_THREADS", nullptr);
+    c10::ThreadPool pool;
+    EXPECT_EQ(pool.num_threads(), CPU_COUNT(&aff.narrowed));
+}
+
+// ----------------------------------------------------------------------------
+// NUMA-топология (без libnuma): current_numa_node() и sysfs-разбор
+// ----------------------------------------------------------------------------
+
+TEST(ThreadPoolTest, CurrentNumaNodeMatchesKernelTopology) {
+    // Эталон — независимый источник: symlink /sys/devices/system/cpu/cpuN/nodeM.
+    // База без libnuma: node = cpu / 8 (зашитые 8 ядер на узел) — неверно на
+    // E2S/4C (4 узла × 4 ядра) и E16C (16 ядер на 1 узле).
+    ScopedEnv cpn("PT_CORES_PER_NODE", nullptr);  // только реальная топология
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    ASSERT_EQ(sched_getaffinity(0, sizeof(all), &all), 0);
+    int checked = 0;
+    for (int cpu : mask_cpus(all)) {
+        int truth = -1;
+        for (int n = 0; n < 256 && truth < 0; ++n) {
+            struct stat sb;
+            const std::string p = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/node" + std::to_string(n);
+            if (lstat(p.c_str(), &sb) == 0) truth = n;
+        }
+        if (truth < 0) continue;  // нет sysfs (контейнер) — нечего сравнивать
+        int got = -2;
+        std::thread t([&] {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(cpu, &one);
+            if (pthread_setaffinity_np(pthread_self(), sizeof(one), &one) == 0) {
+                got = c10::current_numa_node();
+            }
+        });
+        t.join();
+        if (got == -2) continue;
+        EXPECT_EQ(got, truth) << "cpu " << cpu;
+        ++checked;
+    }
+    if (checked == 0) GTEST_SKIP() << "no /sys/devices/system/cpu/cpuN/nodeM topology available";
+}
+#endif  // __linux__
+
+TEST(CpuTopologyTest, ParseCpuList) {
+    using c10::detail::parse_cpu_list;
+    EXPECT_EQ(parse_cpu_list("0-3\n"), (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_EQ(parse_cpu_list("0-1,4,8-9"), (std::vector<int>{0, 1, 4, 8, 9}));
+    EXPECT_EQ(parse_cpu_list("5"), (std::vector<int>{5}));
+    EXPECT_TRUE(parse_cpu_list("").empty());
+    EXPECT_TRUE(parse_cpu_list("3-1").empty());   // убывающий диапазон
+    EXPECT_TRUE(parse_cpu_list("x").empty());
+    EXPECT_TRUE(parse_cpu_list("1-").empty());
+}
+
+TEST(CpuTopologyTest, NodeMapFromSyntheticSysfs) {
+    // Топологии реальных стендов: E2S/4C (4 узла × 4), 8C2 (4 × 8), E16C (1 × 16).
+    struct Topo { const char* name; int nodes; int cpn; };
+    const Topo topos[] = {{"e2s", 4, 4}, {"e8c2", 4, 8}, {"e16c", 1, 16}};
+    for (const auto& tp : topos) {
+        char tmpl[] = "/tmp/pt_a16_sysfs_XXXXXX";
+#if defined(__linux__)
+        const char* dir = mkdtemp(tmpl);
+        ASSERT_NE(dir, nullptr);
+        const std::string root = dir;
+        {
+            std::ofstream(root + "/online") << "0-" << (tp.nodes - 1) << "\n";
+        }
+        for (int n = 0; n < tp.nodes; ++n) {
+            const std::string nd = root + "/node" + std::to_string(n);
+            ASSERT_EQ(mkdir(nd.c_str(), 0700), 0);
+            std::ofstream(nd + "/cpulist") << n * tp.cpn << "-" << (n + 1) * tp.cpn - 1 << "\n";
+        }
+        const std::vector<int> map = c10::detail::read_cpu_to_node_map(root);
+        ASSERT_EQ(static_cast<int>(map.size()), tp.nodes * tp.cpn) << tp.name;
+        for (int cpu = 0; cpu < tp.nodes * tp.cpn; ++cpu) {
+            EXPECT_EQ(map[static_cast<size_t>(cpu)], cpu / tp.cpn) << tp.name << " cpu " << cpu;
+            EXPECT_EQ(c10::detail::cpu_numa_node(cpu, map), cpu / tp.cpn) << tp.name << " cpu " << cpu;
+        }
+        // CPU вне карты → узел 0, отрицательный → 0.
+        EXPECT_EQ(c10::detail::cpu_numa_node(10000, map), 0);
+        EXPECT_EQ(c10::detail::cpu_numa_node(-1, map), 0);
+        for (int n = 0; n < tp.nodes; ++n) {
+            const std::string nd = root + "/node" + std::to_string(n);
+            std::remove((nd + "/cpulist").c_str());
+            rmdir(nd.c_str());
+        }
+        std::remove((root + "/online").c_str());
+        rmdir(root.c_str());
+#else
+        (void)tmpl;
+        GTEST_SKIP() << "sysfs layout is Linux-specific";
+#endif
+    }
+    // Нет sysfs → пустая карта → узел 0 для всех.
+    EXPECT_TRUE(c10::detail::read_cpu_to_node_map("/nonexistent/pt_a16").empty());
 }
