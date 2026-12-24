@@ -78,16 +78,23 @@ public:
         int n_iter = 0;
         int n_eval = 0;
 
-        // Gather all parameters into a flat vector for L-BFGS
-        auto params = all_params_with_grad();
-        int64_t total_numel = 0;
-        for (auto* p : params) total_numel += p->numel();
-
-        if (total_numel == 0) return 0.0f;
-
-        // Evaluate initial loss and gradient
+        // Evaluate the initial loss and gradient FIRST (torch.optim.LBFGS order):
+        // on a fresh model no gradient exists until the closure has run, so
+        // gathering parameters before it found none and returned without ever
+        // calling the closure.
         float loss = closure();
         n_eval++;
+
+        // Gather all parameters that received a gradient into a flat vector
+        auto params = all_params_with_grad();
+        int64_t total_numel = 0;
+        for (auto* p : params) {
+            // The flat work vectors are float32: float32 CPU parameters only.
+            detail::check_param_grad(*p, p->grad(), "LBFGS", /*supports_double=*/false);
+            total_numel += p->numel();
+        }
+
+        if (total_numel == 0) return loss;
 
         // Flatten current gradient
         std::vector<float> grad_flat = flatten_grad(params, total_numel);
@@ -165,7 +172,9 @@ public:
             float step_size = (n_iter == 0 && s_history.empty())
                 ? std::min(1.0f, 1.0f / grad_norm)
                 : 1.0f;
-            step_size *= static_cast<float>(options_.lr);
+            // The group lr (not options_.lr) so that set_lr()/LR schedulers take effect.
+            step_size *= static_cast<float>(param_groups_.empty()
+                ? options_.lr : param_groups_[0].resolve_lr(options_.lr));
 
             // Save state before line search
             prev_x = x_flat;
@@ -271,10 +280,15 @@ private:
     }
 
     static std::vector<float> flatten_grad(const std::vector<Parameter*>& params, int64_t n) {
-        std::vector<float> flat(n);
+        std::vector<float> flat(n, 0.0f);
         int64_t offset = 0;
         for (auto* p : params) {
-            Tensor g = p->grad().contiguous();
+            Tensor g = p->grad();
+            if (!g.defined()) {  // no gradient in this evaluation: zeros (torch semantics)
+                offset += p->numel();
+                continue;
+            }
+            g = g.contiguous();
             const float* src = g.data_ptr<float>();
             int64_t numel = p->numel();
             std::copy(src, src + numel, flat.data() + offset);

@@ -38,9 +38,7 @@ struct LAMBParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         if (exp_avg.defined()) m["exp_avg"] = exp_avg;
         if (exp_avg_sq.defined()) m["exp_avg_sq"] = exp_avg_sq;
         return m;
@@ -48,7 +46,7 @@ struct LAMBParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("exp_avg");
         if (it != m.end()) exp_avg = it->second.clone();
         it = m.find("exp_avg_sq");
@@ -83,20 +81,32 @@ public:
         bool bc = options_.bias_correction;
 
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<LAMBParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "LAMB");
+                detail::check_grad(*param, grad, "LAMB");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<LAMBParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<LAMBParamState>(param);
                 state->step++;
 
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "LAMB", "exp_avg");
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "LAMB", "exp_avg_sq");
+                    state->validated_for.capture(*param);
                 }
 
                 int64_t t = state->step;
@@ -119,19 +129,20 @@ public:
 
                 // Decoupled weight decay (added inside r so trust ratio uses combined update)
                 if (wd != 0.0) {
-                    r.add_(param->data(), at::Scalar(wd));
+                    r.add_(pdata, at::Scalar(wd));
                 }
 
-                // Trust ratio: ||p|| / ||r||
-                float w_norm = param->data().norm(at::Scalar(2)).data_ptr<float>()[0];
-                float r_norm = r.norm(at::Scalar(2)).data_ptr<float>()[0];
+                // Trust ratio: ||p|| / ||r||  (dtype-independent scalar read)
+                const double w_norm = detail::scalar_value(pdata.norm(at::Scalar(2)));
+                const double r_norm = detail::scalar_value(r.norm(at::Scalar(2)));
                 double trust = 1.0;
-                if (w_norm > 0.0f && r_norm > 0.0f) {
-                    trust = static_cast<double>(w_norm) / static_cast<double>(r_norm);
+                if (w_norm > 0.0 && r_norm > 0.0) {
+                    trust = w_norm / r_norm;
                 }
 
                 // p = p - lr * trust * r
-                param->data().sub_(r, at::Scalar(lr * trust));
+                pdata.sub_(r, at::Scalar(lr * trust));
+                pw.commit();
             }
         }
     }

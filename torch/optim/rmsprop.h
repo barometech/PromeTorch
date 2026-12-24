@@ -86,8 +86,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
             double alpha = options_.alpha;
             double eps = group.resolve_eps(options_.eps);
             double momentum = group.resolve_momentum(options_.momentum);
@@ -98,24 +98,41 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<RMSpropParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "RMSprop");
+                detail::check_grad(*param, grad, "RMSprop");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
                 // Apply weight decay
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 // Get or create state
-                auto* state = get_or_create_state<RMSpropParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<RMSpropParamState>(param);
 
-                // Initialize state buffers
+                // Initialize state buffers (parameter dtype)
                 if (!state->square_avg.defined()) {
-                    state->square_avg = at::zeros(param->sizes());
-                    if (momentum > 0) {
-                        state->momentum_buffer = at::zeros(param->sizes());
+                    state->square_avg = detail::zeros_state(*param);
+                }
+                if (momentum > 0 && !state->momentum_buffer.defined()) {
+                    state->momentum_buffer = detail::zeros_state(*param);
+                }
+                if (centered && !state->grad_avg.defined()) {
+                    state->grad_avg = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->square_avg, *param, "RMSprop", "square_avg");
+                    if (state->momentum_buffer.defined()) {
+                        detail::check_state_buffer(state->momentum_buffer, *param, "RMSprop", "momentum_buffer");
                     }
-                    if (centered) {
-                        state->grad_avg = at::zeros(param->sizes());
+                    if (state->grad_avg.defined()) {
+                        detail::check_state_buffer(state->grad_avg, *param, "RMSprop", "grad_avg");
                     }
+                    state->validated_for.capture(*param);
                 }
 
                 // Update running average of squared gradients
@@ -144,11 +161,12 @@ public:
                     state->momentum_buffer.addcdiv_(grad, avg, at::Scalar(1.0));
 
                     // p = p - lr * buf
-                    param->data().sub_(state->momentum_buffer, at::Scalar(lr));
+                    pdata.sub_(state->momentum_buffer, at::Scalar(lr));
                 } else {
                     // p = p - lr * g / avg
-                    param->data().addcdiv_(grad, avg, at::Scalar(-lr));
+                    pdata.addcdiv_(grad, avg, at::Scalar(-lr));
                 }
+                pw.commit();
             }
         }
     }

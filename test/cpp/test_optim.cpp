@@ -7,6 +7,12 @@
 #include "torch/csrc/autograd/autograd.h"
 #include <gtest/gtest.h>
 #include <cmath>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 using namespace torch;
 using namespace torch::optim;
@@ -531,4 +537,148 @@ TEST(IntegrationTest, AutogradWithSGD) {
     // Should be close to 0
     float result = param.data().data_ptr<float>()[0];
     EXPECT_LT(std::abs(result), 0.01f);
+}
+
+// ============================================================================
+// A06: LR-scheduler checkpoints (state_dict / load_state_dict)
+// ============================================================================
+// Contract: N continuous scheduler steps == K steps + save/load + (N - K) steps,
+// for all 16 schedulers, with the optimizer and the scheduler rebuilt from scratch
+// at K (as after a restart) and the state written to / read from a file.
+namespace {
+
+struct SchedUnderTest {
+    virtual ~SchedUnderTest() = default;
+    virtual void step(int k) = 0;
+    virtual SchedulerStateDict state() const = 0;
+    virtual void load(const SchedulerStateDict& sd) = 0;
+};
+
+template <class S>
+struct SchedAs : SchedUnderTest {
+    std::shared_ptr<S> s;
+    explicit SchedAs(std::shared_ptr<S> x) : s(std::move(x)) {}
+    void step(int) override { s->step(); }
+    SchedulerStateDict state() const override { return s->state_dict(); }
+    void load(const SchedulerStateDict& sd) override { s->load_state_dict(sd); }
+};
+
+// ReduceLROnPlateau: plateaus on both sides of every checkpoint used below.
+struct PlateauAs : SchedUnderTest {
+    std::shared_ptr<ReduceLROnPlateau> s;
+    explicit PlateauAs(std::shared_ptr<ReduceLROnPlateau> x) : s(std::move(x)) {}
+    void step(int k) override {
+        static const double metric[] = {1.0, 0.9, 0.9, 0.9, 0.9, 0.9, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7};
+        s->step(metric[k % 13]);
+    }
+    SchedulerStateDict state() const override { return s->state_dict(); }
+    void load(const SchedulerStateDict& sd) override { s->load_state_dict(sd); }
+};
+
+template <class S>
+std::unique_ptr<SchedUnderTest> as_test(std::shared_ptr<S> s) {
+    return std::unique_ptr<SchedUnderTest>(new SchedAs<S>(std::move(s)));
+}
+
+using SchedFactory = std::function<std::unique_ptr<SchedUnderTest>(Optimizer&)>;
+
+std::vector<std::pair<std::string, SchedFactory>> all_16_schedulers() {
+    using Vec = std::vector<std::shared_ptr<LRScheduler>>;
+    std::vector<std::pair<std::string, SchedFactory>> v;
+    v.push_back({"StepLR", [](Optimizer& o) { return as_test(std::make_shared<StepLR>(o, 3, 0.5)); }});
+    v.push_back({"MultiStepLR", [](Optimizer& o) {
+        return as_test(std::make_shared<MultiStepLR>(o, std::vector<int64_t>{2, 5, 9}, 0.3)); }});
+    v.push_back({"ExponentialLR", [](Optimizer& o) { return as_test(std::make_shared<ExponentialLR>(o, 0.8)); }});
+    v.push_back({"CosineAnnealingLR", [](Optimizer& o) {
+        return as_test(std::make_shared<CosineAnnealingLR>(o, 5, 0.001)); }});
+    v.push_back({"LinearLR", [](Optimizer& o) { return as_test(std::make_shared<LinearLR>(o, 0.25, 1.0, 4)); }});
+    v.push_back({"ConstantLR", [](Optimizer& o) { return as_test(std::make_shared<ConstantLR>(o, 0.5, 3)); }});
+    v.push_back({"ReduceLROnPlateau", [](Optimizer& o) {
+        return std::unique_ptr<SchedUnderTest>(new PlateauAs(std::make_shared<ReduceLROnPlateau>(
+            o, ReduceLROnPlateau::Mode::Min, 0.5, 2, 1e-4, 0.0))); }});
+    v.push_back({"WarmupCosineAnnealingLR", [](Optimizer& o) {
+        return as_test(std::make_shared<WarmupCosineAnnealingLR>(o, 3, 10, 0.001)); }});
+    v.push_back({"OneCycleLR", [](Optimizer& o) {
+        return as_test(std::make_shared<OneCycleLR>(o, 1.0, 10, 0.3, 25.0, 1e4)); }});
+    v.push_back({"CosineAnnealingWarmRestarts", [](Optimizer& o) {
+        return as_test(std::make_shared<CosineAnnealingWarmRestarts>(o, 3, 2, 0.001)); }});
+    v.push_back({"CyclicLR", [](Optimizer& o) {
+        return as_test(std::make_shared<CyclicLR>(o, 0.01, 0.1, 3, 2, CyclicLR::Mode::Triangular2)); }});
+    v.push_back({"PolynomialLR", [](Optimizer& o) { return as_test(std::make_shared<PolynomialLR>(o, 6, 2.0)); }});
+    v.push_back({"LambdaLR", [](Optimizer& o) {
+        return as_test(std::make_shared<LambdaLR>(o, [](int64_t e) { return 1.0 / (1.0 + e); })); }});
+    v.push_back({"MultiplicativeLR", [](Optimizer& o) {
+        return as_test(std::make_shared<MultiplicativeLR>(o, [](int64_t) { return 0.9; })); }});
+    v.push_back({"SequentialLR", [](Optimizer& o) {
+        auto l = std::make_shared<LinearLR>(o, 0.1, 1.0, 3);
+        auto e = std::make_shared<ExponentialLR>(o, 0.9);
+        return as_test(std::make_shared<SequentialLR>(o, Vec{l, e}, std::vector<int64_t>{3})); }});
+    v.push_back({"ChainedScheduler", [](Optimizer& o) {
+        auto c = std::make_shared<ConstantLR>(o, 0.5, 2);
+        auto e = std::make_shared<ExponentialLR>(o, 0.9);
+        return as_test(std::make_shared<ChainedScheduler>(o, Vec{c, e})); }});
+    return v;
+}
+
+// lr of both parameter groups after every step. With resume_at >= 0 the optimizer and
+// the scheduler are rebuilt at that step and the scheduler state is restored from a file.
+std::vector<double> run_schedule(const SchedFactory& make, int n, int resume_at, const std::string& path) {
+    nn::Parameter a(at::full({1}, 1.0)), b(at::full({1}, 1.0));
+    auto make_opt = [&]() {
+        std::vector<ParamGroup> groups;
+        groups.emplace_back(std::vector<nn::Parameter*>{&a}, 0.1);
+        groups.emplace_back(std::vector<nn::Parameter*>{&b}, 0.02);
+        return std::unique_ptr<Optimizer>(new SGD(std::move(groups), SGDOptions(0.1)));
+    };
+    auto opt = make_opt();
+    auto sched = make(*opt);
+    std::vector<double> lrs;
+    for (int k = 0; k < n; ++k) {
+        if (k == resume_at) {
+            torch::save_state_dict(sched->state(), path);
+            sched.reset();
+            opt = make_opt();
+            sched = make(*opt);
+            sched->load(torch::load_state_dict(path));
+        }
+        sched->step(k);
+        lrs.push_back(opt->param_groups()[0].lr);
+        lrs.push_back(opt->param_groups()[1].lr);
+    }
+    return lrs;
+}
+
+}  // namespace
+
+TEST(LRSchedulerCheckpointA06, ResumeMatchesContinuousRun) {
+    const std::string path = ::testing::TempDir() + "a06_scheduler_state.ptor";
+    const auto schedulers = all_16_schedulers();
+    ASSERT_EQ(schedulers.size(), 16u);
+    for (const auto& c : schedulers) {
+        const std::vector<double> continuous = run_schedule(c.second, 13, -1, path);
+        for (int k : {1, 4, 5, 9}) {
+            EXPECT_EQ(run_schedule(c.second, 13, k, path), continuous) << c.first << ", resumed at step " << k;
+        }
+    }
+    std::remove(path.c_str());
+}
+
+TEST(LRSchedulerCheckpointA06, MismatchedStateRejected) {
+    nn::Parameter a(at::full({1}, 1.0)), b(at::full({1}, 1.0));
+    SGD one(std::vector<nn::Parameter*>{&a}, SGDOptions(0.1));
+    std::vector<ParamGroup> groups;
+    groups.emplace_back(std::vector<nn::Parameter*>{&a}, 0.1);
+    groups.emplace_back(std::vector<nn::Parameter*>{&b}, 0.02);
+    SGD two(std::move(groups), SGDOptions(0.1));
+    StepLR s1(one, 3, 0.5), s2(two, 3, 0.5);
+    s2.step();
+    EXPECT_THROW(s1.load_state_dict(s2.state_dict()), std::exception);   // 2 groups -> 1 group
+    ReduceLROnPlateau p1(one), p2(two);
+    EXPECT_THROW(p1.load_state_dict(p2.state_dict()), std::exception);
+    OneCycleLR o1(one, 1.0, 10), o2(two, 1.0, 10);
+    EXPECT_THROW(o1.load_state_dict(o2.state_dict()), std::exception);
+    SchedulerStateDict sd = s2.state_dict();
+    sd.erase("last_epoch");
+    EXPECT_THROW(s2.load_state_dict(sd), std::exception);                // missing entry
+    EXPECT_EQ(s2.last_epoch(), 0);                                        // state left unchanged
 }

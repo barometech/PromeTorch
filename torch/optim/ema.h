@@ -77,16 +77,25 @@ public:
             Tensor& sh = it->second;
             const Tensor& w = pp->data();
             int64_t n = sh.numel();
-            if (n != w.numel()) {
-                // Shape changed (e.g. resized param) – reinit shadow.
+            if (n != w.numel() || sh.dtype() != w.dtype()) {
+                // Shape or dtype changed (resized param, Module::to(dtype)) – reinit shadow.
                 sh = w.detach().clone();
                 continue;
             }
-            // In-place EMA update on raw float* (CPU path).
-            float* sp = sh.mutable_data_ptr<float>();
-            const float* wp = w.data_ptr<float>();
-            for (int64_t i = 0; i < n; ++i) {
-                sp[i] = decay_ * sp[i] + one_minus * wp[i];
+            // Both operands contiguous so that element i means the same element.
+            if (!sh.is_contiguous()) sh = sh.contiguous();
+            Tensor wc = w.contiguous();
+            if (sh.dtype() == c10::ScalarType::Float && !sh.is_cuda()) {
+                // In-place EMA update on raw float* (float32 CPU path).
+                float* sp = sh.mutable_data_ptr<float>();
+                const float* wp = wc.data_ptr<float>();
+                for (int64_t i = 0; i < n; ++i) {
+                    sp[i] = decay_ * sp[i] + one_minus * wp[i];
+                }
+            } else {
+                // Other dtypes / devices: dtype-dispatched tensor ops.
+                sh.mul_(at::Scalar(static_cast<double>(decay_)));
+                sh.add_(wc, at::Scalar(static_cast<double>(one_minus)));
             }
         }
     }

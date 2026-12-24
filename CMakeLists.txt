@@ -1443,6 +1443,15 @@ if(PT_BUILD_TESTS)
 
     pt_gtest_discover(optim_tests cpu)
 
+    # ParamGroup "inherit" values in a fast-math TU (E2K builds compile every
+    # TU with LCC -ffast, a superset of -ffast-math).
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_executable(optimizer_fastmath_tests test/cpp/test_optimizers_fastmath.cpp)
+        target_compile_options(optimizer_fastmath_tests PRIVATE -ffast-math)
+        target_link_libraries(optimizer_fastmath_tests PRIVATE torch_optim GTest::gtest GTest::gtest_main)
+        gtest_discover_tests(optimizer_fastmath_tests)
+    endif()
+
     # Comprehensive Optimizer Tests (all 9 optimizers)
     add_executable(optimizer_tests
         test/cpp/test_optimizers.cpp

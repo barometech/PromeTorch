@@ -66,22 +66,33 @@ public:
         double beta2 = options_.beta2;
 
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<LionParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Lion");
+                detail::check_grad(*param, grad, "Lion");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<LionParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<LionParamState>(param);
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "Lion", "exp_avg");
+                    state->validated_for.capture(*param);
                 }
 
                 // Decoupled weight decay
                 if (wd != 0.0) {
-                    param->data().mul_(at::Scalar(1.0 - lr * wd));
+                    pdata.mul_(at::Scalar(1.0 - lr * wd));
                 }
 
                 // update = sign(beta1 * m + (1 - beta1) * g)
@@ -90,11 +101,12 @@ public:
                     .sign();
 
                 // p -= lr * update
-                param->data().sub_(update, at::Scalar(lr));
+                pdata.sub_(update, at::Scalar(lr));
 
                 // m = beta2 * m + (1 - beta2) * g
                 state->exp_avg.mul_(at::Scalar(beta2));
                 state->exp_avg.add_(grad, at::Scalar(1.0 - beta2));
+                pw.commit();
             }
         }
     }

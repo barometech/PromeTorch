@@ -38,9 +38,7 @@ struct ASGDParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         Tensor eta_t = at::zeros({});
         eta_t.mutable_data_ptr<float>()[0] = static_cast<float>(eta);
         m["eta"] = eta_t;
@@ -53,7 +51,7 @@ struct ASGDParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("eta");
         if (it != m.end()) eta = static_cast<double>(it->second.data_ptr<float>()[0]);
         it = m.find("mu");
@@ -99,45 +97,56 @@ public:
         double base_lr = options_.lr;
 
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : base_lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(base_lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<ASGDParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "ASGD");
+                detail::check_grad(*param, grad, "ASGD");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<ASGDParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<ASGDParamState>(param);
                 state->step++;
 
                 if (!state->ax.defined()) {
-                    state->ax = at::zeros(param->sizes());
-                    state->ax.copy_(param->data());
+                    state->ax = pdata.clone();  // parameter dtype, contiguous
                     state->eta = lr;
                     state->mu = 1.0;
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->ax, *param, "ASGD", "ax");
+                    state->validated_for.capture(*param);
                 }
 
                 // Apply L2 weight decay to gradient
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 // Decay term: p *= (1 - lambd * eta)
                 double decay = 1.0 - lambd * state->eta;
                 if (decay != 1.0) {
-                    param->data().mul_(at::Scalar(decay));
+                    pdata.mul_(at::Scalar(decay));
                 }
 
                 // SGD step: p -= eta * g
-                param->data().sub_(grad, at::Scalar(state->eta));
+                pdata.sub_(grad, at::Scalar(state->eta));
 
                 // Averaging: ax = ax + mu * (p - ax)
                 if (state->mu != 1.0) {
-                    Tensor diff = param->data().sub(state->ax);
+                    Tensor diff = pdata.sub(state->ax);
                     state->ax.add_(diff, at::Scalar(state->mu));
                 } else {
-                    state->ax.copy_(param->data());
+                    state->ax.copy_(pdata);
                 }
+                pw.commit();
 
                 // Update eta and mu for next step
                 double denom = std::pow(1.0 + lambd * lr * state->step, alpha);

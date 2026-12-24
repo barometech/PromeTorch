@@ -54,9 +54,7 @@ struct AdafactorParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         if (exp_avg.defined()) m["exp_avg"] = exp_avg;
         if (exp_avg_sq.defined()) m["exp_avg_sq"] = exp_avg_sq;
         if (exp_avg_sq_row.defined()) m["exp_avg_sq_row"] = exp_avg_sq_row;
@@ -66,7 +64,7 @@ struct AdafactorParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("exp_avg");
         if (it != m.end()) exp_avg = it->second.clone();
         it = m.find("exp_avg_sq");
@@ -104,15 +102,23 @@ public:
         double eps2 = options_.eps2;
 
         for (auto& group : param_groups_) {
-            double base_lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double base_lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<AdafactorParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Adafactor");
+                detail::check_grad(*param, grad, "Adafactor");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
+                const auto state_opts = at::TensorOptions().dtype(param->data().dtype());
 
-                auto* state = get_or_create_state<AdafactorParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdafactorParamState>(param);
                 state->step++;
                 int64_t t = state->step;
 
@@ -121,27 +127,44 @@ public:
                 bool factored = (ndim >= 2);
 
                 if (factored) {
+                    std::vector<int64_t> row_shape(sizes.begin(), sizes.end() - 1);
+                    std::vector<int64_t> col_shape(sizes.begin(), sizes.end());
+                    col_shape.erase(col_shape.end() - 2);
                     if (!state->exp_avg_sq_row.defined()) {
-                        std::vector<int64_t> row_shape(sizes.begin(), sizes.end() - 1);
-                        std::vector<int64_t> col_shape(sizes.begin(), sizes.end());
-                        col_shape.erase(col_shape.end() - 2);
-                        state->exp_avg_sq_row = at::zeros(row_shape);
-                        state->exp_avg_sq_col = at::zeros(col_shape);
+                        state->exp_avg_sq_row = at::zeros(row_shape, state_opts);
+                        state->exp_avg_sq_col = at::zeros(col_shape, state_opts);
                     }
+                    PT_CHECK_MSG(validated ||
+                                     (state->exp_avg_sq_col.defined() &&
+                                      state->exp_avg_sq_row.sizes() == c10::IntArrayRef(row_shape) &&
+                                      state->exp_avg_sq_col.sizes() == c10::IntArrayRef(col_shape) &&
+                                      state->exp_avg_sq_row.dtype() == param->data().dtype() &&
+                                      state->exp_avg_sq_col.dtype() == param->data().dtype()),
+                                 "Adafactor: factored second-moment state does not match its parameter; "
+                                 "was it loaded from a different model?");
                 } else {
                     if (!state->exp_avg_sq.defined()) {
-                        state->exp_avg_sq = at::zeros(param->sizes());
+                        state->exp_avg_sq = detail::zeros_state(*param);
+                    }
+                    if (!validated) {
+                        detail::check_state_buffer(state->exp_avg_sq, *param, "Adafactor", "exp_avg_sq");
                     }
                 }
                 if (beta1 > 0.0 && !state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    if (state->exp_avg.defined()) {
+                        detail::check_state_buffer(state->exp_avg, *param, "Adafactor", "exp_avg");
+                    }
+                    state->validated_for.capture(*param);
                 }
 
                 // Parameter RMS for scale_parameter / lr_t
                 double rms_p = 0.0;
                 {
-                    Tensor norm_p = param->data().norm(at::Scalar(2));
-                    double n = static_cast<double>(norm_p.data_ptr<float>()[0]);
+                    Tensor norm_p = pdata.norm(at::Scalar(2));
+                    double n = detail::scalar_value(norm_p);
                     int64_t numel = param->numel();
                     rms_p = numel > 0 ? n / std::sqrt(static_cast<double>(numel)) : 0.0;
                 }
@@ -197,7 +220,7 @@ public:
                 // Clip update by RMS / clip_threshold
                 {
                     Tensor norm_u = update.norm(at::Scalar(2));
-                    double n = static_cast<double>(norm_u.data_ptr<float>()[0]);
+                    double n = detail::scalar_value(norm_u);
                     int64_t numel = param->numel();
                     double rms_u = numel > 0 ? n / std::sqrt(static_cast<double>(numel)) : 0.0;
                     double scale = std::max(1.0, rms_u / clip_threshold);
@@ -214,11 +237,12 @@ public:
 
                 // Decoupled weight decay
                 if (wd != 0.0) {
-                    param->data().mul_(at::Scalar(1.0 - lr_t * wd));
+                    pdata.mul_(at::Scalar(1.0 - lr_t * wd));
                 }
 
                 // p -= lr_t * update
-                param->data().sub_(update, at::Scalar(lr_t));
+                pdata.sub_(update, at::Scalar(lr_t));
+                pw.commit();
             }
         }
     }

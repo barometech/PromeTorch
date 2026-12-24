@@ -35,9 +35,7 @@ struct AdadeltaParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         if (square_avg.defined()) m["square_avg"] = square_avg;
         if (acc_delta.defined()) m["acc_delta"] = acc_delta;
         return m;
@@ -45,7 +43,7 @@ struct AdadeltaParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("square_avg");
         if (it != m.end()) square_avg = it->second.clone();
         it = m.find("acc_delta");
@@ -72,8 +70,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
             double rho = options_.rho;
             double eps = options_.eps;
 
@@ -81,19 +79,31 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<AdadeltaParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Adadelta");
+                detail::check_grad(*param, grad, "Adadelta");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<AdadeltaParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdadeltaParamState>(param);
                 state->step++;
 
-                // Initialize state
+                // Initialize state (parameter dtype)
                 if (!state->square_avg.defined()) {
-                    state->square_avg = at::zeros(param->sizes());
-                    state->acc_delta = at::zeros(param->sizes());
+                    state->square_avg = detail::zeros_state(*param);
+                    state->acc_delta = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->square_avg, *param, "Adadelta", "square_avg");
+                    detail::check_state_buffer(state->acc_delta, *param, "Adadelta", "acc_delta");
+                    state->validated_for.capture(*param);
                 }
 
                 // Weight decay
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 // square_avg = rho * square_avg + (1-rho) * g^2
@@ -114,7 +124,8 @@ public:
                 state->acc_delta.addcmul_(delta, delta, at::Scalar(1.0 - rho));
 
                 // param -= lr * delta
-                param->data().sub_(delta, at::Scalar(lr));
+                pdata.sub_(delta, at::Scalar(lr));
+                pw.commit();
             }
         }
     }

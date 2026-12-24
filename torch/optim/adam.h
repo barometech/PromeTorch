@@ -44,10 +44,7 @@ struct AdamParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        // Store step as a 0-dim float tensor
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         if (exp_avg.defined()) m["exp_avg"] = exp_avg;
         if (exp_avg_sq.defined()) m["exp_avg_sq"] = exp_avg_sq;
         if (max_exp_avg_sq.defined()) m["max_exp_avg_sq"] = max_exp_avg_sq;
@@ -56,7 +53,7 @@ struct AdamParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("exp_avg");
         if (it != m.end()) exp_avg = it->second.clone();
         it = m.find("exp_avg_sq");
@@ -95,8 +92,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
             double beta1 = group.resolve_beta1(options_.beta1);
             double beta2 = group.resolve_beta2(options_.beta2);
             double eps = group.resolve_eps(options_.eps);
@@ -105,31 +102,39 @@ public:
             // ================================================================
             // Phase 1: Initialize states, handle CUDA params individually
             // ================================================================
-            std::vector<at::native::hot::AdamParamPack> cpu_packs;
-            std::vector<float*> amsgrad_ptrs;  // max_exp_avg_sq pointers
+            // CPU packs are bucketed by the parameter's own step count: the
+            // bias corrections (1 - beta^t) are per parameter, and parameters of
+            // one group may have seen a different number of gradients (skipped /
+            // undefined grads, params appended later, partially loaded state).
+            // Common case: one bucket -> one fused call, as before.
+            size_t used_buckets = 0;
             // Keep contiguous grads alive until fused_adam_multi completes
             std::vector<Tensor> grad_holders;
-            int64_t step_val = 0;
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-
-                // Get or create state
-                auto* state = get_or_create_state<AdamParamState>(param);
+                // Parameter / state checks run only when the parameter's layout changed
+                // (detail::ParamSignature); this step's gradient is checked every step.
+                auto* state = get_state<AdamParamState>(param);
+                const bool validated = detail::validated(state, *param);
+                if (!validated) {
+                    detail::check_param(*param, "Adam", /*supports_double=*/true, /*supports_cuda=*/true);
+                }
+                detail::check_grad(*param, grad, "Adam");
+                if (state == nullptr) state = get_or_create_state<AdamParamState>(param);
 
                 // Increment step counter
                 state->step++;
-                step_val = state->step;  // All params in group share step count
 
-                // Initialize moment buffers
+                // Initialize moment buffers (parameter dtype)
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
                     if (amsgrad) {
-                        state->max_exp_avg_sq = at::zeros(param->sizes());
+                        state->max_exp_avg_sq = detail::zeros_state(*param);
                     }
 #ifdef PT_USE_CUDA
                     if (param->data().is_cuda()) {
@@ -152,6 +157,26 @@ public:
                     continue;
                 }
 
+                // The fused kernel indexes parameter, gradient and state buffers with
+                // the parameter's numel: validate the (possibly loaded) state before use.
+                if (amsgrad && !state->max_exp_avg_sq.defined()) {
+                    state->max_exp_avg_sq = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "Adam", "exp_avg");
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "Adam", "exp_avg_sq");
+                    if (state->max_exp_avg_sq.defined()) {
+                        detail::check_state_buffer(state->max_exp_avg_sq, *param, "Adam", "max_exp_avg_sq");
+                    }
+                    state->validated_for.capture(*param);
+                }
+
+                // Float64 or non-contiguous parameters: per-parameter tensor ops
+                if (!state->validated_for.fused) {
+                    step_tensor_ops(param, grad, state, lr, wd, beta1, beta2, eps, amsgrad);
+                    continue;
+                }
+
                 // ================================================================
                 // CPU path: collect into packs for fused multi-param step
                 // ================================================================
@@ -165,26 +190,78 @@ public:
                 pack.exp_avg = state->exp_avg.mutable_data_ptr<float>();
                 pack.exp_avg_sq = state->exp_avg_sq.mutable_data_ptr<float>();
                 pack.numel = param->numel();
-                cpu_packs.push_back(pack);
 
+                AdamStepBucket& bucket = bucket_for(used_buckets, state->step);
+                bucket.packs.push_back(pack);
                 if (amsgrad) {
-                    amsgrad_ptrs.push_back(state->max_exp_avg_sq.mutable_data_ptr<float>());
+                    bucket.amsgrad_ptrs.push_back(state->max_exp_avg_sq.mutable_data_ptr<float>());
                 }
             }
 
             // ================================================================
-            // Phase 2: Fused multi-parameter Adam step (ONE call for all CPU params)
+            // Phase 2: Fused multi-parameter Adam step (one call per distinct
+            // step count; bias correction computed from that step count)
             // ================================================================
-            if (!cpu_packs.empty()) {
+            for (size_t b = 0; b < used_buckets; ++b) {
+                AdamStepBucket& bucket = buckets_[b];
                 at::native::hot::fused_adam_multi(
-                    cpu_packs.data(), static_cast<int>(cpu_packs.size()),
+                    bucket.packs.data(), static_cast<int>(bucket.packs.size()),
                     static_cast<float>(lr),
                     static_cast<float>(beta1), static_cast<float>(beta2),
                     static_cast<float>(eps), static_cast<float>(wd),
-                    static_cast<int>(step_val),
-                    amsgrad, amsgrad ? amsgrad_ptrs.data() : nullptr);
+                    static_cast<int>(bucket.step),
+                    amsgrad, amsgrad ? bucket.amsgrad_ptrs.data() : nullptr);
             }
         }
+    }
+
+private:
+    struct AdamStepBucket {
+        int64_t step = 0;
+        std::vector<at::native::hot::AdamParamPack> packs;
+        std::vector<float*> amsgrad_ptrs;  // max_exp_avg_sq pointers (AMSGrad)
+    };
+
+    // Buckets live across steps (their vectors keep their capacity): collecting the
+    // packs allocates nothing in the steady state. `used` = buckets in use this group.
+    AdamStepBucket& bucket_for(size_t& used, int64_t step) {
+        for (size_t i = 0; i < used; ++i) {
+            if (buckets_[i].step == step) return buckets_[i];
+        }
+        if (used == buckets_.size()) buckets_.emplace_back();
+        AdamStepBucket& b = buckets_[used++];
+        b.step = step;
+        b.packs.clear();
+        b.amsgrad_ptrs.clear();
+        return b;
+    }
+
+    std::vector<AdamStepBucket> buckets_;
+
+    // CPU per-parameter update with dtype-dispatched tensor ops (Float64 or
+    // non-contiguous parameters); same math as the fused kernel.
+    static void step_tensor_ops(Parameter* param, const Tensor& grad_in, AdamParamState* state,
+                                double lr, double wd, double beta1, double beta2, double eps,
+                                bool amsgrad) {
+        detail::ContiguousParam pw(*param);
+        Tensor& p = pw.get();
+        Tensor g = grad_in.contiguous();
+        if (wd != 0.0) g = g.add(p, at::Scalar(wd));
+        state->exp_avg.mul_(at::Scalar(beta1));
+        state->exp_avg.add_(g, at::Scalar(1.0 - beta1));
+        state->exp_avg_sq.mul_(at::Scalar(beta2));
+        state->exp_avg_sq.addcmul_(g, g, at::Scalar(1.0 - beta2));
+        Tensor second_moment = state->exp_avg_sq;
+        if (amsgrad) {
+            state->max_exp_avg_sq = at::maximum(state->max_exp_avg_sq, state->exp_avg_sq);
+            second_moment = state->max_exp_avg_sq;
+        }
+        const double bc1 = 1.0 - std::pow(beta1, static_cast<double>(state->step));
+        const double bc2 = 1.0 - std::pow(beta2, static_cast<double>(state->step));
+        Tensor denom = second_moment.sqrt().div(at::Scalar(std::sqrt(bc2)));
+        denom.add_(at::Scalar(eps));
+        p.addcdiv_(state->exp_avg, denom, at::Scalar(-lr / bc1));
+        pw.commit();
     }
 
 private:
@@ -285,8 +362,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
             double beta1 = group.resolve_beta1(options_.beta1);
             double beta2 = group.resolve_beta2(options_.beta2);
             double eps = group.resolve_eps(options_.eps);
@@ -295,29 +372,35 @@ public:
             // ================================================================
             // Phase 1: Initialize states, collect CPU float params for fused step
             // ================================================================
-            std::vector<at::native::hot::AdamWParamPack> cpu_packs;
+            // Bucketed by per-parameter step count (see Adam::step): the bias
+            // corrections must use each parameter's own t.
+            size_t used_buckets = 0;
             std::vector<Tensor> grad_holders;
-            int64_t step_val = 0;
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-
-                // Get or create state
-                auto* state = get_or_create_state<AdamParamState>(param);
+                // Parameter / state checks run only when the parameter's layout changed
+                // (detail::ParamSignature); this step's gradient is checked every step.
+                auto* state = get_state<AdamParamState>(param);
+                const bool validated = detail::validated(state, *param);
+                if (!validated) {
+                    detail::check_param(*param, "AdamW", /*supports_double=*/true, /*supports_cuda=*/true);
+                }
+                detail::check_grad(*param, grad, "AdamW");
+                if (state == nullptr) state = get_or_create_state<AdamParamState>(param);
 
                 // Increment step counter
                 state->step++;
-                step_val = state->step;
 
-                // Initialize moment buffers
+                // Initialize moment buffers (parameter dtype)
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
                     if (amsgrad) {
-                        state->max_exp_avg_sq = at::zeros(param->sizes());
+                        state->max_exp_avg_sq = detail::zeros_state(*param);
                     }
 #ifdef PT_USE_CUDA
                     if (param->data().is_cuda()) {
@@ -335,13 +418,30 @@ public:
 #ifdef PT_USE_CUDA
                 is_cuda = param->data().is_cuda();
 #endif
-                if (is_cuda || amsgrad ||
-                    param->data().dtype() != c10::ScalarType::Float) {
-                    // Fallback: original per-parameter path
-                    if (wd != 0.0) {
-                        param->data().mul_(at::Scalar(1.0 - lr * wd));
+                if (!is_cuda) {
+                    // Validate (possibly loaded) state before any kernel indexes it.
+                    if (amsgrad && !state->max_exp_avg_sq.defined()) {
+                        state->max_exp_avg_sq = detail::zeros_state(*param);
                     }
-                    Tensor grad_cpu = grad;
+                    if (!validated) {
+                        detail::check_state_buffer(state->exp_avg, *param, "AdamW", "exp_avg");
+                        detail::check_state_buffer(state->exp_avg_sq, *param, "AdamW", "exp_avg_sq");
+                        if (state->max_exp_avg_sq.defined()) {
+                            detail::check_state_buffer(state->max_exp_avg_sq, *param, "AdamW", "max_exp_avg_sq");
+                        }
+                        state->validated_for.capture(*param);
+                    }
+                }
+                if (is_cuda || amsgrad || !state->validated_for.fused) {
+                    // Fallback: per-parameter path. On CPU it works on a contiguous
+                    // tensor (written back for non-contiguous parameters).
+                    std::unique_ptr<detail::ContiguousParam> pw;
+                    if (!is_cuda) pw.reset(new detail::ContiguousParam(*param));
+                    Tensor pdata = pw ? pw->get() : param->data();
+                    if (wd != 0.0) {
+                        pdata.mul_(at::Scalar(1.0 - lr * wd));
+                    }
+                    Tensor grad_cpu = is_cuda ? grad : grad.contiguous();
                     Tensor exp_avg_cpu = state->exp_avg;
                     Tensor exp_avg_sq_cpu = state->exp_avg_sq;
 #ifdef PT_USE_CUDA
@@ -361,12 +461,27 @@ public:
                         state->exp_avg_sq = at::to_cuda(exp_avg_sq_cpu);
                     }
 #endif
+                    // AMSGrad: normalize by the running maximum of the second moment
+                    // (torch.optim.AdamW(amsgrad=True)); without it the flag was ignored.
+                    Tensor second_moment = exp_avg_sq_cpu;
+                    if (amsgrad) {
+                        Tensor max_cpu = state->max_exp_avg_sq;
+#ifdef PT_USE_CUDA
+                        if (is_cuda) max_cpu = at::to_cpu(state->max_exp_avg_sq);
+#endif
+                        max_cpu = at::maximum(max_cpu, exp_avg_sq_cpu);
+                        state->max_exp_avg_sq = max_cpu;
+#ifdef PT_USE_CUDA
+                        if (is_cuda) state->max_exp_avg_sq = at::to_cuda(max_cpu);
+#endif
+                        second_moment = max_cpu;
+                    }
                     double bc1 = 1.0 - std::pow(beta1, state->step);
                     double bc2 = 1.0 - std::pow(beta2, state->step);
-                    Tensor denom = exp_avg_sq_cpu.sqrt().div(at::Scalar(std::sqrt(bc2)));
+                    Tensor denom = second_moment.sqrt().div(at::Scalar(std::sqrt(bc2)));
                     denom.add_(at::Scalar(eps));
                     double step_size = lr / bc1;
-                    Tensor param_cpu = param->data();
+                    Tensor param_cpu = pdata;
 #ifdef PT_USE_CUDA
                     if (is_cuda) param_cpu = at::to_cpu(param->data());
 #endif
@@ -374,6 +489,7 @@ public:
 #ifdef PT_USE_CUDA
                     if (is_cuda) at::cuda_ops::copy_(param->data(), at::to_cuda(param_cpu));
 #endif
+                    if (pw) pw->commit();
                     continue;
                 }
 
@@ -391,23 +507,47 @@ public:
                 pack.exp_avg = state->exp_avg.mutable_data_ptr<float>();
                 pack.exp_avg_sq = state->exp_avg_sq.mutable_data_ptr<float>();
                 pack.numel = param->numel();
-                cpu_packs.push_back(pack);
+                bucket_for(used_buckets, state->step).packs.push_back(pack);
             }
 
             // ================================================================
-            // Phase 2: Fused multi-parameter AdamW step (ONE call for all CPU params)
-            // Weight decay + moment updates + param update in SINGLE pass per element
+            // Phase 2: Fused multi-parameter AdamW step (one call per distinct
+            // step count). Weight decay + moment updates + param update in a
+            // SINGLE pass per element.
             // ================================================================
-            if (!cpu_packs.empty()) {
+            for (size_t b = 0; b < used_buckets; ++b) {
+                AdamWStepBucket& bucket = buckets_[b];
                 at::native::hot::fused_adamw_multi(
-                    cpu_packs.data(), static_cast<int>(cpu_packs.size()),
+                    bucket.packs.data(), static_cast<int>(bucket.packs.size()),
                     static_cast<float>(lr),
                     static_cast<float>(beta1), static_cast<float>(beta2),
                     static_cast<float>(eps), static_cast<float>(wd),
-                    static_cast<int>(step_val));
+                    static_cast<int>(bucket.step));
             }
         }
     }
+
+private:
+    struct AdamWStepBucket {
+        int64_t step = 0;
+        std::vector<at::native::hot::AdamWParamPack> packs;
+    };
+
+    // Kept across steps (see Adam::bucket_for): no allocation per step.
+    AdamWStepBucket& bucket_for(size_t& used, int64_t step) {
+        for (size_t i = 0; i < used; ++i) {
+            if (buckets_[i].step == step) return buckets_[i];
+        }
+        if (used == buckets_.size()) buckets_.emplace_back();
+        AdamWStepBucket& b = buckets_[used++];
+        b.step = step;
+        b.packs.clear();
+        return b;
+    }
+
+    std::vector<AdamWStepBucket> buckets_;
+
+public:
 
     // Get options
     AdamWOptions& options() { return options_; }

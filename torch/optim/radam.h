@@ -36,9 +36,7 @@ struct RAdamParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         if (exp_avg.defined()) m["exp_avg"] = exp_avg;
         if (exp_avg_sq.defined()) m["exp_avg_sq"] = exp_avg_sq;
         return m;
@@ -46,7 +44,7 @@ struct RAdamParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("exp_avg");
         if (it != m.end()) exp_avg = it->second.clone();
         it = m.find("exp_avg_sq");
@@ -79,26 +77,38 @@ public:
         double rho_inf = 2.0 / (1.0 - beta2) - 1.0;
 
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<RAdamParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "RAdam");
+                detail::check_grad(*param, grad, "RAdam");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<RAdamParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<RAdamParamState>(param);
                 state->step++;
 
-                // Initialize moments
+                // Initialize moments (parameter dtype)
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->exp_avg_sq = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->exp_avg_sq = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "RAdam", "exp_avg");
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "RAdam", "exp_avg_sq");
+                    state->validated_for.capture(*param);
                 }
 
                 // Weight decay (L2)
                 if (wd != 0.0) {
-                    grad = grad.add(param->data(), at::Scalar(wd));
+                    grad = grad.add(pdata, at::Scalar(wd));
                 }
 
                 int64_t t = state->step;
@@ -128,11 +138,12 @@ public:
                     );
                     double step_size = lr * r_t;
                     Tensor denom = state->exp_avg_sq.div(at::Scalar(bias_correction2)).sqrt().add(at::Scalar(eps));
-                    param->data().addcdiv_(m_hat, denom, at::Scalar(-step_size));
+                    pdata.addcdiv_(m_hat, denom, at::Scalar(-step_size));
                 } else {
                     // Variance not tractable: SGD with bias-corrected momentum
-                    param->data().sub_(m_hat, at::Scalar(lr));
+                    pdata.sub_(m_hat, at::Scalar(lr));
                 }
+                pw.commit();
             }
         }
     }

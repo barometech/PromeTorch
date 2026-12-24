@@ -17,6 +17,128 @@ namespace torch {
 namespace optim {
 
 // ============================================================================
+// Scheduler checkpoints: state_dict() / load_state_dict()
+// ============================================================================
+// A scheduler state is a map of named tensors (torch::StateDict), so it can be
+// written with torch::save_state_dict() next to the optimizer checkpoint and
+// read back with torch::load_state_dict(). Every scheduler stores its counters
+// (int64: last_epoch, step_count, T_cur, ...), its base_lrs (float64) and the
+// current lr of every parameter group ("last_lr", float64): OptimizerStateDict
+// does not carry group lrs, and several schedules (MultiplicativeLR,
+// ReduceLROnPlateau, OneCycleLR, ChainedScheduler) continue from the current
+// lr. load_state_dict() restores all of it and writes last_lr back to the
+// optimizer, so K steps + save/load + (N - K) steps reproduce N continuous
+// steps exactly. Hyperparameters and lambdas come from the constructor, except
+// for ReduceLROnPlateau and OneCycleLR, which store their complete state.
+using SchedulerStateDict = StateDict;
+
+namespace detail {
+
+inline Tensor sched_i64(int64_t v) {
+    Tensor t = at::zeros({}, at::TensorOptions().dtype(c10::ScalarType::Long));
+    t.mutable_data_ptr<int64_t>()[0] = v;
+    return t;
+}
+
+inline Tensor sched_f64(double v) {
+    Tensor t = at::zeros({}, at::TensorOptions().dtype(c10::ScalarType::Double));
+    t.mutable_data_ptr<double>()[0] = v;
+    return t;
+}
+
+inline Tensor sched_f64_vec(const std::vector<double>& v) {
+    Tensor t = at::zeros({static_cast<int64_t>(v.size())},
+                         at::TensorOptions().dtype(c10::ScalarType::Double));
+    double* p = t.mutable_data_ptr<double>();
+    for (size_t i = 0; i < v.size(); ++i) p[i] = v[i];
+    return t;
+}
+
+inline Tensor sched_i64_vec(const std::vector<int64_t>& v) {
+    Tensor t = at::zeros({static_cast<int64_t>(v.size())},
+                         at::TensorOptions().dtype(c10::ScalarType::Long));
+    int64_t* p = t.mutable_data_ptr<int64_t>();
+    for (size_t i = 0; i < v.size(); ++i) p[i] = v[i];
+    return t;
+}
+
+inline const Tensor& sched_entry(const SchedulerStateDict& sd, const std::string& key) {
+    auto it = sd.find(key);
+    PT_CHECK_MSG(it != sd.end() && it->second.defined(),
+                 "scheduler load_state_dict: missing entry '", key, "'");
+    return it->second;
+}
+
+// Values of a saved entry (float64 / int64 as written by state_dict(); float32 and
+// int32 are accepted as well).
+inline std::vector<double> sched_get_f64_vec(const SchedulerStateDict& sd, const std::string& key) {
+    Tensor c = sched_entry(sd, key).contiguous();
+    const size_t n = static_cast<size_t>(c.numel());
+    std::vector<double> out(n);
+    switch (c.dtype()) {
+        case c10::ScalarType::Double: { const double* p = c.data_ptr<double>(); for (size_t i = 0; i < n; ++i) out[i] = p[i]; break; }
+        case c10::ScalarType::Float: { const float* p = c.data_ptr<float>(); for (size_t i = 0; i < n; ++i) out[i] = p[i]; break; }
+        case c10::ScalarType::Long: { const int64_t* p = c.data_ptr<int64_t>(); for (size_t i = 0; i < n; ++i) out[i] = static_cast<double>(p[i]); break; }
+        case c10::ScalarType::Int: { const int32_t* p = c.data_ptr<int32_t>(); for (size_t i = 0; i < n; ++i) out[i] = p[i]; break; }
+        default:
+            PT_CHECK_MSG(false, "scheduler load_state_dict: entry '", key, "' has unsupported dtype ",
+                         c10::toString(c.dtype()));
+    }
+    return out;
+}
+
+inline std::vector<int64_t> sched_get_i64_vec(const SchedulerStateDict& sd, const std::string& key) {
+    Tensor c = sched_entry(sd, key).contiguous();
+    if (c.dtype() == c10::ScalarType::Long) {
+        const int64_t* p = c.data_ptr<int64_t>();
+        return std::vector<int64_t>(p, p + c.numel());
+    }
+    std::vector<int64_t> out;
+    for (double v : sched_get_f64_vec(sd, key)) out.push_back(static_cast<int64_t>(std::llround(v)));
+    return out;
+}
+
+inline int64_t sched_get_i64(const SchedulerStateDict& sd, const std::string& key) {
+    auto v = sched_get_i64_vec(sd, key);
+    PT_CHECK_MSG(v.size() == 1, "scheduler load_state_dict: entry '", key, "' must hold one value");
+    return v[0];
+}
+
+inline double sched_get_f64(const SchedulerStateDict& sd, const std::string& key) {
+    auto v = sched_get_f64_vec(sd, key);
+    PT_CHECK_MSG(v.size() == 1, "scheduler load_state_dict: entry '", key, "' must hold one value");
+    return v[0];
+}
+
+inline std::vector<double> group_lrs(const Optimizer& opt) {
+    std::vector<double> lrs;
+    for (const auto& g : opt.param_groups()) lrs.push_back(g.lr);
+    return lrs;
+}
+
+inline void restore_group_lrs(Optimizer& opt, const std::vector<double>& lrs, const char* who) {
+    auto& groups = opt.param_groups();
+    PT_CHECK_MSG(lrs.size() == groups.size(), who, "::load_state_dict: state saved for ", lrs.size(),
+                 " parameter groups, the optimizer has ", groups.size());
+    for (size_t i = 0; i < groups.size(); ++i) groups[i].lr = lrs[i];
+}
+
+// Nested scheduler states (SequentialLR / ChainedScheduler) live under a key prefix.
+inline void sched_put_sub(SchedulerStateDict& sd, const std::string& prefix, const SchedulerStateDict& sub) {
+    for (const auto& kv : sub) sd[prefix + kv.first] = kv.second;
+}
+
+inline SchedulerStateDict sched_sub(const SchedulerStateDict& sd, const std::string& prefix) {
+    SchedulerStateDict sub;
+    for (const auto& kv : sd) {
+        if (kv.first.compare(0, prefix.size(), prefix) == 0) sub[kv.first.substr(prefix.size())] = kv.second;
+    }
+    return sub;
+}
+
+}  // namespace detail
+
+// ============================================================================
 // LRScheduler - Base class for learning rate schedulers
 // ============================================================================
 // Learning rate schedulers adjust the learning rate during training according
@@ -96,7 +218,39 @@ public:
         return optimizer_->param_groups()[0].lr;
     }
 
+    // Checkpoint (see "Scheduler checkpoints" above): last_epoch, base_lrs, the
+    // current lr of every parameter group and the subclass counters.
+    virtual SchedulerStateDict state_dict() const {
+        SchedulerStateDict sd;
+        sd["last_epoch"] = detail::sched_i64(last_epoch_);
+        sd["base_lrs"] = detail::sched_f64_vec(base_lrs_);
+        sd["last_lr"] = detail::sched_f64_vec(detail::group_lrs(*optimizer_));
+        save_extra_state(sd);
+        return sd;
+    }
+
+    // Restores the state saved by state_dict() and writes last_lr back to the
+    // optimizer's parameter groups.
+    virtual void load_state_dict(const SchedulerStateDict& sd) {
+        std::vector<double> base = detail::sched_get_f64_vec(sd, "base_lrs");
+        std::vector<double> last = detail::sched_get_f64_vec(sd, "last_lr");
+        const int64_t epoch = detail::sched_get_i64(sd, "last_epoch");
+        const size_t groups = optimizer_->param_groups().size();
+        PT_CHECK_MSG(base.size() == groups && last.size() == groups,
+                     "LRScheduler::load_state_dict: state saved for ", base.size(),
+                     " parameter groups, the optimizer has ", groups);
+        load_extra_state(sd);  // reads and validates before assigning
+        last_epoch_ = epoch;
+        base_lrs_ = std::move(base);
+        detail::restore_group_lrs(*optimizer_, last, "LRScheduler");
+    }
+
 protected:
+    // Subclasses with their own counters add / read them here (read everything,
+    // then assign, so that a bad state leaves the scheduler unchanged).
+    virtual void save_extra_state(SchedulerStateDict& /*sd*/) const {}
+    virtual void load_extra_state(const SchedulerStateDict& /*sd*/) {}
+
     Optimizer* optimizer_;
     int64_t last_epoch_;
     std::vector<double> base_lrs_;
@@ -341,6 +495,43 @@ public:
         }
     }
 
+    // Complete state (hyperparameters, best metric, bad-epoch counter, group lrs).
+    SchedulerStateDict state_dict() const {
+        SchedulerStateDict sd;
+        sd["mode"] = detail::sched_i64(mode_ == Mode::Min ? 0 : 1);
+        sd["factor"] = detail::sched_f64(factor_);
+        sd["patience"] = detail::sched_i64(patience_);
+        sd["threshold"] = detail::sched_f64(threshold_);
+        sd["min_lr"] = detail::sched_f64(min_lr_);
+        sd["num_bad_epochs"] = detail::sched_i64(num_bad_epochs_);
+        sd["best"] = detail::sched_f64(best_);
+        sd["last_lr"] = detail::sched_f64_vec(detail::group_lrs(*optimizer_));
+        return sd;
+    }
+
+    void load_state_dict(const SchedulerStateDict& sd) {
+        std::vector<double> last = detail::sched_get_f64_vec(sd, "last_lr");
+        const int64_t mode = detail::sched_get_i64(sd, "mode");
+        const double factor = detail::sched_get_f64(sd, "factor");
+        const int64_t patience = detail::sched_get_i64(sd, "patience");
+        const double threshold = detail::sched_get_f64(sd, "threshold");
+        const double min_lr = detail::sched_get_f64(sd, "min_lr");
+        const int64_t bad = detail::sched_get_i64(sd, "num_bad_epochs");
+        const double best = detail::sched_get_f64(sd, "best");
+        PT_CHECK_MSG(mode == 0 || mode == 1, "ReduceLROnPlateau::load_state_dict: bad mode ", mode);
+        PT_CHECK_MSG(last.size() == optimizer_->param_groups().size(),
+                     "ReduceLROnPlateau::load_state_dict: state saved for ", last.size(),
+                     " parameter groups, the optimizer has ", optimizer_->param_groups().size());
+        mode_ = mode == 0 ? Mode::Min : Mode::Max;
+        factor_ = factor;
+        patience_ = patience;
+        threshold_ = threshold;
+        min_lr_ = min_lr;
+        num_bad_epochs_ = bad;
+        best_ = best;
+        detail::restore_group_lrs(*optimizer_, last, "ReduceLROnPlateau");
+    }
+
 private:
     Optimizer* optimizer_;
     Mode mode_;
@@ -436,6 +627,11 @@ public:
             // Phase 1: Linear warmup from initial_lr to max_lr
             double progress = static_cast<double>(step_count_) / warmup_steps;
             lr = initial_lr_ + progress * (max_lr_ - initial_lr_);
+        } else if (step_count_ >= total_steps_) {
+            // The cycle is over: stay at min_lr. Continuing the cosine past
+            // total_steps would raise the lr back towards max_lr (and divides by
+            // zero when warmup covers all steps). torch's OneCycleLR raises here.
+            lr = min_lr_;
         } else {
             // Phase 2: Cosine annealing from max_lr to min_lr
             int64_t anneal_step = step_count_ - warmup_steps;
@@ -452,6 +648,39 @@ public:
     double get_last_lr() const {
         if (optimizer_->param_groups().empty()) return 0.0;
         return optimizer_->param_groups()[0].lr;
+    }
+
+    // Complete state (hyperparameters, step counter, group lrs).
+    SchedulerStateDict state_dict() const {
+        SchedulerStateDict sd;
+        sd["max_lr"] = detail::sched_f64(max_lr_);
+        sd["total_steps"] = detail::sched_i64(total_steps_);
+        sd["pct_start"] = detail::sched_f64(pct_start_);
+        sd["initial_lr"] = detail::sched_f64(initial_lr_);
+        sd["min_lr"] = detail::sched_f64(min_lr_);
+        sd["step_count"] = detail::sched_i64(step_count_);
+        sd["last_lr"] = detail::sched_f64_vec(detail::group_lrs(*optimizer_));
+        return sd;
+    }
+
+    void load_state_dict(const SchedulerStateDict& sd) {
+        std::vector<double> last = detail::sched_get_f64_vec(sd, "last_lr");
+        const double max_lr = detail::sched_get_f64(sd, "max_lr");
+        const int64_t total_steps = detail::sched_get_i64(sd, "total_steps");
+        const double pct_start = detail::sched_get_f64(sd, "pct_start");
+        const double initial_lr = detail::sched_get_f64(sd, "initial_lr");
+        const double min_lr = detail::sched_get_f64(sd, "min_lr");
+        const int64_t step_count = detail::sched_get_i64(sd, "step_count");
+        PT_CHECK_MSG(last.size() == optimizer_->param_groups().size(),
+                     "OneCycleLR::load_state_dict: state saved for ", last.size(),
+                     " parameter groups, the optimizer has ", optimizer_->param_groups().size());
+        max_lr_ = max_lr;
+        total_steps_ = total_steps;
+        pct_start_ = pct_start;
+        initial_lr_ = initial_lr;
+        min_lr_ = min_lr;
+        step_count_ = step_count;
+        detail::restore_group_lrs(*optimizer_, last, "OneCycleLR");
     }
 
 private:
@@ -527,6 +756,18 @@ public:
             lrs.push_back(eta_min_ + (base_lr - eta_min_) * cos_factor);
         }
         return lrs;
+    }
+
+protected:
+    void save_extra_state(SchedulerStateDict& sd) const override {
+        sd["T_i"] = detail::sched_i64(T_i_);
+        sd["T_cur"] = detail::sched_i64(T_cur_);
+    }
+    void load_extra_state(const SchedulerStateDict& sd) override {
+        const int64_t t_i = detail::sched_get_i64(sd, "T_i");
+        const int64_t t_cur = detail::sched_get_i64(sd, "T_cur");
+        T_i_ = t_i;
+        T_cur_ = t_cur;
     }
 
 private:
@@ -773,6 +1014,38 @@ public:
         return optimizer_->param_groups()[0].lr;
     }
 
+    // Counter, milestones, every component scheduler ("schedulers.<i>.*") and group lrs.
+    SchedulerStateDict state_dict() const {
+        SchedulerStateDict sd;
+        sd["num_schedulers"] = detail::sched_i64(static_cast<int64_t>(schedulers_.size()));
+        sd["milestones"] = detail::sched_i64_vec(milestones_);
+        sd["step_count"] = detail::sched_i64(step_count_);
+        for (size_t i = 0; i < schedulers_.size(); ++i) {
+            detail::sched_put_sub(sd, "schedulers." + std::to_string(i) + ".", schedulers_[i]->state_dict());
+        }
+        sd["last_lr"] = detail::sched_f64_vec(detail::group_lrs(*optimizer_));
+        return sd;
+    }
+
+    void load_state_dict(const SchedulerStateDict& sd) {
+        const int64_t n = detail::sched_get_i64(sd, "num_schedulers");
+        std::vector<int64_t> milestones = detail::sched_get_i64_vec(sd, "milestones");
+        const int64_t step_count = detail::sched_get_i64(sd, "step_count");
+        std::vector<double> last = detail::sched_get_f64_vec(sd, "last_lr");
+        PT_CHECK_MSG(n == static_cast<int64_t>(schedulers_.size()) && milestones.size() + 1 == schedulers_.size(),
+                     "SequentialLR::load_state_dict: state saved for ", n, " schedulers, this SequentialLR has ",
+                     schedulers_.size());
+        PT_CHECK_MSG(last.size() == optimizer_->param_groups().size(),
+                     "SequentialLR::load_state_dict: state saved for ", last.size(),
+                     " parameter groups, the optimizer has ", optimizer_->param_groups().size());
+        for (size_t i = 0; i < schedulers_.size(); ++i) {
+            schedulers_[i]->load_state_dict(detail::sched_sub(sd, "schedulers." + std::to_string(i) + "."));
+        }
+        milestones_ = std::move(milestones);
+        step_count_ = step_count;
+        detail::restore_group_lrs(*optimizer_, last, "SequentialLR");
+    }
+
 private:
     Optimizer* optimizer_;
     std::vector<std::shared_ptr<LRScheduler>> schedulers_;
@@ -831,6 +1104,35 @@ public:
     double get_last_lr() const {
         if (optimizer_->param_groups().empty()) return 0.0;
         return optimizer_->param_groups()[0].lr;
+    }
+
+    // base_lrs, every component scheduler ("schedulers.<i>.*") and group lrs.
+    SchedulerStateDict state_dict() const {
+        SchedulerStateDict sd;
+        sd["num_schedulers"] = detail::sched_i64(static_cast<int64_t>(schedulers_.size()));
+        sd["base_lrs"] = detail::sched_f64_vec(base_lrs_);
+        for (size_t i = 0; i < schedulers_.size(); ++i) {
+            detail::sched_put_sub(sd, "schedulers." + std::to_string(i) + ".", schedulers_[i]->state_dict());
+        }
+        sd["last_lr"] = detail::sched_f64_vec(detail::group_lrs(*optimizer_));
+        return sd;
+    }
+
+    void load_state_dict(const SchedulerStateDict& sd) {
+        const int64_t n = detail::sched_get_i64(sd, "num_schedulers");
+        std::vector<double> base = detail::sched_get_f64_vec(sd, "base_lrs");
+        std::vector<double> last = detail::sched_get_f64_vec(sd, "last_lr");
+        PT_CHECK_MSG(n == static_cast<int64_t>(schedulers_.size()),
+                     "ChainedScheduler::load_state_dict: state saved for ", n,
+                     " schedulers, this ChainedScheduler has ", schedulers_.size());
+        PT_CHECK_MSG(base.size() == optimizer_->param_groups().size() && last.size() == base.size(),
+                     "ChainedScheduler::load_state_dict: state saved for ", base.size(),
+                     " parameter groups, the optimizer has ", optimizer_->param_groups().size());
+        for (size_t i = 0; i < schedulers_.size(); ++i) {
+            schedulers_[i]->load_state_dict(detail::sched_sub(sd, "schedulers." + std::to_string(i) + "."));
+        }
+        base_lrs_ = std::move(base);
+        detail::restore_group_lrs(*optimizer_, last, "ChainedScheduler");
     }
 
 private:

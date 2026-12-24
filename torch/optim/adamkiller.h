@@ -75,6 +75,42 @@ struct AdamKillerParamState : public OptimizerParamState {
     Tensor grad_diff_ema;  // EMA of gradient differences (for prediction)
     double layer_lr_scale = 1.0;  // Per-layer lr multiplier
     double current_beta1 = 0.9;   // Current adaptive beta1
+
+    // Checkpoint support (save_optimizer_state / load_optimizer_state). Scalars are
+    // 0-dim float tensors like the other optimizers' "step".
+    std::unordered_map<std::string, Tensor> save() const override {
+        std::unordered_map<std::string, Tensor> out;
+        auto scalar = [](double v) {
+            Tensor t = at::zeros({});
+            t.mutable_data_ptr<float>()[0] = static_cast<float>(v);
+            return t;
+        };
+        out["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
+        out["layer_lr_scale"] = scalar(layer_lr_scale);
+        out["current_beta1"] = scalar(current_beta1);
+        if (m.defined()) out["m"] = m;
+        if (v.defined()) out["v"] = v;
+        if (prev_grad.defined()) out["prev_grad"] = prev_grad;
+        if (grad_diff_ema.defined()) out["grad_diff_ema"] = grad_diff_ema;
+        return out;
+    }
+
+    void load(const std::unordered_map<std::string, Tensor>& in) override {
+        auto it = in.find("step");
+        if (it != in.end()) step = detail::step_from_tensor(it->second);
+        it = in.find("layer_lr_scale");
+        if (it != in.end()) layer_lr_scale = it->second.item().toDouble();
+        it = in.find("current_beta1");
+        if (it != in.end()) current_beta1 = it->second.item().toDouble();
+        it = in.find("m");
+        if (it != in.end()) m = it->second.clone();
+        it = in.find("v");
+        if (it != in.end()) v = it->second.clone();
+        it = in.find("prev_grad");
+        if (it != in.end()) prev_grad = it->second.clone();
+        it = in.find("grad_diff_ema");
+        if (it != in.end()) grad_diff_ema = it->second.clone();
+    }
 };
 
 // ============================================================================
@@ -91,31 +127,49 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double base_lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double base_lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                // The update below runs raw float32 loops: float32 CPU parameters only.
+                auto* known_state = get_state<AdamKillerParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "AdamKiller", /*supports_double=*/false);
+                detail::check_grad(*param, grad, "AdamKiller");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
 
                 // Get or create state
-                auto* state = get_or_create_state<AdamKillerParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdamKillerParamState>(param);
                 state->step++;
 
                 // Initialize buffers
                 if (!state->m.defined()) {
-                    state->m = at::zeros(param->sizes());
-                    state->v = at::zeros(param->sizes());
-                    if (options_.use_gradient_prediction) {
-                        state->grad_diff_ema = at::zeros(param->sizes());
+                    state->m = detail::zeros_state(*param);
+                    state->v = detail::zeros_state(*param);
+                }
+                if (options_.use_gradient_prediction && !state->grad_diff_ema.defined()) {
+                    state->grad_diff_ema = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->m, *param, "AdamKiller", "m");
+                    detail::check_state_buffer(state->v, *param, "AdamKiller", "v");
+                    if (state->prev_grad.defined()) {
+                        detail::check_state_buffer(state->prev_grad, *param, "AdamKiller", "prev_grad");
                     }
+                    if (state->grad_diff_ema.defined()) {
+                        detail::check_state_buffer(state->grad_diff_ema, *param, "AdamKiller", "grad_diff_ema");
+                    }
+                    state->validated_for.capture(*param);
                 }
 
                 // Work on CPU for numerical operations
                 Tensor grad_cpu = grad;
-                Tensor param_cpu = param->data();
+                Tensor param_cpu = pw.get();
                 Tensor m_cpu = state->m;
                 Tensor v_cpu = state->v;
 
@@ -232,7 +286,7 @@ public:
                     // LARS-style trust ratio: scale = weight_norm / (grad_norm + wd * weight_norm)
                     // This prevents lr from exploding when gradients are small
                     if (effective_grad_norm > 1e-8 && weight_norm > 1e-8) {
-                        double denominator = effective_grad_norm + options_.weight_decay * weight_norm;
+                        double denominator = effective_grad_norm + wd * weight_norm;
                         double trust_ratio = weight_norm / denominator;
 
                         // Clamp trust ratio to reasonable range
@@ -290,6 +344,7 @@ public:
                 for (int64_t i = 0; i < numel; ++i) {
                     param_data[i] -= updates[i] * static_cast<float>(update_scale);
                 }
+                pw.commit();
 
                 // ============================================================
                 // STEP 9: Warm restarts (optional)
@@ -323,6 +378,12 @@ public:
                       << " lr_scale=" << state->layer_lr_scale
                       << std::endl;
         }
+    }
+
+protected:
+    // Needed by Optimizer::load_state_dict to recreate per-parameter state.
+    std::unique_ptr<OptimizerParamState> create_param_state() const override {
+        return std::make_unique<AdamKillerParamState>();
     }
 
 private:

@@ -39,9 +39,7 @@ struct SophiaGParamState : public OptimizerParamState {
 
     std::unordered_map<std::string, Tensor> save() const override {
         std::unordered_map<std::string, Tensor> m;
-        Tensor step_t = at::zeros({});
-        step_t.mutable_data_ptr<float>()[0] = static_cast<float>(step);
-        m["step"] = step_t;
+        m["step"] = detail::step_tensor(step);  // 0-dim int64 (exact)
         if (exp_avg.defined()) m["exp_avg"] = exp_avg;
         if (hessian.defined()) m["hessian"] = hessian;
         return m;
@@ -49,7 +47,7 @@ struct SophiaGParamState : public OptimizerParamState {
 
     void load(const std::unordered_map<std::string, Tensor>& m) override {
         auto it = m.find("step");
-        if (it != m.end()) step = static_cast<int64_t>(it->second.data_ptr<float>()[0]);
+        if (it != m.end()) step = detail::step_from_tensor(it->second);
         it = m.find("exp_avg");
         if (it != m.end()) exp_avg = it->second.clone();
         it = m.find("hessian");
@@ -85,25 +83,37 @@ public:
         double rho = options_.rho;
 
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
 
             for (auto* param : group.params) {
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                auto* known_state = get_state<SophiaGParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "SophiaG");
+                detail::check_grad(*param, grad, "SophiaG");
+                grad = grad.contiguous();
+                detail::ContiguousParam pw(*param);
+                Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<SophiaGParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<SophiaGParamState>(param);
                 state->step++;
 
                 if (!state->exp_avg.defined()) {
-                    state->exp_avg = at::zeros(param->sizes());
-                    state->hessian = at::zeros(param->sizes());
+                    state->exp_avg = detail::zeros_state(*param);
+                    state->hessian = detail::zeros_state(*param);
+                }
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "SophiaG", "exp_avg");
+                    detail::check_state_buffer(state->hessian, *param, "SophiaG", "hessian");
+                    state->validated_for.capture(*param);
                 }
 
                 // Decoupled weight decay
                 if (wd != 0.0) {
-                    param->data().mul_(at::Scalar(1.0 - lr * wd));
+                    pdata.mul_(at::Scalar(1.0 - lr * wd));
                 }
 
                 // m = beta1 * m + (1 - beta1) * g
@@ -119,7 +129,8 @@ public:
                 Tensor ratio = state->exp_avg.div(denom).clamp(at::Scalar(-rho), at::Scalar(rho));
 
                 // p -= lr * ratio
-                param->data().sub_(ratio, at::Scalar(lr));
+                pdata.sub_(ratio, at::Scalar(lr));
+                pw.commit();
             }
         }
     }

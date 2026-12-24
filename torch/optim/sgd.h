@@ -76,8 +76,8 @@ public:
 
     void step() override {
         for (auto& group : param_groups_) {
-            double lr = group.lr > 0 ? group.lr : options_.lr;
-            double wd = group.weight_decay > 0 ? group.weight_decay : options_.weight_decay;
+            double lr = group.resolve_lr(options_.lr);
+            double wd = group.resolve_weight_decay(options_.weight_decay);
             double momentum = group.resolve_momentum(options_.momentum);
             double dampening = options_.dampening;
             bool nesterov = options_.nesterov;
@@ -93,13 +93,45 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
+                // Parameter / state checks run only when the parameter's layout changed
+                // (detail::ParamSignature); this step's gradient is checked every step.
+                auto* st = get_state<SGDParamState>(param);
+                const bool validated = detail::validated(st, *param);
+                if (!validated) {
+                    detail::check_param(*param, "SGD", /*supports_double=*/true, /*supports_cuda=*/true);
+                }
+                detail::check_grad(*param, grad, "SGD");
+                const bool is_cuda = param->data().is_cuda();
 
-                // Non-float or CUDA: use general per-parameter path
-                if (param->data().dtype() != c10::ScalarType::Float ||
-                    param->data().is_cuda()) {
+                // The first momentum step of a parameter initializes the buffer
+                // with the gradient itself (v_1 = g_1: no dampening, no decay of an
+                // empty buffer) and applies it; the fused CPU kernels implement only
+                // the recurrence v_t = momentum * v_{t-1} + (1 - dampening) * g_t,
+                // so that first step goes through the per-parameter path below.
+                bool first_momentum_step = false;
+                if (momentum != 0.0) {
+                    first_momentum_step = (st == nullptr) || !st->momentum_buffer.defined();
+                    // A (possibly loaded) buffer must match its parameter before use.
+                    if (!first_momentum_step && !is_cuda && !validated) {
+                        detail::check_state_buffer(st->momentum_buffer, *param, "SGD", "momentum_buffer");
+                        st->validated_for.capture(*param);
+                    }
+                }
+
+                // Non-float, CUDA, non-contiguous or first momentum step:
+                // general per-parameter path
+                if (param->data().dtype() != c10::ScalarType::Float || is_cuda ||
+                    !param->data().is_contiguous() || first_momentum_step) {
+                    // CPU: contiguous working tensors (written back for views)
+                    std::unique_ptr<detail::ContiguousParam> pw;
+                    if (!is_cuda) {
+                        pw.reset(new detail::ContiguousParam(*param));
+                        grad = grad.contiguous();
+                    }
+                    Tensor pdata = pw ? pw->get() : param->data();
                     // Apply weight decay
                     if (wd != 0.0) {
-                        grad = grad.add(param->data(), at::Scalar(wd));
+                        grad = grad.add(pdata, at::Scalar(wd));
                     }
                     if (momentum != 0.0) {
                         auto* state = get_or_create_state<SGDParamState>(param);
@@ -115,7 +147,8 @@ public:
                             grad = state->momentum_buffer;
                         }
                     }
-                    param->data().sub_(grad, at::Scalar(lr));
+                    pdata.sub_(grad, at::Scalar(lr));
+                    if (pw) pw->commit();
                     continue;
                 }
 
@@ -130,17 +163,8 @@ public:
                 pack.numel = param->numel();
 
                 if (momentum != 0.0) {
-                    auto* state = get_or_create_state<SGDParamState>(param);
-                    if (!state->momentum_buffer.defined()) {
-                        state->momentum_buffer = at::zeros(param->sizes());
-                        // Initialize momentum buffer = grad (with weight decay)
-                        Tensor init_grad = grad_c;
-                        if (wd != 0.0) {
-                            init_grad = grad_c.add(param->data(), at::Scalar(wd));
-                        }
-                        state->momentum_buffer = init_grad.clone();
-                    }
-                    pack.momentum_buf = state->momentum_buffer.mutable_data_ptr<float>();
+                    // The buffer exists: the first step was taken by the path above.
+                    pack.momentum_buf = st->momentum_buffer.mutable_data_ptr<float>();
                 } else {
                     pack.momentum_buf = nullptr;
                 }
