@@ -32,7 +32,7 @@ inline Tensor to_nmquad(const Tensor& cpu_tensor, int chip_id = 0) {
 
     // Create tensor with NM QUAD device
     auto impl = std::make_shared<c10::TensorImpl>(
-        c10::Storage(std::move(data)),
+        c10::Storage(contig.nbytes(), std::move(data), &alloc),
         contig.dtype(),
         contig.sizes()
     );

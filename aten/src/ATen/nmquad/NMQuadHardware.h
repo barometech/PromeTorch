@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <cstring>
+#include <chrono>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -61,6 +63,17 @@ constexpr uint32_t CMD_BLOCK_BASE  = DDR_START;
 constexpr uint32_t CMD_BLOCK_SIZE  = 128;  // 32 words per core, 4 cores
 constexpr uint32_t DATA_AREA_BASE  = DDR_START + 0x200;  // After cmd blocks
 
+// Command-block protocol of nmc_programs/dispatcher_nmquad.cpp (all units are
+// 32-bit words, addresses are NMC word addresses):
+//   block of core (cluster c, nm n) = CMD_BLOCK_BASE + ((c << 2) + n) * 32
+//   word 0 = opcode (written LAST, triggers execution; dispatcher resets it to 0)
+//   words 1.. = op arguments, word 30 = status (0 busy, 1 done, 2 unknown opcode),
+//   word 31 = watchdog.  The dispatcher polls DDR; it never answers PL_Sync.
+constexpr uint32_t CMD_WORDS_PER_CORE = 32;
+constexpr uint32_t CMD_STATUS_WORD    = 30;
+constexpr uint32_t CMD_WATCHDOG_WORD  = 31;
+constexpr uint32_t CMD_MAX_ARGS       = 29;   // words 1..29
+
 // NMMB (internal memory)
 constexpr uint32_t NMMB_START = 0x00000800;
 constexpr uint32_t NMMB_END   = 0x0007F800;
@@ -90,15 +103,25 @@ struct ChipState {
     PL_Access* access = nullptr;
     bool initialized = false;
     bool dispatcher_loaded = false;
-    uint32_t data_ptr = DATA_AREA_BASE;  // Bump allocator for DDR
+    uint32_t data_ptr = DATA_AREA_BASE;  // Bump allocator for DDR (word address)
+    int cluster_id = 0;                  // core the dispatcher runs on
+    int nm_id = 0;
 
-    // Allocate DDR space on this chip
+    // Command block polled by the dispatcher running on (cluster_id, nm_id)
+    uint32_t cmd_block_addr() const {
+        return CMD_BLOCK_BASE +
+               static_cast<uint32_t>((cluster_id << 2) + nm_id) * CMD_WORDS_PER_CORE;
+    }
+
+    // Allocate DDR space on this chip (size in 32-bit words). Checked before
+    // the pointer moves: no uint32 wrap-around, no state change on failure.
     uint32_t alloc_ddr(size_t words) {
+        if (data_ptr > DDR_END || words > static_cast<size_t>(DDR_END - data_ptr)) {
+            throw std::runtime_error("NM QUAD: DDR out of memory on chip (requested " +
+                                     std::to_string(words) + " words)");
+        }
         uint32_t addr = data_ptr;
         data_ptr += static_cast<uint32_t>(words);
-        if (data_ptr > DDR_END) {
-            throw std::runtime_error("NM QUAD: DDR out of memory on chip");
-        }
         return addr;
     }
 
@@ -198,6 +221,8 @@ public:
                 num_chips_ = i;
                 break;
             }
+            chips_[i].nm_id = core.nm_id;
+            chips_[i].cluster_id = core.cluster_id;
             chips_[i].initialized = true;
         }
 
@@ -229,6 +254,63 @@ public:
         if (!check_chip(chip_id)) return false;
         return fn_PL_ReadMemBlock(chips_[chip_id].access,
                                    (PL_Word*)data, addr, (uint32_t)words) == PL_OK;
+    }
+
+    // Run one dispatcher command on a chip and wait for it (DDR-polling protocol
+    // of dispatcher_nmquad.cpp, same sequence as examples/nmquad/train_mnist_nmquad.cpp):
+    // wait idle -> args to words 1..n -> status := 0 -> opcode to word 0 -> poll status.
+    // Throws on any PL_* failure, on timeout and on status 2 (unknown opcode).
+    void execute(int chip_id, uint32_t opcode, const uint32_t* args, int nargs,
+                 int timeout_ms = 10000) {
+        if (!check_chip(chip_id)) {
+            throw std::runtime_error("NM QUAD: chip " + std::to_string(chip_id) +
+                                     " is not initialized");
+        }
+        if (nargs < 0 || nargs > static_cast<int>(CMD_MAX_ARGS)) {
+            throw std::invalid_argument("NM QUAD: bad argument count " + std::to_string(nargs));
+        }
+        const uint32_t base = chips_[chip_id].cmd_block_addr();
+        const std::string where = " (chip " + std::to_string(chip_id) +
+                                  ", opcode " + std::to_string(opcode) + ")";
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        auto read_word = [&](uint32_t addr) -> uint32_t {
+            uint32_t w = 0;
+            if (!read_ddr(chip_id, &w, addr, 1)) {
+                throw std::runtime_error("NM QUAD: PL_ReadMemBlock failed" + where);
+            }
+            return w;
+        };
+        auto write_words = [&](const uint32_t* data, uint32_t addr, size_t n) {
+            if (!write_ddr(chip_id, data, addr, n)) {
+                throw std::runtime_error("NM QUAD: PL_WriteMemBlock failed" + where);
+            }
+        };
+        // 1. previous command finished (dispatcher resets word 0 to OP_NOP)
+        while (read_word(base) != 0) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("NM QUAD: dispatcher busy/not running" + where);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        // 2-4. arguments, status := busy, then the opcode that triggers execution
+        if (nargs > 0) write_words(args, base + 1, static_cast<size_t>(nargs));
+        const uint32_t zero = 0;
+        write_words(&zero, base + CMD_STATUS_WORD, 1);
+        write_words(&opcode, base, 1);
+        // 5. completion flag
+        for (;;) {
+            const uint32_t status = read_word(base + CMD_STATUS_WORD);
+            if (status == 1) return;
+            if (status == 2) {
+                throw std::runtime_error("NM QUAD: dispatcher rejected opcode" + where);
+            }
+            if (std::chrono::steady_clock::now() > deadline) {
+                throw std::runtime_error("NM QUAD: command timeout after " +
+                                         std::to_string(timeout_ms) + " ms" + where);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
     }
 
     // Sync with chip (barrier)
