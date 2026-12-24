@@ -534,7 +534,7 @@ inline Tensor index_copy(const Tensor& self,
             int64_t target = idx[i];
             PT_CHECK_MSG(target >= 0 && target < dim_sz,
                          "index_copy: index out of range");
-            for (int64_t o = 0; o < outer; ++o) {
+            for (int64_t o = 0; inner > 0 && o < outer; ++o) {   // A02: inner == 0 -> null data
                 const scalar_t* src_row = sp + (o * ni + i) * inner;
                 scalar_t* dst_row = dst + (o * dim_sz + target) * inner;
                 std::memcpy(dst_row, src_row, inner * sizeof(scalar_t));

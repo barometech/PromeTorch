@@ -377,7 +377,7 @@ inline Tensor& zero_(Tensor& self) {
         // For large tensors, parallelize via typed zero-fill
         int64_t n = self.numel();
         {
-            std::memset(self.data_ptr(), 0, self.nbytes());
+            if (n > 0) std::memset(self.data_ptr(), 0, self.nbytes());   // A02: empty -> null data
         }
     } else {
         PT_DISPATCH_ALL_TYPES(self.dtype(), "zero_", [&] {

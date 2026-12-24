@@ -696,7 +696,8 @@ inline Tensor clone(const Tensor& self) {
     Tensor result = empty(self.sizes(), TensorOptions().dtype(self.dtype()).device(self.device()));
 
     if (self.is_contiguous()) {
-        std::memcpy(result.data_ptr(), self.data_ptr(), self.nbytes());
+        // A02: skip empty tensors (null data pointers; memcpy(nullptr, nullptr, 0) is UB)
+        if (self.nbytes() > 0) std::memcpy(result.data_ptr(), self.data_ptr(), self.nbytes());
     } else {
         result = contiguous(self);
     }
@@ -818,7 +819,7 @@ inline Tensor cat(const std::vector<Tensor>& tensors, int64_t dim = 0) {
             if (t.is_contiguous() && dst.is_contiguous()) {
                 const scalar_t* src_data = t.data_ptr<scalar_t>();
                 scalar_t* dst_data = dst.mutable_data_ptr<scalar_t>();
-                std::memcpy(dst_data, src_data, t.nbytes());
+                if (t.nbytes() > 0) std::memcpy(dst_data, src_data, t.nbytes());   // A02: empty input
             } else {
                 // Non-contiguous: make source contiguous, then copy
                 Tensor t_c = t.contiguous();

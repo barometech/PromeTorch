@@ -683,6 +683,7 @@ inline Tensor index_with_tensor(const Tensor& self, int64_t dim, const Tensor& i
                 PT_CHECK_MSG(src_idx >= 0 && src_idx < src_dim_size,
                     "index_with_tensor: index out of bounds");
 
+                if (inner_size == 0) continue;   // A02: empty rows -> null data pointers
                 const scalar_t* src_slice = src + outer * src_dim_size * inner_size + src_idx * inner_size;
                 scalar_t* dst_slice = dst + outer * idx_numel * inner_size + ii * inner_size;
 
@@ -741,6 +742,7 @@ inline Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const 
                 PT_CHECK_MSG(dst_idx >= 0 && dst_idx < src_dim_size,
                     "index_put_: index out of bounds");
 
+                if (inner_size == 0) continue;   // A02: empty rows -> null data pointers
                 scalar_t* dst_slice = dst + outer * src_dim_size * inner_size + dst_idx * inner_size;
                 const scalar_t* src_slice = src + outer * idx_numel * inner_size + ii * inner_size;
 
@@ -786,7 +788,7 @@ inline Tensor boolean_index(const Tensor& self, const Tensor& mask) {
     const size_t es = c10::elementSize(self.dtype());
     const char* src = static_cast<const char*>(self_c.data_ptr());
     char* dst = static_cast<char*>(result.mutable_data_ptr());
-    for (size_t k = 0; k < picked.size(); ++k) {
+    for (size_t k = 0; inner > 0 && k < picked.size(); ++k) {   // inner == 0: null data pointers
         std::memcpy(dst + k * inner * es, src + picked[k] * inner * es, static_cast<size_t>(inner) * es);
     }
     return result;

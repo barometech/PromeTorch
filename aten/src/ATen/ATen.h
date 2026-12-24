@@ -299,7 +299,7 @@ inline Tensor& Tensor::copy_(const Tensor& src) {
                 "tensor refer to a single memory location. Please clone() the tensor before "
                 "performing the operation.");
         }
-        std::memcpy(data_ptr(), src.data_ptr(), nbytes());
+        if (nbytes() != 0) std::memcpy(data_ptr(), src.data_ptr(), nbytes());   // A02: empty -> null data
     } else {
         // Stride-aware copy: convert flat index → multi-dim index → physical offset
         PT_DISPATCH_ALL_TYPES(dtype(), "copy_", [&] {

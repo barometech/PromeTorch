@@ -739,7 +739,7 @@ public:
 
         // Copy data
         if (is_contiguous_) {
-            std::memcpy(impl->mutable_data(), data(), nbytes());
+            if (nbytes() > 0) std::memcpy(impl->mutable_data(), data(), nbytes());   // A02: empty -> null data
         } else {
             // Stride-based copy for non-contiguous source
             char* dst = static_cast<char*>(impl->mutable_data());

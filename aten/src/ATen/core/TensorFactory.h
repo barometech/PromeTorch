@@ -158,8 +158,8 @@ inline Tensor zeros(
 ) {
     Tensor result = empty(sizes, options);
 
-    // Zero out memory
-    std::memset(result.data_ptr(), 0, result.nbytes());
+    // Zero out memory (A02: an empty tensor has a null data pointer; memset(nullptr, 0, 0) is UB)
+    if (result.nbytes() > 0) std::memset(result.data_ptr(), 0, result.nbytes());
 
     // Trust propagated from empty() — still float32 contiguous CPU
     return result;

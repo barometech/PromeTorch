@@ -7,6 +7,8 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
 #include "aten/src/ATen/native/cpu/hot_loops.h"
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <tuple>
 #include <algorithm>
@@ -52,6 +54,33 @@ inline bool sort_less(T a, T b) {
 }
 template <typename T>
 inline bool sort_greater(T a, T b) { return sort_less(b, a); }
+
+// The NaN-aware comparator doubles the cost of topk (partial_sort) and adds ~6% to sort, so it
+// is used only for slices that actually hold a NaN. This scan is an integer max over |bits|,
+// which vectorizes (a bool-OR or early-exit loop does not) — ~8 us for 150k floats.
+template <typename T>
+inline bool slice_has_nan(const T* p, int64_t n, int64_t stride) {
+    if constexpr (std::is_same<T, float>::value) {
+        uint32_t m = 0;
+        for (int64_t r = 0; r < n; ++r) {
+            uint32_t b;
+            std::memcpy(&b, p + r * stride, sizeof(b));
+            m = std::max<uint32_t>(m, b & UINT32_C(0x7FFFFFFF));
+        }
+        return m > UINT32_C(0x7F800000);
+    } else if constexpr (std::is_same<T, double>::value) {
+        uint64_t m = 0;
+        for (int64_t r = 0; r < n; ++r) {
+            uint64_t b;
+            std::memcpy(&b, p + r * stride, sizeof(b));
+            m = std::max<uint64_t>(m, b & UINT64_C(0x7FFFFFFFFFFFFFFF));
+        }
+        return m > UINT64_C(0x7FF0000000000000);
+    } else {
+        (void)p; (void)n; (void)stride;
+        return false;
+    }
+}
 } // namespace detail
 
 // Sum all elements
@@ -884,14 +913,19 @@ inline std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, boo
 
                 // Sort permutation by values
                 int64_t base = outer * sort_size * inner_size + inner;
+                // A02: the NaN-aware comparator only for a slice that holds a NaN.
+                const bool has_nan = detail::slice_has_nan(vals + base, sort_size, inner_size);
+                auto sort_by = [&](auto cmp) {
+                    std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
+                        return cmp(vals[base + a * inner_size], vals[base + b * inner_size]);
+                    });
+                };
                 if (descending) {
-                    std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
-                        return detail::sort_greater(vals[base + a * inner_size], vals[base + b * inner_size]);
-                    });
+                    if (has_nan) sort_by([](scalar_t x, scalar_t y) { return detail::sort_greater(x, y); });
+                    else         sort_by([](scalar_t x, scalar_t y) { return x > y; });
                 } else {
-                    std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
-                        return detail::sort_less(vals[base + a * inner_size], vals[base + b * inner_size]);
-                    });
+                    if (has_nan) sort_by([](scalar_t x, scalar_t y) { return detail::sort_less(x, y); });
+                    else         sort_by([](scalar_t x, scalar_t y) { return x < y; });
                 }
 
                 // Apply permutation - need temp copy of slice
@@ -951,28 +985,33 @@ inline std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_t di
                 std::iota(perm.begin(), perm.end(), 0);
                 int64_t in_base = outer * dim_size * inner_size + inner;
 
-                if (largest) {
-                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(),
-                        [&](int64_t a, int64_t b) {
-                            return detail::sort_greater(in[in_base + a * inner_size], in[in_base + b * inner_size]);
-                        });
+                // A02: the NaN-aware comparator (NaN = largest, PyTorch) only for a slice that
+                // holds a NaN; it doubled the cost of partial_sort for ordinary logits.
+                const bool has_nan = detail::slice_has_nan(in + in_base, dim_size, inner_size);
+                if (largest && !has_nan) {
+                    auto cmp = [&](int64_t a, int64_t b) {
+                        return in[in_base + a * inner_size] > in[in_base + b * inner_size];
+                    };
+                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
+                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
+                } else if (largest) {
+                    auto cmp = [&](int64_t a, int64_t b) {
+                        return detail::sort_greater(in[in_base + a * inner_size], in[in_base + b * inner_size]);
+                    };
+                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
+                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
+                } else if (!has_nan) {
+                    auto cmp = [&](int64_t a, int64_t b) {
+                        return in[in_base + a * inner_size] < in[in_base + b * inner_size];
+                    };
+                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
+                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
                 } else {
-                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(),
-                        [&](int64_t a, int64_t b) {
-                            return detail::sort_less(in[in_base + a * inner_size], in[in_base + b * inner_size]);
-                        });
-                }
-
-                if (sorted && largest) {
-                    std::sort(perm.begin(), perm.begin() + k,
-                        [&](int64_t a, int64_t b) {
-                            return detail::sort_greater(in[in_base + a * inner_size], in[in_base + b * inner_size]);
-                        });
-                } else if (sorted && !largest) {
-                    std::sort(perm.begin(), perm.begin() + k,
-                        [&](int64_t a, int64_t b) {
-                            return detail::sort_less(in[in_base + a * inner_size], in[in_base + b * inner_size]);
-                        });
+                    auto cmp = [&](int64_t a, int64_t b) {
+                        return detail::sort_less(in[in_base + a * inner_size], in[in_base + b * inner_size]);
+                    };
+                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
+                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
                 }
 
                 int64_t out_base = outer * k * inner_size + inner;
