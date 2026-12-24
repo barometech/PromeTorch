@@ -309,7 +309,82 @@ inline JsonValue parse(const std::string& s) {
 // JSON Serialization helpers
 // ============================================================================
 
-inline std::string json_escape(const std::string& s) {
+// ============================================================================
+// UTF-8 stream assembler (audit A15).
+//
+// Byte-level BPE tokens (GPT-2/Qwen/Llama-3 vocabularies) routinely carry a
+// FRACTION of a multi-byte character ("Ж" = D0 96 may come as two tokens).
+// Emitting each token as its own NDJSON line produced lines that are not valid
+// UTF-8 → strict JSON clients fail and the Web UI shows U+FFFD. feed() returns
+// only complete, valid sequences and keeps an incomplete tail for the next
+// token; invalid bytes become U+FFFD; flush() terminates a truncated tail.
+// ============================================================================
+
+class Utf8Stream {
+public:
+    std::string feed(const std::string& bytes) {
+        pending_ += bytes;
+        return drain_(false);
+    }
+    std::string flush() { return drain_(true); }
+
+private:
+    std::string drain_(bool final_flush) {
+        static const char kRepl[] = "\xEF\xBF\xBD";
+        std::string out;
+        const size_t n = pending_.size();
+        size_t i = 0;
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(pending_[i]);
+            if (c < 0x80) { out += static_cast<char>(c); ++i; continue; }
+            size_t len = 0;
+            unsigned char lo = 0x80, hi = 0xBF;  // allowed range of 2nd byte
+            if (c >= 0xC2 && c <= 0xDF) {
+                len = 2;
+            } else if (c >= 0xE0 && c <= 0xEF) {
+                len = 3;
+                if (c == 0xE0) lo = 0xA0;       // no overlongs
+                if (c == 0xED) hi = 0x9F;       // no surrogates
+            } else if (c >= 0xF0 && c <= 0xF4) {
+                len = 4;
+                if (c == 0xF0) lo = 0x90;       // no overlongs
+                if (c == 0xF4) hi = 0x8F;       // <= U+10FFFF
+            } else {
+                out += kRepl; ++i; continue;     // stray continuation / invalid lead
+            }
+            bool bad = false;
+            for (size_t k = 1; k < len && i + k < n; ++k) {
+                unsigned char cc = static_cast<unsigned char>(pending_[i + k]);
+                unsigned char l = (k == 1) ? lo : 0x80, h = (k == 1) ? hi : 0xBF;
+                if (cc < l || cc > h) { bad = true; break; }
+            }
+            if (bad) { out += kRepl; ++i; continue; }
+            if (i + len > n) {                   // incomplete so far
+                if (final_flush) { out += kRepl; i = n; }
+                break;
+            }
+            out.append(pending_, i, len);
+            i += len;
+        }
+        pending_.erase(0, i);
+        return out;
+    }
+
+    std::string pending_;
+};
+
+inline std::string sanitize_utf8(const std::string& s) {
+    Utf8Stream u;
+    std::string out = u.feed(s);
+    out += u.flush();
+    return out;
+}
+
+// JSON string escape. Output is always valid UTF-8 (invalid input bytes →
+// U+FFFD) so every JSON document/NDJSON line we emit is parseable by strict
+// clients.
+inline std::string json_escape(const std::string& raw) {
+    const std::string s = sanitize_utf8(raw);
     std::string result;
     result.reserve(s.size() + 16);
     for (char c : s) {
@@ -363,6 +438,50 @@ inline std::string duration_ns_str(double seconds) {
 }
 
 // ============================================================================
+// Generation options (Ollama `options`)
+// ============================================================================
+
+struct GenOptions {
+    int max_tokens = 128;        // num_predict; < 0 → until the KV capacity (Ollama -1/-2)
+    float temperature = 0.7f;
+    int top_k = 40;
+    float top_p = 0.9f;
+    float repeat_penalty = 1.05f;
+    int repeat_last_n = 64;      // Ollama default; 0 = off, -1 = whole generation
+};
+
+// double → int without UB for out-of-range JSON numbers (1e20, -1e20).
+inline int clamp_to_int(double v, int lo, int hi) {
+    if (!(v == v)) return lo;  // NaN
+    if (v < static_cast<double>(lo)) return lo;
+    if (v > static_cast<double>(hi)) return hi;
+    return static_cast<int>(v);
+}
+
+// Repetition penalty over the last `repeat_last_n` generated tokens, each
+// DISTINCT token penalised once (llama.cpp/Ollama semantics). The previous
+// loop divided a logit once per OCCURRENCE over the whole generation, i.e.
+// penalty^count — exponential decay that wrecked long outputs.
+inline void apply_repeat_penalty(float* logits, int64_t vocab,
+                                 const std::vector<int32_t>& generated,
+                                 const GenOptions& opt) {
+    if (opt.repeat_penalty <= 1.0f || generated.empty() || opt.repeat_last_n == 0) return;
+    size_t n = generated.size();
+    size_t start = (opt.repeat_last_n < 0 || static_cast<size_t>(opt.repeat_last_n) >= n)
+                       ? 0 : n - static_cast<size_t>(opt.repeat_last_n);
+    std::vector<int32_t> window(generated.begin() + static_cast<std::ptrdiff_t>(start),
+                                generated.end());
+    std::sort(window.begin(), window.end());
+    window.erase(std::unique(window.begin(), window.end()), window.end());
+    for (int32_t prev : window) {
+        if (prev < 0 || prev >= vocab) continue;
+        float& l = logits[prev];
+        if (l > 0) l /= opt.repeat_penalty;
+        else l *= opt.repeat_penalty;
+    }
+}
+
+// ============================================================================
 // API Handlers
 // ============================================================================
 
@@ -372,12 +491,20 @@ public:
         : models_(models),
           server_timeout_ms_(60000),
           shared_tool_registry_(std::make_shared<ToolRegistry>()),
-          mcp_manager_(std::make_unique<MCPManager>(*shared_tool_registry_)) {
+          mcp_manager_(MCPManager::create(shared_tool_registry_)) {
         // Поднять MCP-сервера из ~/.promeserve/mcp.json в фоне — не блокировать
         // startup. Любой fail в одном сервере — изолирован.
-        std::thread([this]() {
+        //
+        // Нить ВЛАДЕЕТ менеджером (shared_ptr), а не захватывает `this`:
+        // раньше разрушение ApiHandlers во время медленного start_all()
+        // (SIGTERM при зависшем MCP-handshake) оставляло нить работать на
+        // освобождённой памяти и порождать MCP-процессы уже после shutdown.
+        // Теперь shutdown() прерывает handshake, а нить видит shutting_down
+        // и выходит, ничего не запуская (audit A15, E25).
+        std::shared_ptr<MCPManager> mgr = mcp_manager_;
+        std::thread([mgr]() {
             try {
-                mcp_manager_->start_all();
+                mgr->start_all();
             } catch (const std::exception& e) {
                 std::cerr << "[MCP] start_all error: " << e.what() << std::endl;
             } catch (...) {
@@ -402,6 +529,8 @@ public:
     void register_routes(HttpServer& server) {
         // Pick up timeout from server config so the CLI only needs to set it once.
         server_timeout_ms_ = server.server_timeout_ms();
+        // Graceful shutdown: long generations poll this flag and stop.
+        stopping_ = &server.stopping_flag();
 
         // Health check
         server.route("GET", "/", [this](const HttpRequest& req) -> HttpResponse {
@@ -842,103 +971,61 @@ private:
     // ========================================================================
     // POST /api/generate — text generation (streaming NDJSON)
     // ========================================================================
+    //
+    // Request lifetime (audit A15):
+    //   1. validate the body (400 before anything is sent);
+    //   2. wait for the generation slot — generation is explicitly serialized
+    //      (one model instance, one KV cache); the wait is bounded by
+    //      --timeout-ms (503) and abandoned when the client disconnects or the
+    //      server stops;
+    //   3. load the requested model (404 not found / 500 load failure);
+    //   4. prefill + decode under the generation deadline (--timeout-ms from
+    //      the end of the load, as before, but now also covering prefill and
+    //      the tool loop), with cancellation on client disconnect/shutdown and
+    //      a hard stop at the KV capacity (no writes past the KV cache);
+    //   5. stream=true → NDJSON (headers sent with the first chunk);
+    //      stream=false → one application/json object.
     HttpResponse handle_generate(const HttpRequest& req, StreamWriter& writer) {
 #ifdef PT_DEBUG_HTTP
-        std::cerr << "[Generate] Request body (" << req.body.size() << " bytes): "
-                  << req.body.substr(0, 200) << std::endl;
+        std::cerr << "[Generate] Request body (" << req.body.size() << " bytes)" << std::endl;
 #endif
         auto body = json::parse(req.body);
         std::string model_name = body["model"].as_string();
         std::string prompt = body["prompt"].as_string();
         bool stream = body.has("stream") ? body["stream"].as_bool(true) : true;
-#ifdef PT_DEBUG_HTTP
-        std::cerr << "[Generate] Parsed: model=\"" << model_name
-                  << "\" prompt=\"" << prompt.substr(0, 80)
-                  << "\" stream=" << stream << std::endl;
-#endif
-
-        // Generation parameters (Ollama-compatible)
-        int max_tokens = 128;
-        float temperature = 0.7f;
-        int top_k = 40;
-        float top_p = 0.9f;
-        float repeat_penalty = 1.05f;
-
-        if (body.has("options")) {
-            auto& opts = body["options"];
-            if (opts.has("num_predict")) max_tokens = opts["num_predict"].as_int(128);
-            if (opts.has("temperature")) temperature = static_cast<float>(opts["temperature"].as_number(0.7));
-            if (opts.has("top_k")) top_k = opts["top_k"].as_int(40);
-            if (opts.has("top_p")) top_p = static_cast<float>(opts["top_p"].as_number(0.9));
-            if (opts.has("repeat_penalty")) repeat_penalty = static_cast<float>(opts["repeat_penalty"].as_number(1.05));
-        }
-
-        // NOTE: Server already sent 200 + streaming headers before calling us.
-        // All responses must go through writer as NDJSON chunks.
-        HttpResponse resp;
-        resp.status = 200;
-        resp.set_ndjson_streaming();
+        GenOptions opt = parse_gen_options_(body);
 
         if (model_name.empty()) {
-            writer.write("{\"error\":\"model name required\",\"done\":true}\n");
-            writer.finish();
-            return resp;
+            return json_error_response(400, "{\"error\":\"model name required\"}");
         }
 
+        RequestCtx ctx = make_ctx_(req, writer);
         // Lock FIRST, then ensure the model UNDER the lock. Otherwise a
         // concurrent request for a different model can swap the loaded model
         // between ensure_model_loaded() and get_loaded_model() → generation
         // runs on the wrong model (model-select race).
-        std::lock_guard<std::mutex> lock(generate_mutex_);
+        std::unique_lock<std::timed_mutex> lock;
+        GenStatus ls = lock_generation_(lock, ctx);
+        if (ls != GenStatus::Ok) return fail_(ls, "", writer);
 
-        // Load model if needed
-        if (!ensure_model_loaded(model_name)) {
-            std::cerr << "[Generate] ERROR: failed to load model: " << model_name << std::endl;
-            writer.write("{\"error\":\"failed to load model: " + json_escape(model_name) + "\",\"done\":true}\n");
-            writer.finish();
-            return resp;
-        }
-
-        auto t_total_start = std::chrono::high_resolution_clock::now();
-
-        auto model = models_.get_loaded_model();
-        if (!model) {
-            std::cerr << "[Generate] ERROR: model pointer is null after load" << std::endl;
-            writer.write("{\"error\":\"model not loaded\",\"done\":true}\n");
-            writer.finish();
-            return resp;
-        }
+        double load_ms = 0.0;
+        HttpResponse load_err;
+        auto model = acquire_model_(model_name, load_ms, load_err);
+        if (!model) return load_err;
+        ctx.start_generation_clock();
 
 #ifdef PT_DEBUG_HTTP
         std::cerr << "[Generate] Model ready: " << model_name
-                  << " use_cuda=" << model->use_cuda_
-                  << " prompt=\"" << prompt.substr(0, 100) << "\"" << std::endl;
+                  << " use_cuda=" << model->use_cuda_ << std::endl;
 #endif
 
         // Auto-apply chat template if prompt doesn't already have one
         bool needs_template = (prompt.find("<|im_start|>") == std::string::npos &&
                                prompt.find("<s>") == std::string::npos &&
                                prompt.find("[INST]") == std::string::npos);
-
-        try {
-            generate_streaming(model.get(), model_name, prompt, needs_template,
-                              max_tokens, temperature, top_k, top_p, repeat_penalty,
-                              stream, writer, t_total_start);
-        } catch (const std::exception& e) {
-            std::cerr << "[Generate] ERROR: " << e.what() << std::endl;
-            if (!writer.is_closed()) {
-                writer.write("{\"error\":\"internal error: " + json_escape(e.what()) + "\",\"done\":true}\n");
-                writer.finish();
-            }
-        } catch (...) {
-            std::cerr << "[Generate] ERROR: unknown exception" << std::endl;
-            if (!writer.is_closed()) {
-                writer.write("{\"error\":\"internal error: unknown exception\",\"done\":true}\n");
-                writer.finish();
-            }
-        }
-
-        return resp;
+        std::string actual_prompt = needs_template ? model->apply_chat_template(prompt) : prompt;
+        return complete_(model.get(), model_name, actual_prompt, /*chat=*/false, stream, opt,
+                         ctx, writer, load_ms);
     }
 
     // ========================================================================
@@ -946,96 +1033,58 @@ private:
     // ========================================================================
     HttpResponse handle_chat(const HttpRequest& req, StreamWriter& writer) {
 #ifdef PT_DEBUG_HTTP
-        std::cerr << "[Chat] Request body (" << req.body.size() << " bytes): "
-                  << req.body.substr(0, 200) << std::endl;
+        std::cerr << "[Chat] Request body (" << req.body.size() << " bytes)" << std::endl;
 #endif
         auto body = json::parse(req.body);
         std::string model_name = body["model"].as_string();
         bool stream = body.has("stream") ? body["stream"].as_bool(true) : true;
-#ifdef PT_DEBUG_HTTP
-        std::cerr << "[Chat] Parsed: model=\"" << model_name
-                  << "\" stream=" << stream << std::endl;
-#endif
+        GenOptions opt = parse_gen_options_(body);
 
         // SECURITY (A14-008): tools[] включает серверное исполнение builtin-
         // инструментов (bash_safe/git/fetch_url/...). Этот путь — исполняющая
         // трастовая граница, как /api/mcp/call, поэтому cross-origin (браузер)
         // и non-loopback Host тут запрещены (prompt-injection из вкладки не
         // должен гонять builtins). Обычный чат (без tools[]) не затронут.
-        // Стрим уже отправил 200-заголовки, поэтому отказ отдаём NDJSON-чанком.
+        // Заголовки стрима отправляются лениво (A15), поэтому отказ — обычный
+        // 403 без ACAO:*, до загрузки модели и до какого-либо исполнения.
         const bool tools_mode_early = body.has("tools") && body["tools"].is_array();
         if (tools_mode_early && request_is_nonlocal_(req)) {
-            writer.write("{\"error\":\"cross-origin/non-loopback tool execution denied\","
-                         "\"done\":true}\n");
-            writer.finish();
-            HttpResponse deny; deny.status = 200; deny.set_ndjson_streaming();
+            HttpResponse deny = json_error_response(
+                403, "{\"error\":\"cross-origin/non-loopback tool execution denied\"}");
+            deny.suppress_cors = true;
             return deny;
         }
 
-        // Parse messages array
-        std::string formatted_prompt;
-        if (body.has("messages") && body["messages"].is_array()) {
-            formatted_prompt = format_chat_messages(body["messages"], model_name);
-        }
-
-        // Generation parameters
-        int max_tokens = 128;
-        float temperature = 0.7f;
-        int top_k = 40;
-        float top_p = 0.9f;
-        float repeat_penalty = 1.05f;
-
-        if (body.has("options")) {
-            auto& opts = body["options"];
-            if (opts.has("num_predict")) max_tokens = opts["num_predict"].as_int(128);
-            if (opts.has("temperature")) temperature = static_cast<float>(opts["temperature"].as_number(0.7));
-            if (opts.has("top_k")) top_k = opts["top_k"].as_int(40);
-            if (opts.has("top_p")) top_p = static_cast<float>(opts["top_p"].as_number(0.9));
-            if (opts.has("repeat_penalty")) repeat_penalty = static_cast<float>(opts["repeat_penalty"].as_number(1.05));
-        }
-
-        HttpResponse resp;
-        resp.status = 200;
-        resp.set_ndjson_streaming();
-
         if (model_name.empty()) {
-            writer.write("{\"error\":\"model name required\",\"done\":true}\n");
-            writer.finish();
-            return resp;
+            return json_error_response(400, "{\"error\":\"model name required\"}");
+        }
+        if (!body.has("messages") || !body["messages"].is_array()) {
+            return json_error_response(400, "{\"error\":\"messages array required\"}");
         }
 
-        if (formatted_prompt.empty()) {
-            writer.write("{\"error\":\"messages array required\",\"done\":true}\n");
-            writer.finish();
-            return resp;
-        }
-
+        RequestCtx ctx = make_ctx_(req, writer);
         // Lock FIRST, then ensure the model UNDER the lock (model-select race:
         // a concurrent request for a different model must not swap it between
         // ensure_model_loaded() and get_loaded_model()).
-        std::lock_guard<std::mutex> lock(generate_mutex_);
+        std::unique_lock<std::timed_mutex> lock;
+        GenStatus ls = lock_generation_(lock, ctx);
+        if (ls != GenStatus::Ok) return fail_(ls, "", writer);
 
-        // Load model if needed
-        if (!ensure_model_loaded(model_name)) {
-            std::cerr << "[Chat] ERROR: failed to load model: " << model_name << std::endl;
-            writer.write("{\"error\":\"failed to load model: " + json_escape(model_name) + "\",\"done\":true}\n");
-            writer.finish();
-            return resp;
-        }
+        double load_ms = 0.0;
+        HttpResponse load_err;
+        auto model = acquire_model_(model_name, load_ms, load_err);
+        if (!model) return load_err;
+        ctx.start_generation_clock();
 
-        auto t_total_start = std::chrono::high_resolution_clock::now();
-
-        auto model = models_.get_loaded_model();
-        if (!model) {
-            std::cerr << "[Chat] ERROR: model pointer is null after load" << std::endl;
-            writer.write("{\"error\":\"model not loaded\",\"done\":true}\n");
-            writer.finish();
-            return resp;
-        }
+        // Chat template of the REQUESTED model (now loaded). Formatting used to
+        // happen before the lock with the architecture of whatever model was
+        // loaded by the PREVIOUS request → after a model switch the prompt was
+        // built with the other model's template (cross-request state leak).
+        std::string formatted_prompt =
+            format_chat_messages(body["messages"], model_name, model->config.architecture);
 
 #ifdef PT_DEBUG_HTTP
         std::cerr << "[Chat] Model ready: " << model_name
-                  << " use_cuda=" << model->use_cuda_
                   << " prompt_len=" << formatted_prompt.size() << std::endl;
 #endif
 
@@ -1044,202 +1093,312 @@ private:
         //   1) добавить format_system_prompt_with_tools() в prompt
         //   2) generate non-streaming до tool_call или EOS
         //   3) если tool_call — execute, append <tool_response>, повтор
-        //   4) max 5 iterations, потом отдать final response
+        //   4) max_tool_iter() итераций, потом отдать final response
         //
         // Tools — array of {"name":"...","description":"...","parameters":...}
         // OR пустой [] (тогда используются built-in tools).
         const bool tools_mode = body.has("tools") && body["tools"].is_array();
         if (tools_mode) {
-            try {
-                handle_chat_with_tools(model.get(), model_name, body, formatted_prompt,
-                                       max_tokens, temperature, top_k, top_p,
-                                       repeat_penalty, writer, t_total_start);
-            } catch (const std::exception& e) {
-                std::cerr << "[Tools] ERROR: " << e.what() << std::endl;
-                if (!writer.is_closed()) {
-                    writer.write("{\"error\":\"tool-loop error: " + json_escape(e.what())
-                                 + "\",\"done\":true}\n");
-                    writer.finish();
-                }
-            }
-            return resp;
+            return handle_chat_with_tools(model.get(), model_name, formatted_prompt, opt,
+                                          stream, ctx, writer, load_ms);
         }
-
-        // For chat, the prompt is already formatted with chat template
-        try {
-            generate_streaming_chat(model.get(), model_name, formatted_prompt,
-                                   max_tokens, temperature, top_k, top_p, repeat_penalty,
-                                   stream, writer, t_total_start);
-        } catch (const std::exception& e) {
-            std::cerr << "[Chat] ERROR: " << e.what() << std::endl;
-            if (!writer.is_closed()) {
-                writer.write("{\"error\":\"internal error: " + json_escape(e.what()) + "\",\"done\":true}\n");
-                writer.finish();
-            }
-        } catch (...) {
-            std::cerr << "[Chat] ERROR: unknown exception" << std::endl;
-            if (!writer.is_closed()) {
-                writer.write("{\"error\":\"internal error: unknown exception\",\"done\":true}\n");
-                writer.finish();
-            }
-        }
-
-        return resp;
+        return complete_(model.get(), model_name, formatted_prompt, /*chat=*/true, stream, opt,
+                         ctx, writer, load_ms);
     }
 
     // ========================================================================
-    // Streaming generation core
+    // Request context: deadlines, cancellation, generation slot
     // ========================================================================
 
-    void generate_streaming(torch::io::GGUFModel* model, const std::string& model_name,
-                           const std::string& prompt, bool apply_template,
-                           int max_tokens, float temperature, int top_k, float top_p,
-                           float repeat_penalty, bool stream,
-                           StreamWriter& writer,
-                           std::chrono::high_resolution_clock::time_point t_total_start) {
+    enum class GenStatus { Ok, Cancelled, Timeout, QueueTimeout, ShuttingDown, BadRequest, Failed };
 
-        std::string created_at = iso8601_now();
+    struct RequestCtx {
+        StreamWriter* writer = nullptr;
+        const std::atomic<bool>* stopping = nullptr;
+        std::chrono::steady_clock::time_point received_at;
+        int timeout_ms = 0;  // 0 = no timeout
+        std::chrono::steady_clock::time_point gen_deadline =
+            std::chrono::steady_clock::time_point::max();
 
-#ifdef PT_DEBUG_HTTP
-        std::cerr << "[Generate] START model=" << model_name
-                  << " use_cuda=" << model->use_cuda_
-                  << " prompt_len=" << prompt.size()
-                  << " max_tokens=" << max_tokens
-                  << " temp=" << temperature
-                  << " stream=" << stream << std::endl;
-#endif
-
-        // Reset KV cache
-        model->kv_cache.reset();
-        int64_t kv_dim = model->config.num_kv_heads * model->config.head_dim;
-        // Fixed KV cache size to avoid reallocation (which invalidates CUDA Graph)
-        int64_t max_total_seq = 4096;
-        if (max_total_seq > model->config.context_length)
-            max_total_seq = model->config.context_length;
-
-        if (!model->kv_cache.allocated || model->kv_cache.max_seq < max_total_seq) {
-            // Invalidate CUDA Graph — KV cache pointers will change
-            model->invalidate_graph();
-            try {
-                model->kv_cache.allocate(model->config.num_layers, max_total_seq, kv_dim,
-                                         model->use_cuda_);
-            } catch (const std::exception& e) {
-                std::cerr << "[Generate] ERROR: KV cache allocation failed: " << e.what() << std::endl;
-                std::string err = "{\"model\":\"" + json_escape(model_name) + "\""
-                    + ",\"created_at\":\"" + created_at + "\""
-                    + ",\"response\":\"\",\"done\":true"
-                    + ",\"done_reason\":\"error: KV cache alloc failed: " + json_escape(e.what()) + "\"}\n";
-                writer.write(err);
-                writer.finish();
-                return;
+        bool has_timeout() const { return timeout_ms > 0; }
+        void start_generation_clock() {
+            if (has_timeout()) {
+                gen_deadline = std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds(timeout_ms);
             }
         }
-
-        // Encode prompt
-        std::string actual_prompt = apply_template ? model->apply_chat_template(prompt) : prompt;
-        auto input_tokens = model->tokenizer.encode(actual_prompt, true);
-        int prompt_tokens = static_cast<int>(input_tokens.size());
-
-        if (input_tokens.empty()) {
-            std::string err = "{\"model\":\"" + json_escape(model_name) + "\""
-                + ",\"created_at\":\"" + created_at + "\""
-                + ",\"response\":\"\",\"done\":true"
-                + ",\"done_reason\":\"error: empty prompt after tokenization\"}\n";
-            writer.write(err);
-            writer.finish();
-            return;
+        // Cheap (clock read); every 16th tick also probes the socket.
+        GenStatus check(int64_t tick) const {
+            if (stopping && stopping->load()) return GenStatus::ShuttingDown;
+            if (has_timeout() && std::chrono::steady_clock::now() > gen_deadline)
+                return GenStatus::Timeout;
+            if ((tick & 15) == 0 && writer && writer->peer_gone()) return GenStatus::Cancelled;
+            return GenStatus::Ok;
         }
+    };
+
+    RequestCtx make_ctx_(const HttpRequest& req, StreamWriter& writer) const {
+        RequestCtx c;
+        c.writer = &writer;
+        c.stopping = stopping_;
+        c.received_at = req.received_at;
+        c.timeout_ms = server_timeout_ms_;
+        return c;
+    }
+
+    // Wait for the (explicitly serialized) generation slot. Bounded by the
+    // request timeout measured from arrival; abandoned on disconnect/shutdown.
+    GenStatus lock_generation_(std::unique_lock<std::timed_mutex>& lock, const RequestCtx& ctx) {
+        lock = std::unique_lock<std::timed_mutex>(generate_mutex_, std::defer_lock);
+        const auto queue_deadline = ctx.received_at + std::chrono::milliseconds(ctx.timeout_ms);
+        while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
+            if (ctx.stopping && ctx.stopping->load()) return GenStatus::ShuttingDown;
+            if (ctx.writer && ctx.writer->peer_gone()) return GenStatus::Cancelled;
+            if (ctx.has_timeout() && std::chrono::steady_clock::now() > queue_deadline)
+                return GenStatus::QueueTimeout;
+        }
+        return GenStatus::Ok;
+    }
+
+    // Error → HTTP response while nothing was streamed yet, otherwise a
+    // terminal NDJSON line (the status line of the stream is already 200).
+    HttpResponse fail_(GenStatus s, const std::string& detail, StreamWriter& writer) {
+        int status = 500;
+        std::string msg;
+        switch (s) {
+            case GenStatus::QueueTimeout:
+                status = 503;
+                msg = "server busy: no generation slot within timeout (" +
+                      std::to_string(server_timeout_ms_) + " ms)";
+                break;
+            case GenStatus::Timeout:
+                status = 504;
+                msg = "timeout";
+                break;
+            case GenStatus::ShuttingDown:
+                status = 503;
+                msg = "server shutting down";
+                break;
+            case GenStatus::Cancelled:
+                status = 400;
+                msg = "client disconnected";
+                break;
+            case GenStatus::BadRequest:
+                status = 400;
+                msg = detail;
+                break;
+            case GenStatus::Failed:
+            default:
+                status = 500;
+                msg = detail.empty() ? std::string("internal error") : detail;
+                break;
+        }
+        if (s == GenStatus::Cancelled) {
+            std::cerr << "[Generate] cancelled: client disconnected" << std::endl;
+        } else if (s == GenStatus::Timeout) {
+            std::cerr << "[Generate] timeout after " << server_timeout_ms_ << " ms" << std::endl;
+        }
+        std::string line = "{\"error\":\"" + json_escape(msg) + "\",\"done\":true}";
+        if (writer.started()) {
+            if (!writer.is_closed()) {
+                writer.write(line + "\n");
+                writer.finish();
+            }
+            HttpResponse r;
+            r.set_ndjson_streaming();
+            return r;
+        }
+        HttpResponse r = json_error_response(status, "{\"error\":\"" + json_escape(msg) + "\"}");
+        if (status == 503) r.headers["Retry-After"] = "1";
+        return r;
+    }
+
+    // Load (if needed) the requested model. Must be called with the
+    // generation slot held. On failure returns nullptr and fills `err`.
+    std::shared_ptr<torch::io::GGUFModel> acquire_model_(const std::string& model_name,
+                                                         double& load_ms, HttpResponse& err) {
+        auto r = models_.ensure_loaded(model_name);
+        if (r.status == ModelManager::LoadStatus::NotFound) {
+            err = json_error_response(404, "{\"error\":\"model '" + json_escape(model_name) +
+                                               "' not found\"}");
+            return nullptr;
+        }
+        if (r.status != ModelManager::LoadStatus::Ok) {
+            std::cerr << "[Generate] ERROR: failed to load model: " << model_name << std::endl;
+            err = json_error_response(500, "{\"error\":\"" + json_escape(r.error) + "\"}");
+            return nullptr;
+        }
+        load_ms = r.loaded_now ? r.load_ms : 0.0;
+        auto model = models_.get_loaded_model();
+        if (!model) {
+            err = json_error_response(500, "{\"error\":\"model not loaded\"}");
+        }
+        return model;
+    }
+
+    static GenOptions parse_gen_options_(const json::JsonValue& body) {
+        GenOptions o;
+        if (body.has("options")) {
+            auto& opts = body["options"];
+            if (opts.has("num_predict"))
+                o.max_tokens = clamp_to_int(opts["num_predict"].as_number(128), -1, 1 << 30);
+            if (opts.has("temperature"))
+                o.temperature = static_cast<float>(opts["temperature"].as_number(0.7));
+            if (opts.has("top_k"))
+                o.top_k = clamp_to_int(opts["top_k"].as_number(40), -1, 1 << 30);
+            if (opts.has("top_p"))
+                o.top_p = static_cast<float>(opts["top_p"].as_number(0.9));
+            if (opts.has("repeat_penalty"))
+                o.repeat_penalty = static_cast<float>(opts["repeat_penalty"].as_number(1.05));
+            if (opts.has("repeat_last_n"))
+                o.repeat_last_n = clamp_to_int(opts["repeat_last_n"].as_number(64), -1, 1 << 30);
+        }
+        return o;
+    }
+
+    // ========================================================================
+    // KV cache capacity
+    // ========================================================================
+
+    // Fixed KV cache size for generate/chat (reallocation invalidates the CUDA
+    // Graph) — unchanged policy: min(4096, context_length).
+    static int64_t default_kv_capacity_(const torch::io::GGUFModel* model) {
+        int64_t cap = 4096;
+        if (model->config.context_length > 0 && cap > model->config.context_length)
+            cap = model->config.context_length;
+        return cap;
+    }
+
+    static void ensure_kv_capacity_(torch::io::GGUFModel* model, int64_t want) {
+        if (!model->kv_cache.allocated || model->kv_cache.max_seq < want) {
+            // Invalidate CUDA Graph — KV cache pointers will change
+            model->invalidate_graph();
+            int64_t kv_dim = model->config.num_kv_heads * model->config.head_dim;
+            model->kv_cache.allocate(model->config.num_layers, want, kv_dim, model->use_cuda_);
+        }
+    }
+
+    // ========================================================================
+    // Generation core (prefill + decode) shared by generate / chat / tools
+    // ========================================================================
+
+    struct GenStats {
+        int prompt_tokens = 0;
+        double prompt_ms = 0.0;
+        int eval_count = 0;
+        double eval_ms = 0.0;
+        std::string done_reason;   // "stop" | "length"
+        std::string text;          // UTF-8-complete output
+    };
+
+    // Runs on the currently allocated KV cache. Memory safety: the prompt must
+    // fit the KV capacity (checked here → BadRequest) and decoding stops with
+    // done_reason "length" when the cache is full — nothing is ever written
+    // past kv_cache.max_seq (the old loop wrote past it: heap overflow).
+    // `emit` receives UTF-8-complete pieces; returning false = client gone.
+    GenStatus run_generation_(torch::io::GGUFModel* model,
+                              const std::vector<int32_t>& input_tokens,
+                              const GenOptions& opt, const RequestCtx& ctx,
+                              const std::function<bool(const std::string&)>& emit,
+                              GenStats& st, std::string& err) {
+        const int64_t cap = model->kv_cache.max_seq;
+        st.prompt_tokens = static_cast<int>(input_tokens.size());
+        if (input_tokens.empty()) {
+            err = "empty prompt after tokenization";
+            return GenStatus::BadRequest;
+        }
+        if (static_cast<int64_t>(input_tokens.size()) > cap) {
+            err = "prompt too long: " + std::to_string(input_tokens.size()) +
+                  " tokens exceed the context capacity of " + std::to_string(cap) + " tokens";
+            return GenStatus::BadRequest;
+        }
+
+        model->kv_cache.reset();
 
         // Prefill. On CPU with quant weights, use the zero-alloc optimized
         // per-token forward (forward_decode_cpu) — same fast path as CLI
-        // test_gguf_inference. The generic model->forward() runs a slow
-        // dense-tensor path that's ~20× slower on quantized models.
+        // test_gguf_inference; it is checked for deadline/cancel every 8
+        // tokens. The generic model->forward() runs a batched dense path.
         at::Tensor logits;
         auto t_prompt_start = std::chrono::high_resolution_clock::now();
         try {
 #ifdef PT_USE_CUDA
             if (model->use_cuda_) {
+                GenStatus s = ctx.check(0);
+                if (s != GenStatus::Ok) return s;
                 std::vector<int64_t> tokens_i64(input_tokens.begin(), input_tokens.end());
                 logits = model->forward(tokens_i64, true);
             } else
 #endif
             if (model->use_quant_gemv_) {
-                for (int t : input_tokens) {
+                int64_t i = 0;
+                for (int32_t t : input_tokens) {
+                    if ((i & 7) == 0) {
+                        GenStatus s = ctx.check(i);
+                        if (s != GenStatus::Ok) return s;
+                    }
+                    ++i;
                     logits = model->forward_decode_cpu(static_cast<int64_t>(t));
                 }
             } else {
+                GenStatus s = ctx.check(0);
+                if (s != GenStatus::Ok) return s;
                 std::vector<int64_t> tokens_i64(input_tokens.begin(), input_tokens.end());
                 logits = model->forward(tokens_i64, true);
             }
         } catch (const std::exception& e) {
             std::cerr << "[Generate] ERROR in prefill forward(): " << e.what() << std::endl;
-            std::string err = "{\"model\":\"" + json_escape(model_name) + "\""
-                + ",\"created_at\":\"" + created_at + "\""
-                + ",\"response\":\"\",\"done\":true"
-                + ",\"done_reason\":\"error: prefill failed: " + json_escape(e.what()) + "\"}\n";
-            writer.write(err);
-            writer.finish();
-            return;
+            err = std::string("prefill failed: ") + e.what();
+            return GenStatus::Failed;
         }
         auto t_prompt_end = std::chrono::high_resolution_clock::now();
-
-        double prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prompt_end - t_prompt_start).count();
+        st.prompt_ms = std::chrono::duration<double, std::milli>(t_prompt_end - t_prompt_start).count();
 
         // Decode tokens one by one
         auto t_eval_start = std::chrono::high_resolution_clock::now();
         std::vector<int32_t> generated;
-        std::string full_response;
+        Utf8Stream utf8;
+        const int64_t vocab = static_cast<int64_t>(model->tokenizer.vocab.size());
+        int64_t step = 0;
+        try {
+            for (; opt.max_tokens < 0 || step < opt.max_tokens; ++step) {
+                GenStatus s = ctx.check(step);
+                if (s != GenStatus::Ok) return s;
 
-        const int timeout_ms_local = server_timeout_ms_;
-        bool timed_out = false;
-        for (int step = 0; step < max_tokens; ++step) {
-            // Request timeout check — cheap, once per decode step
-            if (timeout_ms_local > 0) {
-                auto now = std::chrono::high_resolution_clock::now();
-                double elapsed_ms = std::chrono::duration<double, std::milli>(now - t_total_start).count();
-                if (elapsed_ms > timeout_ms_local) {
-                    writer.write("{\"error\":\"timeout\",\"done\":true}\n");
-                    timed_out = true;
-                    break;
-                }
-            }
-
-            try {
                 int64_t last_pos = logits.size(0) - 1;
                 at::Tensor last_logits = model->get_row(logits, last_pos);
+                apply_repeat_penalty(last_logits.mutable_data_ptr<float>(),
+                                     std::min<int64_t>(vocab, last_logits.numel()),
+                                     generated, opt);
 
-                // Apply repetition penalty on CPU
-                if (repeat_penalty > 1.0f && !generated.empty()) {
-                    float* logit_data = last_logits.mutable_data_ptr<float>();
-                    for (int32_t prev : generated) {
-                        if (prev >= 0 && prev < static_cast<int32_t>(model->tokenizer.vocab.size())) {
-                            if (logit_data[prev] > 0) logit_data[prev] /= repeat_penalty;
-                            else logit_data[prev] *= repeat_penalty;
-                        }
-                    }
-                }
-
-                int32_t next_token = model->sample_token(last_logits, temperature, top_k, top_p);
+                int32_t next_token = model->sample_token(last_logits, opt.temperature,
+                                                         opt.top_k, opt.top_p);
 
                 // Check stop conditions
                 if (next_token == model->tokenizer.eos_id || model->is_stop_token(next_token)) {
+                    st.done_reason = "stop";
                     break;
                 }
 
                 generated.push_back(next_token);
-                std::string token_str = model->tokenizer.decode_token(next_token);
-                full_response += token_str;
+                std::string piece = utf8.feed(model->tokenizer.decode_token(next_token));
+                if (!piece.empty()) {
+                    st.text += piece;
+                    if (emit && !emit(piece)) return GenStatus::Cancelled;  // client gone
+                }
 
-                // Stream this token
-                if (stream) {
-                    std::ostringstream chunk;
-                    chunk << "{\"model\":\"" << json_escape(model_name) << "\""
-                          << ",\"created_at\":\"" << created_at << "\""
-                          << ",\"response\":\"" << json_escape(token_str) << "\""
-                          << ",\"done\":false}\n";
-                    if (!writer.write(chunk.str())) {
-                        return;  // Client gone, stop generating
-                    }
+                // Budget / capacity: the sampled token is emitted, but it is
+                // only forwarded (written into the KV cache) when another
+                // token will be sampled and the cache has room for it.
+                if (opt.max_tokens >= 0 && step + 1 >= opt.max_tokens) {
+                    st.done_reason = "length";
+                    ++step;
+                    break;
+                }
+                if (model->kv_cache.seq_len >= cap) {
+                    st.done_reason = "length";
+                    ++step;
+                    break;
                 }
 
                 // Next forward pass
@@ -1249,274 +1408,98 @@ private:
                 } else
 #endif
                 if (model->use_quant_gemv_) {
-                    // Zero-allocation optimized CPU decode path (13.5 tok/s)
+                    // Zero-allocation optimized CPU decode path
                     logits = model->forward_decode_cpu(static_cast<int64_t>(next_token));
                 } else {
                     std::vector<int64_t> next_input = {static_cast<int64_t>(next_token)};
                     logits = model->forward(next_input, true);
                 }
-            } catch (const std::exception& e) {
-                std::cerr << "[Generate] ERROR at decode step " << step << ": " << e.what() << std::endl;
-                // Send error in stream and break
-                std::string err_chunk = "{\"model\":\"" + json_escape(model_name) + "\""
-                    + ",\"created_at\":\"" + created_at + "\""
-                    + ",\"response\":\"\",\"done\":true"
-                    + ",\"done_reason\":\"error: decode failed at step " + std::to_string(step)
-                    + ": " + json_escape(e.what()) + "\"}\n";
-                writer.write(err_chunk);
-                writer.finish();
-                return;
-            }
-        }
-        if (timed_out) {
-            writer.finish();
-            return;
-        }
-
-        auto t_eval_end = std::chrono::high_resolution_clock::now();
-        double eval_ms = std::chrono::duration<double, std::milli>(t_eval_end - t_eval_start).count();
-        auto t_total_end = std::chrono::high_resolution_clock::now();
-        double total_ms = std::chrono::duration<double, std::milli>(t_total_end - t_total_start).count();
-
-        int eval_count = static_cast<int>(generated.size());
-
-        // Send final response with stats
-        std::ostringstream final_chunk;
-        final_chunk << "{\"model\":\"" << json_escape(model_name) << "\""
-                    << ",\"created_at\":\"" << created_at << "\"";
-
-        if (stream) {
-            final_chunk << ",\"response\":\"\"";
-        } else {
-            final_chunk << ",\"response\":\"" << json_escape(full_response) << "\"";
-        }
-
-        final_chunk << ",\"done\":true"
-                    << ",\"total_duration\":" << duration_ns_str(total_ms / 1000.0)
-                    << ",\"load_duration\":0"
-                    << ",\"prompt_eval_count\":" << prompt_tokens
-                    << ",\"prompt_eval_duration\":" << duration_ns_str(prompt_eval_ms / 1000.0)
-                    << ",\"eval_count\":" << eval_count
-                    << ",\"eval_duration\":" << duration_ns_str(eval_ms / 1000.0)
-                    << "}\n";
-        writer.write(final_chunk.str());
-        writer.finish();
-
-        double tok_per_sec = (eval_ms > 0) ? (eval_count / (eval_ms / 1000.0)) : 0;
-        std::cout << "[Generate] " << eval_count << " tokens, "
-                  << tok_per_sec << " tok/s" << std::endl;
-    }
-
-    // ========================================================================
-    // Streaming chat generation (messages already formatted)
-    // ========================================================================
-
-    void generate_streaming_chat(torch::io::GGUFModel* model, const std::string& model_name,
-                                const std::string& formatted_prompt,
-                                int max_tokens, float temperature, int top_k, float top_p,
-                                float repeat_penalty, bool stream,
-                                StreamWriter& writer,
-                                std::chrono::high_resolution_clock::time_point t_total_start) {
-
-        std::string created_at = iso8601_now();
-
-#ifdef PT_DEBUG_HTTP
-        std::cerr << "[Chat] START model=" << model_name
-                  << " use_cuda=" << model->use_cuda_
-                  << " prompt_len=" << formatted_prompt.size()
-                  << " max_tokens=" << max_tokens
-                  << " temp=" << temperature
-                  << " stream=" << stream << std::endl;
-#endif
-
-        // Reset KV cache
-        model->kv_cache.reset();
-        int64_t kv_dim = model->config.num_kv_heads * model->config.head_dim;
-        // Fixed KV cache size to avoid reallocation (which invalidates CUDA Graph)
-        int64_t max_total_seq = 4096;
-        if (max_total_seq > model->config.context_length)
-            max_total_seq = model->config.context_length;
-
-        if (!model->kv_cache.allocated || model->kv_cache.max_seq < max_total_seq) {
-            model->invalidate_graph();
-            try {
-                model->kv_cache.allocate(model->config.num_layers, max_total_seq, kv_dim,
-                                         model->use_cuda_);
-            } catch (const std::exception& e) {
-                std::cerr << "[Chat] ERROR: KV cache allocation failed: " << e.what() << std::endl;
-                std::string err = "{\"model\":\"" + json_escape(model_name) + "\""
-                    + ",\"created_at\":\"" + created_at + "\""
-                    + ",\"message\":{\"role\":\"assistant\",\"content\":\"\"}"
-                    + ",\"done\":true,\"done_reason\":\"error: KV cache alloc failed: " + json_escape(e.what()) + "\"}\n";
-                writer.write(err);
-                writer.finish();
-                return;
-            }
-        }
-
-        // Encode (already formatted)
-        auto input_tokens = model->tokenizer.encode(formatted_prompt, true);
-        int prompt_tokens = static_cast<int>(input_tokens.size());
-
-        if (input_tokens.empty()) {
-            std::string err = "{\"model\":\"" + json_escape(model_name) + "\""
-                + ",\"created_at\":\"" + created_at + "\""
-                + ",\"message\":{\"role\":\"assistant\",\"content\":\"\"}"
-                + ",\"done\":true,\"done_reason\":\"error: empty prompt\"}\n";
-            writer.write(err);
-            writer.finish();
-            return;
-        }
-
-        // Prefill. На CPU с quant weights — same fast per-token decode path
-        // как в /api/generate. Generic model->forward() runs dense-tensor
-        // path (~20× slower на quant). Task #60 — выровняли с generate_streaming.
-        at::Tensor logits;
-        auto t_prompt_start = std::chrono::high_resolution_clock::now();
-        try {
-#ifdef PT_USE_CUDA
-            if (model->use_cuda_) {
-                std::vector<int64_t> tokens_i64(input_tokens.begin(), input_tokens.end());
-                logits = model->forward(tokens_i64, true);
-            } else
-#endif
-            if (model->use_quant_gemv_) {
-                for (int t : input_tokens) {
-                    logits = model->forward_decode_cpu(static_cast<int64_t>(t));
-                }
-            } else {
-                std::vector<int64_t> tokens_i64(input_tokens.begin(), input_tokens.end());
-                logits = model->forward(tokens_i64, true);
             }
         } catch (const std::exception& e) {
-            std::cerr << "[Chat] ERROR in prefill forward(): " << e.what() << std::endl;
-            std::string err = "{\"model\":\"" + json_escape(model_name) + "\""
-                + ",\"created_at\":\"" + created_at + "\""
-                + ",\"message\":{\"role\":\"assistant\",\"content\":\"\"}"
-                + ",\"done\":true,\"done_reason\":\"error: prefill failed: "
-                + json_escape(e.what()) + "\"}\n";
-            writer.write(err);
-            writer.finish();
-            return;
+            std::cerr << "[Generate] ERROR at decode step " << step << ": " << e.what() << std::endl;
+            err = "decode failed at step " + std::to_string(step) + ": " + e.what();
+            return GenStatus::Failed;
         }
-        auto t_prompt_end = std::chrono::high_resolution_clock::now();
-        double prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prompt_end - t_prompt_start).count();
+        if (st.done_reason.empty()) st.done_reason = "length";  // num_predict == 0
 
-        // Decode
-        auto t_eval_start = std::chrono::high_resolution_clock::now();
-        std::vector<int32_t> generated;
-        std::string full_response;
-
-        const int timeout_ms_local = server_timeout_ms_;
-        bool timed_out = false;
-        for (int step = 0; step < max_tokens; ++step) {
-            // Request timeout check
-            if (timeout_ms_local > 0) {
-                auto now = std::chrono::high_resolution_clock::now();
-                double elapsed_ms = std::chrono::duration<double, std::milli>(now - t_total_start).count();
-                if (elapsed_ms > timeout_ms_local) {
-                    writer.write("{\"error\":\"timeout\",\"done\":true}\n");
-                    timed_out = true;
-                    break;
-                }
-            }
-
-            try {
-                int64_t last_pos = logits.size(0) - 1;
-                at::Tensor last_logits = model->get_row(logits, last_pos);
-
-                if (repeat_penalty > 1.0f && !generated.empty()) {
-                    float* logit_data = last_logits.mutable_data_ptr<float>();
-                    for (int32_t prev : generated) {
-                        if (prev >= 0 && prev < static_cast<int32_t>(model->tokenizer.vocab.size())) {
-                            if (logit_data[prev] > 0) logit_data[prev] /= repeat_penalty;
-                            else logit_data[prev] *= repeat_penalty;
-                        }
-                    }
-                }
-
-                int32_t next_token = model->sample_token(last_logits, temperature, top_k, top_p);
-
-                if (next_token == model->tokenizer.eos_id || model->is_stop_token(next_token)) {
-                    break;
-                }
-
-                generated.push_back(next_token);
-                std::string token_str = model->tokenizer.decode_token(next_token);
-                full_response += token_str;
-
-                // Chat streaming format: {"message":{"role":"assistant","content":"token"}}
-                if (stream) {
-                    std::ostringstream chunk;
-                    chunk << "{\"model\":\"" << json_escape(model_name) << "\""
-                          << ",\"created_at\":\"" << created_at << "\""
-                          << ",\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(token_str) << "\"}"
-                          << ",\"done\":false}\n";
-                    if (!writer.write(chunk.str())) {
-                        return;
-                    }
-                }
-
-#ifdef PT_USE_CUDA
-                if (model->use_cuda_) {
-                    logits = model->forward_decode(static_cast<int64_t>(next_token));
-                } else
-#endif
-                if (model->use_quant_gemv_) {
-                    logits = model->forward_decode_cpu(static_cast<int64_t>(next_token));
-                } else {
-                    std::vector<int64_t> next_input = {static_cast<int64_t>(next_token)};
-                    logits = model->forward(next_input, true);
-                }
-            } catch (const std::exception& e) {
-                std::cerr << "[Chat] ERROR at decode step " << step << ": " << e.what() << std::endl;
-                std::string err_chunk = "{\"model\":\"" + json_escape(model_name) + "\""
-                    + ",\"created_at\":\"" + created_at + "\""
-                    + ",\"message\":{\"role\":\"assistant\",\"content\":\"\"}"
-                    + ",\"done\":true,\"done_reason\":\"error: decode failed at step "
-                    + std::to_string(step) + ": " + json_escape(e.what()) + "\"}\n";
-                writer.write(err_chunk);
-                writer.finish();
-                return;
-            }
-        }
-        if (timed_out) {
-            writer.finish();
-            return;
+        std::string tail = utf8.flush();
+        if (!tail.empty()) {
+            st.text += tail;
+            if (emit && !emit(tail)) return GenStatus::Cancelled;
         }
 
         auto t_eval_end = std::chrono::high_resolution_clock::now();
-        double eval_ms = std::chrono::duration<double, std::milli>(t_eval_end - t_eval_start).count();
-        auto t_total_end = std::chrono::high_resolution_clock::now();
-        double total_ms = std::chrono::duration<double, std::milli>(t_total_end - t_total_start).count();
-        int eval_count = static_cast<int>(generated.size());
+        st.eval_ms = std::chrono::duration<double, std::milli>(t_eval_end - t_eval_start).count();
+        st.eval_count = static_cast<int>(generated.size());
+        return GenStatus::Ok;
+    }
 
-        // Final message
-        std::ostringstream final_chunk;
-        final_chunk << "{\"model\":\"" << json_escape(model_name) << "\""
-                    << ",\"created_at\":\"" << created_at << "\"";
+    // Ollama-style metrics. total_duration = whole request lifetime (queue
+    // wait + load + prompt + eval); prompt tokens are NOT part of eval_*.
+    std::string metrics_json_(const GenStats& st, const RequestCtx& ctx, double load_ms) const {
+        double total_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - ctx.received_at).count();
+        std::ostringstream m;
+        m << ",\"done_reason\":\"" << st.done_reason << "\""
+          << ",\"total_duration\":" << duration_ns_str(total_ms / 1000.0)
+          << ",\"load_duration\":" << duration_ns_str(load_ms / 1000.0)
+          << ",\"prompt_eval_count\":" << st.prompt_tokens
+          << ",\"prompt_eval_duration\":" << duration_ns_str(st.prompt_ms / 1000.0)
+          << ",\"eval_count\":" << st.eval_count
+          << ",\"eval_duration\":" << duration_ns_str(st.eval_ms / 1000.0);
+        return m.str();
+    }
 
-        if (stream) {
-            final_chunk << ",\"message\":{\"role\":\"assistant\",\"content\":\"\"}";
-        } else {
-            final_chunk << ",\"message\":{\"role\":\"assistant\",\"content\":\""
-                        << json_escape(full_response) << "\"}";
+    // generate/chat completion: stream=true → NDJSON chunks + final record;
+    // stream=false → a single application/json object.
+    HttpResponse complete_(torch::io::GGUFModel* model, const std::string& model_name,
+                           const std::string& prompt_text, bool chat, bool stream,
+                           const GenOptions& opt, const RequestCtx& ctx,
+                           StreamWriter& writer, double load_ms) {
+        std::string created_at = iso8601_now();
+        try {
+            ensure_kv_capacity_(model, default_kv_capacity_(model));
+        } catch (const std::exception& e) {
+            std::cerr << "[Generate] ERROR: KV cache allocation failed: " << e.what() << std::endl;
+            return fail_(GenStatus::Failed, std::string("KV cache alloc failed: ") + e.what(), writer);
         }
 
-        final_chunk << ",\"done\":true"
-                    << ",\"total_duration\":" << duration_ns_str(total_ms / 1000.0)
-                    << ",\"load_duration\":0"
-                    << ",\"prompt_eval_count\":" << prompt_tokens
-                    << ",\"prompt_eval_duration\":" << duration_ns_str(prompt_eval_ms / 1000.0)
-                    << ",\"eval_count\":" << eval_count
-                    << ",\"eval_duration\":" << duration_ns_str(eval_ms / 1000.0)
-                    << "}\n";
-        writer.write(final_chunk.str());
-        writer.finish();
+        std::vector<int32_t> input_tokens = model->tokenizer.encode(prompt_text, true);
+        const std::string head = "{\"model\":\"" + json_escape(model_name) + "\"" +
+                                 ",\"created_at\":\"" + created_at + "\"";
+        auto content_json = [chat](const std::string& text) {
+            if (chat) return ",\"message\":{\"role\":\"assistant\",\"content\":\"" +
+                             json_escape(text) + "\"}";
+            return ",\"response\":\"" + json_escape(text) + "\"";
+        };
+        std::function<bool(const std::string&)> emit;
+        if (stream) {
+            emit = [&](const std::string& piece) {
+                return writer.write(head + content_json(piece) + ",\"done\":false}\n");
+            };
+        }
 
-        double tok_per_sec = (eval_ms > 0) ? (eval_count / (eval_ms / 1000.0)) : 0;
-        std::cout << "[Chat] " << eval_count << " tokens, "
+        GenStats st;
+        std::string err;
+        GenStatus s = run_generation_(model, input_tokens, opt, ctx, emit, st, err);
+        if (s != GenStatus::Ok) return fail_(s, err, writer);
+
+        std::string final_rec = head + content_json(stream ? std::string() : st.text) +
+                                ",\"done\":true" + metrics_json_(st, ctx, load_ms) + "}";
+        double tok_per_sec = (st.eval_ms > 0) ? (st.eval_count / (st.eval_ms / 1000.0)) : 0;
+        std::cout << (chat ? "[Chat] " : "[Generate] ") << st.eval_count << " tokens, "
                   << tok_per_sec << " tok/s" << std::endl;
+
+        if (stream) {
+            writer.write(final_rec + "\n");
+            writer.finish();
+            HttpResponse r;
+            r.set_ndjson_streaming();
+            return r;
+        }
+        HttpResponse r;
+        r.set_json(final_rec);
+        return r;
     }
 
     // ========================================================================
@@ -1526,16 +1509,20 @@ private:
     // ========================================================================
     // Tool-call loop (Item 11). Client передаёт `tools`, server делает
     // multi-step orchestration: parse <tool_call> в выводе, execute,
-    // append <tool_response>, повторить max 5 итераций.
+    // append <tool_response>, повторить max_tool_iter() итераций.
+    //
+    // A15: generation runs through the same bounded core as /api/chat
+    // (deadline incl. prefill and every iteration, cancellation, KV capacity
+    // check, no generated text dumped to the server log) instead of the
+    // blocking GGUFModel::generate() that ignored --timeout-ms and wrote past
+    // the KV cache on long tool transcripts.
     // ========================================================================
-    void handle_chat_with_tools(torch::io::GGUFModel* model,
-                                const std::string& model_name,
-                                const json::JsonValue& body,
-                                const std::string& base_prompt,
-                                int max_tokens, float temperature,
-                                int top_k, float top_p, float repeat_penalty,
-                                StreamWriter& writer,
-                                std::chrono::high_resolution_clock::time_point /*t_total_start*/) {
+    HttpResponse handle_chat_with_tools(torch::io::GGUFModel* model,
+                                        const std::string& model_name,
+                                        const std::string& base_prompt,
+                                        const GenOptions& opt, bool stream,
+                                        const RequestCtx& ctx, StreamWriter& writer,
+                                        double load_ms) {
         std::string created_at = iso8601_now();
 
         // Используем shared registry — built-ins + MCP tools уже зарегистрированы.
@@ -1578,30 +1565,40 @@ private:
         const int max_iters = max_tool_iter();
         std::string final_text;
         std::string tool_log;  // accumulated tool exchanges for client visibility
+        GenStats total;
+        total.done_reason = "stop";
 
         for (int it = 0; it < max_iters; ++it) {
-            // Reset KV cache between iterations
-            model->kv_cache.reset();
-            int64_t kv_dim = model->config.num_kv_heads * model->config.head_dim;
-            int64_t need_seq = (int64_t)prompt.size() / 2 + max_tokens + 256;
-            if (need_seq > model->config.context_length) need_seq = model->config.context_length;
-            if (!model->kv_cache.allocated || model->kv_cache.max_seq < need_seq) {
-                model->invalidate_graph();
-                model->kv_cache.allocate(model->config.num_layers, need_seq, kv_dim,
-                                         model->use_cuda_);
-            }
+            GenStatus cs = ctx.check(0);
+            if (cs != GenStatus::Ok) return fail_(cs, "", writer);
 
-            // Blocking generate. model->generate() raw-prompt path
-            // (НЕ применяет chat template — мы уже все формировали).
-            std::string response;
+            // KV: grow with the transcript (up to context_length); a prompt
+            // that does not fit is a clean 400, never an overflow.
+            std::vector<int32_t> toks = model->tokenizer.encode(prompt, true);
+            int64_t need = static_cast<int64_t>(toks.size()) +
+                           (opt.max_tokens > 0 ? opt.max_tokens : 256) + 1;
+            int64_t want = std::max<int64_t>(default_kv_capacity_(model), need);
+            if (model->config.context_length > 0)
+                want = std::min<int64_t>(want, model->config.context_length);
             try {
-                response = model->generate(prompt, max_tokens, temperature, top_k, top_p,
-                                           repeat_penalty);
+                ensure_kv_capacity_(model, want);
             } catch (const std::exception& e) {
-                final_text = std::string("[error: ") + e.what() + "]";
-                break;
+                return fail_(GenStatus::Failed, std::string("KV cache alloc failed: ") + e.what(),
+                             writer);
             }
 
+            GenStats st;
+            std::string err;
+            GenStatus s = run_generation_(model, toks, opt, ctx, nullptr, st, err);
+            if (s != GenStatus::Ok) return fail_(s, err, writer);
+            total.prompt_tokens += st.prompt_tokens;
+            total.prompt_ms += st.prompt_ms;
+            total.eval_count += st.eval_count;
+            total.eval_ms += st.eval_ms;
+            total.done_reason = st.done_reason;
+            std::cout << "[Tools] iter " << it << ": " << st.eval_count << " tokens" << std::endl;
+
+            const std::string& response = st.text;
             // Detect all <tool_call> blocks (parallel calls supported).
             auto calls = detect_all_tool_calls(response);
             if (calls.empty()) {
@@ -1623,8 +1620,16 @@ private:
                 break;
             }
 
+            cs = ctx.check(0);
+            if (cs != GenStatus::Ok) return fail_(cs, "", writer);
+
             // Parallel execute (max 4 in flight).
             auto results = parallel_execute(registry, calls, 4);
+
+            // Tool execution itself is bounded by each tool's own timeout; the
+            // request deadline is re-checked right after it.
+            cs = ctx.check(0);
+            if (cs != GenStatus::Ok) return fail_(cs, "", writer);
 
             // Текст до первого tool_call'а — это natural-language "комментарий"
             // модели; сохраняем как часть assistant turn.
@@ -1669,24 +1674,30 @@ private:
             prompt += tool_response_block;
         }
 
-        // Stream single-shot final response в Ollama-style chunks (один chunk).
+        // Single-shot final response (один объект; при stream=true — одна
+        // NDJSON-строка, как и раньше).
         std::string body_json = "{\"model\":\"" + json_escape(model_name) + "\""
             + ",\"created_at\":\"" + created_at + "\""
             + ",\"message\":{\"role\":\"assistant\",\"content\":\""
             + json_escape(final_text) + "\"}"
             + ",\"tool_log\":\"" + json_escape(tool_log) + "\""
-            + ",\"done\":true,\"done_reason\":\"stop\"}\n";
-        writer.write(body_json);
-        writer.finish();
+            + ",\"done\":true" + metrics_json_(total, ctx, load_ms) + "}";
+        if (stream) {
+            writer.write(body_json + "\n");
+            writer.finish();
+            HttpResponse r;
+            r.set_ndjson_streaming();
+            return r;
+        }
+        HttpResponse r;
+        r.set_json(body_json);
+        return r;
     }
 
-    std::string format_chat_messages(const json::JsonValue& messages, const std::string& model_name) {
-        // Determine architecture from loaded model or model name
-        std::string arch;
-        auto model = models_.get_loaded_model();
-        if (model) {
-            arch = model->config.architecture;
-        } else {
+    // `arch` — architecture of the model that will actually run the prompt.
+    std::string format_chat_messages(const json::JsonValue& messages, const std::string& model_name,
+                                     std::string arch = std::string()) {
+        if (arch.empty()) {
             // Guess from model name
             if (model_name.find("qwen") != std::string::npos) arch = "qwen3";
             else if (model_name.find("gemma") != std::string::npos) arch = "gemma3";
@@ -1744,21 +1755,17 @@ private:
     // Helpers
     // ========================================================================
 
-    bool ensure_model_loaded(const std::string& model_name) {
-        if (models_.loaded_model_name() == model_name && models_.get_loaded_model() != nullptr) {
-            return true;
-        }
-        return models_.load_model(model_name);
-    }
-
     ModelManager& models_;
-    std::mutex generate_mutex_;  // Serialize generation (one at a time)
-    int server_timeout_ms_;      // Per-request generation timeout (ms); 0 = none
+    std::timed_mutex generate_mutex_;  // Serialize generation (one at a time)
+    int server_timeout_ms_;            // Per-request timeout (ms); 0 = none
+    const std::atomic<bool>* stopping_ = nullptr;  // HttpServer shutdown flag
 
     // Shared tool registry — built-in tools + MCP-bridged tools (mcp__*).
-    // shared_ptr чтобы lifetime пережил детачнутую init-нить MCP.
     std::shared_ptr<ToolRegistry> shared_tool_registry_;
-    std::unique_ptr<MCPManager> mcp_manager_;
+    // shared_ptr: the detached MCP init thread co-owns the manager (and the
+    // manager co-owns the registry), so ApiHandlers can be destroyed while
+    // start_all() is still running.
+    std::shared_ptr<MCPManager> mcp_manager_;
 };
 
 }  // namespace promeserve
