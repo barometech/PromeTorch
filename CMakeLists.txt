@@ -1719,6 +1719,8 @@ if(PT_BUILD_TESTS)
     endif()
 
     # NM Card Mini Emulator Test (only when NMCard is enabled)
+    # torch_autograd: Tensor::add()/mul() inline GradMode (see aten_tests above);
+    # without it the link fails on Linux/E2K.
     if(PT_USE_NMCARD)
         add_executable(nmcard_tests
             test/cpp/test_nmcard.cpp
@@ -1726,6 +1728,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(nmcard_tests
             PRIVATE
             aten
+            torch_autograd
         )
         add_test(NAME nmcard_tests COMMAND nmcard_tests)
         set_tests_properties(nmcard_tests PROPERTIES LABELS nmcard-emulator)
@@ -1739,6 +1742,7 @@ if(PT_BUILD_TESTS)
         target_link_libraries(linq_tests
             PRIVATE
             aten
+            torch_autograd
         )
         add_test(NAME linq_tests COMMAND linq_tests)
         set_tests_properties(linq_tests PROPERTIES LABELS linq-emulator)
