@@ -5,10 +5,12 @@
 #include "aten/src/ATen/ATen.h"
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <utility>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -20,6 +22,19 @@ namespace transforms {
 
 using at::Tensor;
 using at::Scalar;
+
+namespace detail {
+// Runs `draw(engine)` under the default generator's lock. Random transforms
+// therefore follow at::manual_seed()/get_rng_state(); inside DataLoader workers
+// the default generator is the per-batch generator (see dataloader.h), so
+// augmentation does not depend on worker scheduling.
+template <class Draw>
+auto with_default_rng(Draw&& draw) {
+    auto& gen = at::Generator::getDefault();
+    std::lock_guard<std::mutex> lock(gen.mutex());
+    return draw(gen.engine());
+}
+} // namespace detail
 
 // ============================================================================
 // Transform - Base class for all transforms
@@ -134,10 +149,11 @@ public:
     explicit RandomHorizontalFlip(double p = 0.5) : p_(p) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
-        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        const double u = detail::with_default_rng([](auto& eng) {
+            return std::uniform_real_distribution<double>(0.0, 1.0)(eng);
+        });
 
-        if (dist(gen) < p_) {
+        if (u < p_) {
             // Flip along width dimension (last dim)
             // For CHW: flip dim 2
             // For HW: flip dim 1
@@ -182,10 +198,11 @@ public:
     explicit RandomVerticalFlip(double p = 0.5) : p_(p) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
-        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        const double u = detail::with_default_rng([](auto& eng) {
+            return std::uniform_real_distribution<double>(0.0, 1.0)(eng);
+        });
 
-        if (dist(gen) < p_) {
+        if (u < p_) {
             // Flip along height dimension (second-to-last dim)
             int64_t flip_dim = input.dim() - 2;
             if (flip_dim < 0) flip_dim = 0;
@@ -235,8 +252,6 @@ public:
         : height_(size), width_(size), padding_(padding) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
-
         Tensor padded = input;
 
         // Apply zero-padding if needed
@@ -266,8 +281,13 @@ public:
         std::uniform_int_distribution<int64_t> h_dist(0, h - height_);
         std::uniform_int_distribution<int64_t> w_dist(0, w - width_);
 
-        int64_t top = h_dist(gen);
-        int64_t left = w_dist(gen);
+        const auto corner = detail::with_default_rng([&](auto& eng) {
+            const int64_t t = h_dist(eng);  // draw order: top, then left
+            const int64_t l = w_dist(eng);
+            return std::make_pair(t, l);
+        });
+        int64_t top = corner.first;
+        int64_t left = corner.second;
 
         // Crop using narrow
         int64_t ndim = padded.dim();
@@ -415,22 +435,31 @@ public:
         , saturation_(saturation), hue_(hue) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
+        // Both factors are drawn up front (same order as before: brightness,
+        // then contrast) so the generator lock is not held during tensor math.
+        const auto factors = detail::with_default_rng([this](auto& eng) {
+            float b = 1.0f, c = 1.0f;
+            if (brightness_ > 0) {
+                b = std::uniform_real_distribution<float>(
+                    std::max(0.0f, 1.0f - brightness_), 1.0f + brightness_)(eng);
+            }
+            if (contrast_ > 0) {
+                c = std::uniform_real_distribution<float>(
+                    std::max(0.0f, 1.0f - contrast_), 1.0f + contrast_)(eng);
+            }
+            return std::make_pair(b, c);
+        });
         Tensor result = input.clone();
 
         // Brightness: multiply by random factor
         if (brightness_ > 0) {
-            std::uniform_real_distribution<float> dist(
-                std::max(0.0f, 1.0f - brightness_), 1.0f + brightness_);
-            float factor = dist(gen);
+            float factor = factors.first;
             result = result.mul(Scalar(factor));
         }
 
         // Contrast: blend with mean (grayscale)
         if (contrast_ > 0) {
-            std::uniform_real_distribution<float> dist(
-                std::max(0.0f, 1.0f - contrast_), 1.0f + contrast_);
-            float factor = dist(gen);
+            float factor = factors.second;
             double mean_val = result.mean().item().toDouble();
             // result = factor * result + (1 - factor) * mean
             result = result.mul(Scalar(factor)).add(
@@ -497,38 +526,46 @@ public:
         , ratio_min_(ratio_min), ratio_max_(ratio_max), value_(value) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
-        std::uniform_real_distribution<double> prob(0.0, 1.0);
-
-        if (prob(gen) >= p_) return input;
-
-        Tensor result = input.clone();
         int64_t ndim = input.dim();
         int64_t h = input.size(ndim - 2);
         int64_t w = input.size(ndim - 1);
         int64_t area = h * w;
 
-        std::uniform_real_distribution<double> scale_dist(scale_min_, scale_max_);
-        std::uniform_real_distribution<double> ratio_dist(std::log(ratio_min_), std::log(ratio_max_));
+        struct Box { bool apply; bool erase; int64_t top, left, eh, ew; };
+        // All random decisions under one lock, in the original draw order.
+        const Box box = detail::with_default_rng([&](auto& eng) {
+            Box b{false, false, 0, 0, 0, 0};
+            if (std::uniform_real_distribution<double>(0.0, 1.0)(eng) >= p_) return b;
+            b.apply = true;
+            std::uniform_real_distribution<double> scale_dist(scale_min_, scale_max_);
+            std::uniform_real_distribution<double> ratio_dist(std::log(ratio_min_), std::log(ratio_max_));
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                double target_area = scale_dist(eng) * area;
+                double aspect_ratio = std::exp(ratio_dist(eng));
 
-        for (int attempt = 0; attempt < 10; ++attempt) {
-            double target_area = scale_dist(gen) * area;
-            double aspect_ratio = std::exp(ratio_dist(gen));
+                int64_t eh = static_cast<int64_t>(std::round(std::sqrt(target_area * aspect_ratio)));
+                int64_t ew = static_cast<int64_t>(std::round(std::sqrt(target_area / aspect_ratio)));
 
-            int64_t eh = static_cast<int64_t>(std::round(std::sqrt(target_area * aspect_ratio)));
-            int64_t ew = static_cast<int64_t>(std::round(std::sqrt(target_area / aspect_ratio)));
-
-            if (eh < h && ew < w) {
-                std::uniform_int_distribution<int64_t> h_dist(0, h - eh);
-                std::uniform_int_distribution<int64_t> w_dist(0, w - ew);
-                int64_t top = h_dist(gen);
-                int64_t left = w_dist(gen);
-
-                // Fill rectangle with value
-                Tensor region = result.narrow(ndim - 2, top, eh).narrow(ndim - 1, left, ew);
-                region.fill_(Scalar(value_));
-                break;
+                if (eh < h && ew < w) {
+                    std::uniform_int_distribution<int64_t> h_dist(0, h - eh);
+                    std::uniform_int_distribution<int64_t> w_dist(0, w - ew);
+                    b.top = h_dist(eng);
+                    b.left = w_dist(eng);
+                    b.eh = eh;
+                    b.ew = ew;
+                    b.erase = true;
+                    break;
+                }
             }
+            return b;
+        });
+        if (!box.apply) return input;
+
+        Tensor result = input.clone();
+        if (box.erase) {
+            // Fill rectangle with value
+            Tensor region = result.narrow(ndim - 2, box.top, box.eh).narrow(ndim - 1, box.left, box.ew);
+            region.fill_(Scalar(value_));
         }
 
         return result;
@@ -548,9 +585,9 @@ public:
     explicit RandomRotation(double degrees) : degrees_(std::abs(degrees)) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
-        std::uniform_real_distribution<double> dist(-degrees_, degrees_);
-        double angle = dist(gen) * M_PI / 180.0;
+        double angle = detail::with_default_rng([this](auto& eng) {
+            return std::uniform_real_distribution<double>(-degrees_, degrees_)(eng);
+        }) * M_PI / 180.0;
 
         int64_t ndim = input.dim();
         int64_t h = input.size(ndim - 2);

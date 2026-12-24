@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <vector>
 
@@ -297,8 +298,6 @@ public:
         : height_(size), width_(size), padding_(padding) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
-
         Tensor padded = input;
         const int64_t ndim = input.dim();
         if (padding_ > 0) {
@@ -318,8 +317,15 @@ public:
 
         std::uniform_int_distribution<int64_t> hd(0, h - height_);
         std::uniform_int_distribution<int64_t> wd(0, w - width_);
-        const int64_t top = hd(gen);
-        const int64_t left = wd(gen);
+        int64_t top = 0, left = 0;
+        {
+            // default generator: at::manual_seed controls it (per-batch
+            // generator inside DataLoader workers)
+            auto& gen = at::Generator::getDefault();
+            std::lock_guard<std::mutex> lock(gen.mutex());
+            top = hd(gen.engine());
+            left = wd(gen.engine());
+        }
         return padded.narrow(ndim - 2, top, height_)
                      .narrow(ndim - 1, left, width_)
                      .contiguous();
@@ -338,9 +344,14 @@ public:
     explicit RandomHorizontalFlip(double p = 0.5) : p_(p) {}
 
     Tensor operator()(const Tensor& input) const override {
-        thread_local std::mt19937 gen(std::random_device{}());
         std::uniform_real_distribution<double> dist(0.0, 1.0);
-        if (dist(gen) >= p_) return input;
+        double u = 0.0;
+        {
+            auto& gen = at::Generator::getDefault();  // at::manual_seed controls it
+            std::lock_guard<std::mutex> lock(gen.mutex());
+            u = dist(gen.engine());
+        }
+        if (u >= p_) return input;
 
         const int64_t ndim = input.dim();
         const int64_t w = input.size(ndim - 1);

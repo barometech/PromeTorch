@@ -19,6 +19,20 @@
 namespace torch {
 namespace data {
 
+namespace detail {
+// Seed of the generator used while loading batch #seq of an epoch
+// (splitmix64 finaliser: well-mixed, cheap, identical on every platform).
+inline uint64_t batch_generator_seed(uint64_t epoch_seed, uint64_t seq) {
+    auto mix = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    };
+    return mix(epoch_seed ^ mix(seq));
+}
+} // namespace detail
+
 // ============================================================================
 // Batch - A batch of examples
 // ============================================================================
@@ -97,13 +111,22 @@ struct DefaultCollate {
 // ============================================================================
 
 struct DataLoaderOptions {
-    size_t batch_size = 1;
+    size_t batch_size = 1;       // must be > 0
     bool shuffle = false;
-    size_t num_workers = 0;      // 0 = main thread only (synchronous)
-    size_t prefetch_factor = 2;  // Per-worker queue capacity multiplier (only when num_workers>0)
+    // 0 = main thread only (synchronous). >0 = worker THREADS (not processes)
+    // sharing the dataset: dataset.get()/collate must be thread safe. Random
+    // draws made while loading batch k (at::rand*, torch::data transforms) use
+    // a per-batch generator seeded from (default generator at begin(), k), so
+    // they are reproducible under at::manual_seed whatever the scheduling.
+    size_t num_workers = 0;
+    size_t prefetch_factor = 2;  // Batches in flight per worker (only when num_workers>0; 0 is treated as 1)
     bool drop_last = false;      // Drop incomplete last batch
-    bool pin_memory = false;     // CPU noop; accepted for PyTorch API compat
-    std::optional<uint64_t> seed = std::nullopt;  // Random seed
+    // Accepted for PyTorch API compatibility only: no page-locked (pinned)
+    // allocation and no asynchronous host-to-device copy is performed.
+    bool pin_memory = false;
+    // Shuffle seed. Unset: each epoch's permutation is drawn from the default
+    // generator (at::manual_seed controls it, get_rng_state captures it).
+    std::optional<uint64_t> seed = std::nullopt;
 
     DataLoaderOptions& batch_size_(size_t value) { batch_size = value; return *this; }
     DataLoaderOptions& shuffle_(bool value) { shuffle = value; return *this; }
@@ -414,6 +437,10 @@ public:
                     if (stopping()) break;
                     Result r;
                     try {
+                        // Random draws for this batch come from its own
+                        // generator (see DataLoaderOptions::num_workers).
+                        at::Generator batch_gen(detail::batch_generator_seed(epoch_seed, task->seq));
+                        at::GeneratorGuard rng_guard(batch_gen);
                         std::vector<ExampleType> examples;
                         examples.reserve(task->indices.size());
                         for (size_t idx : task->indices) {
@@ -446,6 +473,7 @@ public:
         std::condition_variable cv_result;    // consumer waits for batch #consumed
         std::map<size_t, Result> results;     // finished, not yet consumed
         size_t capacity;
+        uint64_t epoch_seed = 0;              // drawn from the default generator in begin()
         size_t dispatched = 0;                // tasks handed to workers
         size_t consumed = 0;                  // next sequence number to deliver
         bool feeder_done = false;
@@ -592,6 +620,7 @@ public:
 
         auto ctx = std::make_shared<PrefetchContext>(num_workers * pf);
         PrefetchContext* c = ctx.get();
+        c->epoch_seed = at::Generator::getDefault().random_u64();
         DataLoader* self = this;
         // On a thread-creation failure `ctx` is destroyed here, which stops and
         // joins the threads started so far.

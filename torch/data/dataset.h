@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <functional>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -276,12 +277,14 @@ random_split(
     }
 
     if (shuffle && total > 1) {  // total == 0 used to start the loop at SIZE_MAX
-        // Simple Fisher-Yates shuffle
-        std::random_device rd;
-        std::mt19937 gen(rd());
+        // Fisher-Yates driven by the default generator: at::manual_seed() makes
+        // the split reproducible, so a resumed run re-creates the same train/val
+        // partition instead of leaking validation samples into training.
+        auto& gen = at::Generator::getDefault();
+        std::lock_guard<std::mutex> lock(gen.mutex());
         for (size_t i = total - 1; i > 0; --i) {
             std::uniform_int_distribution<size_t> dist(0, i);
-            std::swap(indices[i], indices[dist(gen)]);
+            std::swap(indices[i], indices[dist(gen.engine())]);
         }
     }
 

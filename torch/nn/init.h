@@ -1,7 +1,9 @@
 #pragma once
 
 #include "aten/src/ATen/ATen.h"
+#include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <random>
 
 namespace torch {
@@ -9,6 +11,20 @@ namespace nn {
 namespace init {
 
 using at::Tensor;
+
+// All initialisers draw from at::Generator::getDefault(), so at::manual_seed()
+// makes weight initialisation reproducible (see TensorFactory.h).
+namespace detail {
+// Uniform[a, b) floats from the default generator.
+inline void uniform_fill(float* data, int64_t n, double a, double b) {
+    auto& gen = at::Generator::getDefault();
+    std::lock_guard<std::mutex> lock(gen.mutex());
+    std::uniform_real_distribution<float> dist(static_cast<float>(a), static_cast<float>(b));
+    for (int64_t i = 0; i < n; ++i) {
+        data[i] = dist(gen.engine());
+    }
+}
+} // namespace detail
 
 // ============================================================================
 // Fan Calculation
@@ -65,16 +81,7 @@ inline Tensor& ones_(Tensor& tensor) {
 // ============================================================================
 
 inline Tensor& uniform_(Tensor& tensor, double a = 0.0, double b = 1.0) {
-    float* data = tensor.mutable_data_ptr<float>();
-    int64_t n = tensor.numel();
-
-    static std::mt19937 gen(std::random_device{}());
-    std::uniform_real_distribution<float> dist(static_cast<float>(a), static_cast<float>(b));
-
-    for (int64_t i = 0; i < n; ++i) {
-        data[i] = dist(gen);
-    }
-
+    detail::uniform_fill(tensor.mutable_data_ptr<float>(), tensor.numel(), a, b);
     return tensor;
 }
 
@@ -86,11 +93,12 @@ inline Tensor& normal_(Tensor& tensor, double mean = 0.0, double std = 1.0) {
     float* data = tensor.mutable_data_ptr<float>();
     int64_t n = tensor.numel();
 
-    static std::mt19937 gen(std::random_device{}());
+    auto& gen = at::Generator::getDefault();
+    std::lock_guard<std::mutex> lock(gen.mutex());
     std::normal_distribution<float> dist(static_cast<float>(mean), static_cast<float>(std));
 
     for (int64_t i = 0; i < n; ++i) {
-        data[i] = dist(gen);
+        data[i] = dist(gen.engine());
     }
 
     return tensor;
@@ -229,7 +237,8 @@ inline Tensor& sparse_(Tensor& tensor, double sparsity, double std = 0.01) {
 
     float* data = tensor.mutable_data_ptr<float>();
 
-    static std::mt19937 gen(std::random_device{}());
+    auto& gen = at::Generator::getDefault();
+    std::lock_guard<std::mutex> lock(gen.mutex());
 
     for (int64_t j = 0; j < cols; ++j) {
         // Randomly select indices to zero out
@@ -237,7 +246,7 @@ inline Tensor& sparse_(Tensor& tensor, double sparsity, double std = 0.01) {
         for (int64_t i = 0; i < rows; ++i) {
             indices[i] = i;
         }
-        std::shuffle(indices.begin(), indices.end(), gen);
+        std::shuffle(indices.begin(), indices.end(), gen.engine());
 
         for (int64_t i = 0; i < num_zeros; ++i) {
             data[indices[i] * cols + j] = 0.0f;

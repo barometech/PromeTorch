@@ -449,7 +449,6 @@ inline Tensor dropout(const Tensor& input, double p = 0.5, bool training = true,
         return at::zeros(input.sizes());
     }
 
-    static std::mt19937 gen(std::random_device{}());
     std::bernoulli_distribution dist(1.0 - p);
 
     Tensor output = inplace ? input : at::empty(input.sizes());
@@ -458,8 +457,11 @@ inline Tensor dropout(const Tensor& input, double p = 0.5, bool training = true,
     int64_t n = input.numel();
     float scale = static_cast<float>(1.0 / (1.0 - p));
 
+    // default generator: controlled by at::manual_seed / get_rng_state
+    auto& gen = at::Generator::getDefault();
+    std::lock_guard<std::mutex> rng_lock(gen.mutex());
     for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = dist(gen) ? in_data[i] * scale : 0.0f;
+        out_data[i] = dist(gen.engine()) ? in_data[i] * scale : 0.0f;
     }
 
     return output;
