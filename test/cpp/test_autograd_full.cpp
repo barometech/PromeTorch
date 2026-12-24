@@ -23,6 +23,7 @@
 #include "torch/utils/checkpoint.h"
 #include "torch/nn/modules/container.h"
 #include "torch/nn/modules/linear.h"
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <future>
@@ -1779,6 +1780,26 @@ TEST(AutogradCheckpoint, SequentialTrainsEveryParameter) {
         if (p->grad().defined()) with_grad++;
     }
     EXPECT_EQ(with_grad, total);
+}
+
+TEST(AutogradCheckpoint, ConcurrentCheckpointsFromThreads) {
+    // snapshot (forward) and replay (backward) of the global generator from
+    // several threads: values must be right, and under the tsan preset there
+    // must be no data race on the generator (checkpoint serializes its accesses)
+    std::atomic<int> bad{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 4; ++t) ts.emplace_back([&bad] {
+        for (int i = 0; i < 25; ++i) {
+            Tensor x = at::tensor(std::vector<float>{1, 2}).set_requires_grad(true);
+            auto fn = [](const Tensor& in) { return mul_autograd(in, in); };
+            Tensor y = torch::utils::checkpoint(std::function<Tensor(const Tensor&)>(fn), x);
+            tensor_backward(sum_autograd(y));
+            const float* gp = x.grad().data_ptr<float>();
+            if (gp[0] != 2.0f || gp[1] != 4.0f) bad++;
+        }
+    });
+    for (auto& th : ts) th.join();
+    EXPECT_EQ(bad.load(), 0);
 }
 
 TEST(AutogradCheckpoint, GradApiIsRefusedExplicitly) {

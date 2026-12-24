@@ -8,6 +8,7 @@
 #include "aten/src/ATen/core/TensorFactory.h"
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 
@@ -27,11 +28,31 @@ namespace detail {
 // a different forward than the one that produced the output (audit A03, E08).
 // NOTE: modules with a private std::mt19937 (torch::nn::Dropout*) are not
 // covered — their generator is invisible to checkpoint (see A08).
+//
+// The default generator is process-global and has no lock of its own (A08).
+// Checkpoint's snapshot (forward, any thread) and replay window (backward:
+// set state -> recompute -> restore) are serialized by this mutex, so one
+// thread's snapshot never reads a torn engine or another backward's replayed
+// state (TSan data race, audit A03). Recursive: nested checkpoints snapshot and
+// replay on the same thread. RNG calls outside checkpoint remain unsynchronized
+// (A08).
+inline std::recursive_mutex& rng_mutex() {
+    static std::recursive_mutex m;
+    return m;
+}
+
+inline std::mt19937_64 snapshot_default_rng() {
+    std::lock_guard<std::recursive_mutex> lock(rng_mutex());
+    return at::Generator::getDefault().engine();
+}
+
 struct RngReplayGuard {
+    std::unique_lock<std::recursive_mutex> lock;
     std::mt19937_64& engine;
     std::mt19937_64 resume_state;
     RngReplayGuard(const std::mt19937_64& replay_from)
-        : engine(at::Generator::getDefault().engine()),
+        : lock(rng_mutex()),
+          engine(at::Generator::getDefault().engine()),
           resume_state(at::Generator::getDefault().engine()) {
         engine = replay_from;
     }
@@ -119,7 +140,7 @@ inline Tensor checkpoint(
     std::function<Tensor(const Tensor&)> fn,
     const Tensor& input
 ) {
-    const std::mt19937_64 rng_state = at::Generator::getDefault().engine();
+    const std::mt19937_64 rng_state = detail::snapshot_default_rng();
 
     // Run forward WITHOUT recording the graph (saves memory)
     Tensor output;
@@ -219,7 +240,7 @@ inline Tensor checkpoint(
     std::function<Tensor(const std::vector<Tensor>&)> fn,
     const std::vector<Tensor>& inputs
 ) {
-    const std::mt19937_64 rng_state = at::Generator::getDefault().engine();
+    const std::mt19937_64 rng_state = detail::snapshot_default_rng();
 
     Tensor output;
     {
