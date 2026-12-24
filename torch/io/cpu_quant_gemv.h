@@ -463,11 +463,15 @@ inline void q4k_gemv_sse41_v(const void* weight_data, const float* x,
                     __m128i w0b_lo = _mm_and_si128(w0_b, mask_lo4);
                     __m128i w0b_hi = _mm_and_si128(_mm_srli_epi16(w0_b, 4), mask_lo4);
 
+                    // Low nibbles of qs[0..31] are sub-block `is` (x_lo = x0|x1),
+                    // high nibbles are sub-block `is+1` (x_hi = x2|x3). The old
+                    // pairing (w*a_hi with x1, w*b_lo with x2) mixed the two
+                    // sub-blocks and their scales.
                     __m128i s0a = _mm_add_epi32(
                         _mm_madd_epi16(_mm_maddubs_epi16(w0a_lo, x0), ones_16),
-                        _mm_madd_epi16(_mm_maddubs_epi16(w0a_hi, x1), ones_16));
+                        _mm_madd_epi16(_mm_maddubs_epi16(w0b_lo, x1), ones_16));
                     __m128i s0b = _mm_add_epi32(
-                        _mm_madd_epi16(_mm_maddubs_epi16(w0b_lo, x2), ones_16),
+                        _mm_madd_epi16(_mm_maddubs_epi16(w0a_hi, x2), ones_16),
                         _mm_madd_epi16(_mm_maddubs_epi16(w0b_hi, x3), ones_16));
 
                     // Bake d_r0 into the scale so acc0 can accumulate across super-blocks.
@@ -487,9 +491,9 @@ inline void q4k_gemv_sse41_v(const void* weight_data, const float* x,
 
                     __m128i s1a = _mm_add_epi32(
                         _mm_madd_epi16(_mm_maddubs_epi16(w1a_lo, x0), ones_16),
-                        _mm_madd_epi16(_mm_maddubs_epi16(w1a_hi, x1), ones_16));
+                        _mm_madd_epi16(_mm_maddubs_epi16(w1b_lo, x1), ones_16));
                     __m128i s1b = _mm_add_epi32(
-                        _mm_madd_epi16(_mm_maddubs_epi16(w1b_lo, x2), ones_16),
+                        _mm_madd_epi16(_mm_maddubs_epi16(w1a_hi, x2), ones_16),
                         _mm_madd_epi16(_mm_maddubs_epi16(w1b_hi, x3), ones_16));
 
                     __m128 scale1_a = _mm_set1_ps(d_r1 * sc_a1 * dx_lo);
@@ -720,8 +724,16 @@ inline void q4k_gemv_scalar(const void* weight_data, const float* x,
     // hot loop. Pre-converting moves those ops into a tight pre-loop the
     // compiler can pipeline cheaply, leaving the hot loop on clean fp32 +
     // 4-bit unpack + scalar FMA — what LCC's SWP scheduler is best at.
-    // Max K = 256 * 80 = 20480 covers any GGUF tensor we'd hit.
-    float dpair_buf[80 * 2];
+    // Stack buffer covers K <= 256 * 80 = 20480; larger K (ffn_down of
+    // 24B+ models: 21504..32768) gets a per-chunk heap buffer instead of
+    // overflowing the stack array.
+    float dpair_stack[80 * 2];
+    std::unique_ptr<float[]> dpair_heap;
+    float* dpair_buf = dpair_stack;
+    if (blocks_per_row > 80) {
+        dpair_heap.reset(new float[blocks_per_row * 2]);
+        dpair_buf = dpair_heap.get();
+    }
     for (int64_t n = start; n < end; ++n) {
         const uint8_t* row_data = raw + n * row_stride_bytes;
         float dot = 0.0f;
@@ -1416,8 +1428,14 @@ inline void q4k_gemv_k_slice_scalar(const void* sliced_weight, const float* x_lo
 
     c10::get_thread_pool().parallel_for(0, N, [&](int64_t start, int64_t end) {
     // Per-row pre-converted (d, dmin) fp32 buffer — see q4k_gemv_scalar
-    // comment for rationale. local_blocks max ≤ inter_max/256 ≈ 80 for qwen3.
-    float dpair_buf[80 * 2];
+    // comment for rationale (stack for <= 80 blocks, heap above).
+    float dpair_stack[80 * 2];
+    std::unique_ptr<float[]> dpair_heap;
+    float* dpair_buf = dpair_stack;
+    if (local_blocks > 80) {
+        dpair_heap.reset(new float[local_blocks * 2]);
+        dpair_buf = dpair_heap.get();
+    }
     for (int64_t n = start; n < end; ++n) {
         const uint8_t* row_data = raw + n * local_row_stride_bytes;
         float dot = 0.0f;
@@ -1763,6 +1781,56 @@ inline void qf16_gemv_avx2(const void* weight_data, const float* x, float* y,
 #endif
 
 // ============================================================================
+// Q4_0 (GGML_TYPE_Q4_0, type 2) GEMV — 32 elements per 18-byte block:
+//   fp16 d + qs[16]; element j = d*((qs[j] & 0xF) - 8), j+16 = d*((qs[j] >> 4) - 8).
+// load_quantized_to_cpu() accepts Q4_0 tensors (valid=true) and the decode
+// loop calls cpu_quant_gemv() directly, so the dispatcher must compute them.
+// ============================================================================
+inline void q4_0_gemv_scalar(const void* weight_data, const float* x, float* y,
+                             int64_t K, int64_t N, int64_t row_stride_bytes) {
+    const uint8_t* base = static_cast<const uint8_t*>(weight_data);
+    const int64_t blocks_per_row = K / 32;
+    c10::get_thread_pool().parallel_for(0, N, [&](int64_t start, int64_t end) {
+        for (int64_t n = start; n < end; ++n) {
+            const uint8_t* rp = base + n * row_stride_bytes;
+            float acc = 0.0f;
+            for (int64_t b = 0; b < blocks_per_row; ++b) {
+                const uint8_t* blk = rp + b * 18;
+                uint16_t d_bits;
+                std::memcpy(&d_bits, blk, 2);
+                const float d = gguf::fp16_to_fp32(d_bits);
+                const uint8_t* qs = blk + 2;
+                const float* xp = x + b * 32;
+                float s = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    s += static_cast<float>((qs[j] & 0x0F) - 8) * xp[j];
+                    s += static_cast<float>((qs[j] >> 4) - 8) * xp[j + 16];
+                }
+                acc += d * s;
+            }
+            y[n] = acc;
+        }
+    }, 1);
+}
+
+// F32 (GGML_TYPE_F32, type 0) GEMV — raw fp32 rows (PT8 maps F32 tensors to
+// quant_type 0 with valid=true). row_stride_bytes == 0 means dense (K*4).
+inline void qf32_gemv_scalar(const void* weight_data, const float* x, float* y,
+                             int64_t K, int64_t N, int64_t row_stride_bytes) {
+    const uint8_t* base = static_cast<const uint8_t*>(weight_data);
+    const int64_t rs = row_stride_bytes > 0 ? row_stride_bytes
+                                            : K * static_cast<int64_t>(sizeof(float));
+    c10::get_thread_pool().parallel_for(0, N, [&](int64_t start, int64_t end) {
+        for (int64_t n = start; n < end; ++n) {
+            const float* w = reinterpret_cast<const float*>(base + n * rs);
+            float acc = 0.0f;
+            for (int64_t k = 0; k < K; ++k) acc += w[k] * x[k];
+            y[n] = acc;
+        }
+    }, 1);
+}
+
+// ============================================================================
 // Dispatch function: auto-selects AVX2 or scalar based on quant type
 // ============================================================================
 
@@ -1825,9 +1893,22 @@ inline void cpu_quant_gemv(uint32_t quant_type,
             qf16_gemv_scalar(weight_data, x, y, K, N, row_stride_bytes);
 #endif
             break;
-        default:
-            // Unsupported quant type — caller should fall back to dequant+sgemv
+        case 2: // GGML_TYPE_Q4_0 (accepted by load_quantized_to_cpu)
+            q4_0_gemv_scalar(weight_data, x, y, K, N, row_stride_bytes);
             break;
+        case 0: // GGML_TYPE_F32 (PT8 raw fp32 tensors)
+            qf32_gemv_scalar(weight_data, x, y, K, N, row_stride_bytes);
+            break;
+        default:
+            // Previously a silent no-op: y kept stale/uninitialised values and the
+            // decode loop (which calls this directly for every valid weight) produced
+            // garbage. Refuse explicitly instead.
+            throw std::runtime_error(
+                "cpu_quant_gemv: unsupported quant type " + std::to_string(quant_type) +
+                " (" + std::string(quant_type < 0x100
+                    ? gguf::ggml_type_name(static_cast<gguf::GGMLType>(quant_type))
+                    : "PT8 native layout") +
+                ") — no CPU GEMV kernel; use a dense/dequantized path");
     }
 }
 
@@ -2167,7 +2248,14 @@ inline void q4k_gemv_batched_scalar(const void* weight_data,
         // SWP pattern. Pre-converting in a tight pre-loop gives the hot loop
         // a clean (fp32 read + 4-bit unpack + scalar FMA) shape that LCC's
         // pipeline scheduler can pack tightly into VLIW bundles.
-        float dpair_buf[80 * 2];
+        // Stack buffer for <= 80 super-blocks (K <= 20480), heap above.
+        float dpair_stack[80 * 2];
+        std::unique_ptr<float[]> dpair_heap;
+        float* dpair_buf = dpair_stack;
+        if (blocks_per_row > 80) {
+            dpair_heap.reset(new float[blocks_per_row * 2]);
+            dpair_buf = dpair_heap.get();
+        }
         for (int64_t n = start; n < end; ++n) {
             const uint8_t* row = raw + n * row_stride_bytes;
             // Pre-loop: fp16 -> fp32 once for all super-blocks of this row.
@@ -2204,9 +2292,13 @@ inline void q4k_gemv_batched_scalar(const void* weight_data,
                         int64_t is = j / 32;
                         uint8_t sc_j, m_j;
                         gguf::get_scale_min_k4(is, sc, &sc_j, &m_j);
+                        // Q4_K: sub-blocks (2p, 2p+1) share qs[32p .. 32p+31];
+                        // even sub-block = low nibbles, odd = high nibbles
+                        // (not two consecutive elements per byte).
+                        const uint8_t* qsp = qs + (j / 64) * 32;
+                        const int hi_shift = (is & 1) ? 4 : 0;
                         for (int l = 0; l < 32; ++l) {
-                            uint8_t raw_w = qs[(j / 2 + l / 2)];
-                            uint8_t q4 = (l & 1) ? (raw_w >> 4) : (raw_w & 0x0F);
+                            uint8_t q4 = (qsp[l] >> hi_shift) & 0x0F;
                             dot += (d * sc_j * (float)q4 - dmin * m_j)
                                  * x[k * H + base_k + j + l];
                         }

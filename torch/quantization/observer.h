@@ -107,6 +107,9 @@ public:
         const float* data = inp.data_ptr<float>();
         int64_t n = inp.numel();
 
+        const float old_min = min_val_, old_max = max_val_;
+        const bool had_hist = initialized_ && old_max > old_min;
+
         // Update min/max
         for (int64_t i = 0; i < n; ++i) {
             if (data[i] < min_val_) min_val_ = data[i];
@@ -120,6 +123,24 @@ public:
 
         // Build histogram
         double bin_width = (static_cast<double>(max_val_) - min_val_) / bins_;
+
+        // Counts collected on an earlier, narrower range must be re-binned onto
+        // the new [min_val_, max_val_] grid (by old bin centre). Previously they
+        // were silently re-interpreted with the new bin width, so the qparams
+        // depended on how the calibration data was split into batches.
+        if (had_hist && (min_val_ < old_min || max_val_ > old_max)) {
+            std::vector<int64_t> rebinned(bins_, 0);
+            const double old_w = (static_cast<double>(old_max) - old_min) / bins_;
+            for (int64_t b = 0; b < bins_; ++b) {
+                if (histogram_[b] == 0) continue;
+                const double centre = old_min + (static_cast<double>(b) + 0.5) * old_w;
+                int64_t nb = static_cast<int64_t>((centre - min_val_) / bin_width);
+                nb = std::max((int64_t)0, std::min(bins_ - 1, nb));
+                rebinned[nb] += histogram_[b];
+            }
+            histogram_.swap(rebinned);
+        }
+
         for (int64_t i = 0; i < n; ++i) {
             int64_t bin = static_cast<int64_t>((data[i] - min_val_) / bin_width);
             bin = std::max((int64_t)0, std::min(bins_ - 1, bin));
@@ -208,6 +229,11 @@ public:
         if (!initialized_) {
             min_vals_.assign(num_channels, std::numeric_limits<float>::max());
             max_vals_.assign(num_channels, std::numeric_limits<float>::lowest());
+        } else {
+            // The statistics vectors were sized by the first observation; a
+            // different channel count indexed past them (heap overflow).
+            PT_CHECK_MSG(static_cast<int64_t>(min_vals_.size()) == num_channels,
+                         "PerChannelMinMaxObserver: channel count changed between observations");
         }
 
         const float* data = inp.data_ptr<float>();

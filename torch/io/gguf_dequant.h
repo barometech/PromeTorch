@@ -526,18 +526,24 @@ inline void dequantize_q2_k(const void* src, float* dst, int64_t n) {
 
         float* y = dst + i * QK_K;
 
-        int qi = 0;
-        for (int j = 0; j < QK_K; j += 16) {
-            int is = j / 16;
-            float dl = d * (scales_raw[is] & 0xF);
-            float ml = dmin * (scales_raw[is] >> 4);
-            for (int l = 0; l < 16; ++l) {
-                int shift = (l % 4) * 2;
-                int byte_idx = qi + l / 4;
-                uint8_t q = (qs[byte_idx] >> shift) & 3;
-                y[j + l] = dl * q - ml;
+        // GGML dequantize_row_q2_K: each 128-element half uses 32 qs bytes; byte l
+        // of the half holds elements l, l+32, l+64, l+96 as bit pairs (shift
+        // 0/2/4/6). The previous code assumed 4 consecutive elements per byte,
+        // which misplaced 3/4 of the weights of every Q2_K tensor.
+        const uint8_t* q = qs;
+        int is = 0;
+        for (int nn = 0; nn < QK_K; nn += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = scales_raw[is++];
+                float dl = d * (sc & 0xF), ml = dmin * (sc >> 4);
+                for (int l = 0; l < 16; ++l) *y++ = dl * ((q[l] >> shift) & 3) - ml;
+                sc = scales_raw[is++];
+                dl = d * (sc & 0xF); ml = dmin * (sc >> 4);
+                for (int l = 0; l < 16; ++l) *y++ = dl * ((q[l + 16] >> shift) & 3) - ml;
+                shift += 2;
             }
-            qi += 4;
+            q += 32;
         }
     }
 }
@@ -604,9 +610,12 @@ inline void dequantize_q3_k(const void* src, float* dst, int64_t n) {
                                  - ((hm[l + 16] & m) ? 0 : 4));
                 }
                 shift += 2;
+                // hmask bit b of hmask[l] belongs to element 32*b + l: the mask
+                // advances once per 32-element group (as in GGML), not once per
+                // 128-element half — otherwise hmask bits 2..7 are never read.
+                m <<= 1;
             }
             q += 32;
-            m <<= 1;
         }
     }
 }
