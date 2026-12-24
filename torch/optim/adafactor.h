@@ -109,13 +109,16 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "Adafactor");
+                auto* known_state = get_state<AdafactorParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Adafactor");
+                detail::check_grad(*param, grad, "Adafactor");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
                 const auto state_opts = at::TensorOptions().dtype(param->data().dtype());
 
-                auto* state = get_or_create_state<AdafactorParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdafactorParamState>(param);
                 state->step++;
                 int64_t t = state->step;
 
@@ -131,24 +134,30 @@ public:
                         state->exp_avg_sq_row = at::zeros(row_shape, state_opts);
                         state->exp_avg_sq_col = at::zeros(col_shape, state_opts);
                     }
-                    PT_CHECK_MSG(state->exp_avg_sq_col.defined() &&
-                                     state->exp_avg_sq_row.sizes() == c10::IntArrayRef(row_shape) &&
-                                     state->exp_avg_sq_col.sizes() == c10::IntArrayRef(col_shape) &&
-                                     state->exp_avg_sq_row.dtype() == param->data().dtype() &&
-                                     state->exp_avg_sq_col.dtype() == param->data().dtype(),
+                    PT_CHECK_MSG(validated ||
+                                     (state->exp_avg_sq_col.defined() &&
+                                      state->exp_avg_sq_row.sizes() == c10::IntArrayRef(row_shape) &&
+                                      state->exp_avg_sq_col.sizes() == c10::IntArrayRef(col_shape) &&
+                                      state->exp_avg_sq_row.dtype() == param->data().dtype() &&
+                                      state->exp_avg_sq_col.dtype() == param->data().dtype()),
                                  "Adafactor: factored second-moment state does not match its parameter; "
                                  "was it loaded from a different model?");
                 } else {
                     if (!state->exp_avg_sq.defined()) {
                         state->exp_avg_sq = detail::zeros_state(*param);
                     }
-                    detail::check_state_buffer(state->exp_avg_sq, *param, "Adafactor", "exp_avg_sq");
+                    if (!validated) {
+                        detail::check_state_buffer(state->exp_avg_sq, *param, "Adafactor", "exp_avg_sq");
+                    }
                 }
                 if (beta1 > 0.0 && !state->exp_avg.defined()) {
                     state->exp_avg = detail::zeros_state(*param);
                 }
-                if (beta1 > 0.0) {
-                    detail::check_state_buffer(state->exp_avg, *param, "Adafactor", "exp_avg");
+                if (!validated) {
+                    if (state->exp_avg.defined()) {
+                        detail::check_state_buffer(state->exp_avg, *param, "Adafactor", "exp_avg");
+                    }
+                    state->validated_for.capture(*param);
                 }
 
                 // Parameter RMS for scale_parameter / lr_t

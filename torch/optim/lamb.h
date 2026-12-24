@@ -88,20 +88,26 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "LAMB");
+                auto* known_state = get_state<LAMBParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "LAMB");
+                detail::check_grad(*param, grad, "LAMB");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<LAMBParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<LAMBParamState>(param);
                 state->step++;
 
                 if (!state->exp_avg.defined()) {
                     state->exp_avg = detail::zeros_state(*param);
                     state->exp_avg_sq = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->exp_avg, *param, "LAMB", "exp_avg");
-                detail::check_state_buffer(state->exp_avg_sq, *param, "LAMB", "exp_avg_sq");
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "LAMB", "exp_avg");
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "LAMB", "exp_avg_sq");
+                    state->validated_for.capture(*param);
+                }
 
                 int64_t t = state->step;
 

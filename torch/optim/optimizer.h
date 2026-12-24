@@ -114,22 +114,106 @@ struct ParamGroup {
 // reinterpreting other dtypes as float or indexing past a smaller buffer.
 namespace detail {
 
-// dtype / shape / device of the parameter and its gradient.
+// dtype / device of the parameter.
 //   supports_double: the update runs through dtype-dispatched tensor ops;
 //   supports_cuda:   the optimizer has a CUDA code path.
-inline void check_param_grad(const Parameter& p, const Tensor& grad, const char* opt,
-                             bool supports_double = true, bool supports_cuda = false) {
+inline void check_param(const Parameter& p, const char* opt, bool supports_double = true,
+                        bool supports_cuda = false) {
     const c10::ScalarType dt = p.data().dtype();
     PT_CHECK_MSG(dt == c10::ScalarType::Float || (supports_double && dt == c10::ScalarType::Double),
                  opt, ": unsupported parameter dtype ", c10::toString(dt),
                  supports_double ? " (supported: Float, Double)" : " (supported: Float)");
-    PT_CHECK_MSG(grad.dtype() == dt, opt, ": gradient dtype ", c10::toString(grad.dtype()),
-                 " does not match parameter dtype ", c10::toString(dt));
-    PT_CHECK_MSG(grad.sizes() == p.data().sizes(), opt,
-                 ": gradient shape does not match parameter shape");
     PT_CHECK_MSG(supports_cuda || !p.data().is_cuda(), opt,
                  ": CUDA parameters are not supported by this optimizer");
 }
+
+// dtype / shape of this step's gradient (a new tensor after every backward, so it is
+// checked on every step). Fields stored in the TensorImpl itself are compared first;
+// the size values are read only for tensors with more than one dimension (a 0-/1-D
+// tensor's sizes are determined by its numel).
+inline void check_grad(const Parameter& p, const Tensor& grad, const char* opt) {
+    const c10::TensorImpl* g = grad.unsafeGetTensorImpl();
+    const c10::TensorImpl* w = p.data().unsafeGetTensorImpl();
+    if (g->dtype() == w->dtype() && g->numel() == w->numel()) {
+        const c10::IntArrayRef gs = g->sizes();
+        const c10::IntArrayRef ws = w->sizes();
+        if (gs.size() == ws.size() && (gs.size() <= 1 || gs.equals(ws))) return;
+    }
+    PT_CHECK_MSG(g->dtype() == w->dtype(), opt, ": gradient dtype ", c10::toString(g->dtype()),
+                 " does not match parameter dtype ", c10::toString(w->dtype()));
+    PT_CHECK_MSG(false, opt, ": gradient shape does not match parameter shape");
+}
+
+// Both (optimizers without per-parameter state, e.g. LBFGS).
+inline void check_param_grad(const Parameter& p, const Tensor& grad, const char* opt,
+                             bool supports_double = true, bool supports_cuda = false) {
+    check_param(p, opt, supports_double, supports_cuda);
+    check_grad(p, grad, opt);
+}
+
+// Layout of the parameter an optimizer state was last validated against: identity
+// of the parameter tensor, dtype, device, sizes and strides. The parameter and
+// state-buffer checks (check_param / check_state_buffer) run only when the
+// parameter no longer matches it — first step, parameter tensor replaced or
+// resized, state loaded from a checkpoint (load_state_dict() resets it); on every
+// other step the optimizers compare this signature and check the gradient.
+// `fused` caches "contiguous float32 CPU parameter" (fused kernel eligibility).
+struct ParamSignature {
+    const c10::TensorImpl* impl = nullptr;
+    int64_t numel = -1;
+    c10::ScalarType dtype = c10::ScalarType::Undefined;
+    c10::DeviceType device_type = c10::DeviceType::CPU;
+    int device_index = -1;
+    bool contiguous = false;
+    bool fused = false;
+    std::vector<int64_t> sizes;
+    std::vector<int64_t> strides;
+
+    // Fields stored in the TensorImpl itself are compared first. The size values are
+    // read only for tensors with more than one dimension (0-/1-D: sizes follow from
+    // numel), the stride values only for non-contiguous tensors (contiguous: strides
+    // follow from the sizes).
+    bool matches(const Parameter& p) const {
+        const c10::TensorImpl* t = p.data().unsafeGetTensorImpl();
+        if (impl == nullptr || t != impl || t->numel() != numel || t->dtype() != dtype ||
+            t->is_contiguous() != contiguous) {
+            return false;
+        }
+        const c10::Device d = t->device();
+        if (d.type() != device_type || static_cast<int>(d.index()) != device_index) return false;
+        const c10::IntArrayRef s = t->sizes();
+        if (s.size() != sizes.size()) return false;
+        if (s.size() > 1) {
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                if (s[i] != sizes[i]) return false;
+            }
+        }
+        if (contiguous) return true;
+        const c10::IntArrayRef st = t->strides();
+        for (size_t i = 0; i < strides.size(); ++i) {
+            if (st[i] != strides[i]) return false;
+        }
+        return true;
+    }
+
+    void capture(const Parameter& p) {
+        const c10::TensorImpl* t = p.data().unsafeGetTensorImpl();
+        const c10::Device d = t->device();
+        const c10::IntArrayRef s = t->sizes();
+        const c10::IntArrayRef st = t->strides();
+        impl = t;
+        numel = t->numel();
+        dtype = t->dtype();
+        device_type = d.type();
+        device_index = static_cast<int>(d.index());
+        contiguous = t->is_contiguous();
+        sizes.assign(s.data(), s.data() + s.size());
+        strides.assign(st.data(), st.data() + st.size());
+        fused = dtype == c10::ScalarType::Float && device_type == c10::DeviceType::CPU && contiguous;
+    }
+
+    void reset() { impl = nullptr; }
+};
 
 // Zero-initialized state buffer with the parameter's shape and dtype (CPU;
 // CUDA-capable optimizers move it with at::to_cuda as before).
@@ -209,7 +293,18 @@ struct OptimizerParamState {
 
     // Restore state from a map of named tensors.
     virtual void load(const std::unordered_map<std::string, Tensor>& /*m*/) {}
+
+    // Parameter layout this state was last validated against (not serialized; see
+    // detail::ParamSignature). Optimizer::load_state_dict() resets it.
+    detail::ParamSignature validated_for;
 };
+
+namespace detail {
+// True when the state exists and was validated for the parameter's current layout.
+inline bool validated(const OptimizerParamState* state, const Parameter& p) {
+    return state != nullptr && state->validated_for.matches(p);
+}
+}  // namespace detail
 
 // ============================================================================
 // OptimizerStateDict — serializable optimizer checkpoint
@@ -433,6 +528,7 @@ public:
             auto it = state_.find(param);
             if (it != state_.end() && it->second) {
                 it->second->load(state_map);
+                it->second->validated_for.reset();  // loaded buffers are checked on the next step
             } else {
                 // Create new state via virtual factory
                 auto new_state = create_param_state();

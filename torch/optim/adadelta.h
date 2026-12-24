@@ -79,12 +79,15 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "Adadelta");
+                auto* known_state = get_state<AdadeltaParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Adadelta");
+                detail::check_grad(*param, grad, "Adadelta");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<AdadeltaParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdadeltaParamState>(param);
                 state->step++;
 
                 // Initialize state (parameter dtype)
@@ -92,8 +95,11 @@ public:
                     state->square_avg = detail::zeros_state(*param);
                     state->acc_delta = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->square_avg, *param, "Adadelta", "square_avg");
-                detail::check_state_buffer(state->acc_delta, *param, "Adadelta", "acc_delta");
+                if (!validated) {
+                    detail::check_state_buffer(state->square_avg, *param, "Adadelta", "square_avg");
+                    detail::check_state_buffer(state->acc_delta, *param, "Adadelta", "acc_delta");
+                    state->validated_for.capture(*param);
+                }
 
                 // Weight decay
                 if (wd != 0.0) {

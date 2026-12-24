@@ -75,12 +75,15 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "Adagrad");
+                auto* known_state = get_state<AdagradParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Adagrad");
+                detail::check_grad(*param, grad, "Adagrad");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<AdagradParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdagradParamState>(param);
                 state->step++;
 
                 // Initialize accumulator (parameter dtype)
@@ -88,7 +91,10 @@ public:
                     state->sum = at::full(param->sizes(), at::Scalar(options_.initial_accumulator_value),
                                           at::TensorOptions().dtype(param->data().dtype()));
                 }
-                detail::check_state_buffer(state->sum, *param, "Adagrad", "sum");
+                if (!validated) {
+                    detail::check_state_buffer(state->sum, *param, "Adagrad", "sum");
+                    state->validated_for.capture(*param);
+                }
 
                 // Weight decay (L2 regularization added to gradient)
                 if (wd != 0.0) {

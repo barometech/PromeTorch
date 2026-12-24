@@ -93,8 +93,14 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "SGD", /*supports_double=*/true,
-                                         /*supports_cuda=*/true);
+                // Parameter / state checks run only when the parameter's layout changed
+                // (detail::ParamSignature); this step's gradient is checked every step.
+                auto* st = get_state<SGDParamState>(param);
+                const bool validated = detail::validated(st, *param);
+                if (!validated) {
+                    detail::check_param(*param, "SGD", /*supports_double=*/true, /*supports_cuda=*/true);
+                }
+                detail::check_grad(*param, grad, "SGD");
                 const bool is_cuda = param->data().is_cuda();
 
                 // The first momentum step of a parameter initializes the buffer
@@ -104,11 +110,11 @@ public:
                 // so that first step goes through the per-parameter path below.
                 bool first_momentum_step = false;
                 if (momentum != 0.0) {
-                    auto* st = get_state<SGDParamState>(param);
                     first_momentum_step = (st == nullptr) || !st->momentum_buffer.defined();
                     // A (possibly loaded) buffer must match its parameter before use.
-                    if (!first_momentum_step && !is_cuda) {
+                    if (!first_momentum_step && !is_cuda && !validated) {
                         detail::check_state_buffer(st->momentum_buffer, *param, "SGD", "momentum_buffer");
+                        st->validated_for.capture(*param);
                     }
                 }
 
@@ -158,8 +164,7 @@ public:
 
                 if (momentum != 0.0) {
                     // The buffer exists: the first step was taken by the path above.
-                    auto* state = get_state<SGDParamState>(param);
-                    pack.momentum_buf = state->momentum_buffer.mutable_data_ptr<float>();
+                    pack.momentum_buf = st->momentum_buffer.mutable_data_ptr<float>();
                 } else {
                     pack.momentum_buf = nullptr;
                 }

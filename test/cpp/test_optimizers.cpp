@@ -1952,4 +1952,39 @@ TEST(OptimizersA06, StepCountSavedExactly) {
     EXPECT_EQ(with_step, 12);
     std::remove(path.c_str());
 }
-
+// Parameter / state validation is cached per parameter (dtype, device, sizes, strides and
+// identity of the parameter tensor): it must be redone after load_state_dict and when the
+// parameter tensor changes, also after steps have been taken with a valid state.
+TEST(OptimizersA06, ValidationRedoneAfterLoadOrParameterChange) {
+    for (auto& nf : a06::param_factories()) {
+        {   // state of a 4-element parameter loaded into an 8-element one after two steps
+            nn::Parameter p(a06::make_vec(a06::det_vals(8, 81)));
+            auto opt = nf.second({&p});
+            for (int s = 0; s < 2; ++s) {
+                p.set_grad(a06::make_vec(a06::det_vals(8, 82 + static_cast<uint32_t>(s))));
+                opt->step();
+            }
+            nn::Parameter small(a06::make_vec(a06::det_vals(4, 83)));
+            auto other = nf.second({&small});
+            small.set_grad(a06::make_vec(a06::det_vals(4, 84)));
+            other->step();
+            OptimizerStateDict sd = other->state_dict();
+            if (sd.param_states.count("0") == 0) continue;   // no per-parameter buffers (e.g. plain SGD)
+            opt->load_state_dict(sd);
+            p.set_grad(a06::make_vec(a06::det_vals(8, 85)));
+            EXPECT_THROW(opt->step(), std::exception) << nf.first << ": mismatched state loaded after steps";
+        }
+        {   // the parameter tensor is replaced by one of another shape after two steps
+            nn::Parameter p(a06::make_vec(a06::det_vals(8, 86)));
+            auto opt = nf.second({&p});
+            for (int s = 0; s < 2; ++s) {
+                p.set_grad(a06::make_vec(a06::det_vals(8, 87 + static_cast<uint32_t>(s))));
+                opt->step();
+            }
+            if (opt->state_dict().param_states.count("0") == 0) continue;
+            p.set_data(a06::make_vec(a06::det_vals(16, 89)));
+            p.set_grad(a06::make_vec(a06::det_vals(16, 90)));
+            EXPECT_THROW(opt->step(), std::exception) << nf.first << ": parameter replaced by another shape";
+        }
+    }
+}

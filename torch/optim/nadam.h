@@ -91,12 +91,15 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "NAdam");
+                auto* known_state = get_state<NAdamParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "NAdam");
+                detail::check_grad(*param, grad, "NAdam");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<NAdamParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<NAdamParamState>(param);
                 state->step++;
 
                 // Initialize moments (parameter dtype)
@@ -104,8 +107,11 @@ public:
                     state->exp_avg = detail::zeros_state(*param);
                     state->exp_avg_sq = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->exp_avg, *param, "NAdam", "exp_avg");
-                detail::check_state_buffer(state->exp_avg_sq, *param, "NAdam", "exp_avg_sq");
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "NAdam", "exp_avg");
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "NAdam", "exp_avg_sq");
+                    state->validated_for.capture(*param);
+                }
 
                 // Weight decay (L2)
                 if (wd != 0.0) {

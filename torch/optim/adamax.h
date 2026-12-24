@@ -82,12 +82,15 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "Adamax");
+                auto* known_state = get_state<AdamaxParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Adamax");
+                detail::check_grad(*param, grad, "Adamax");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<AdamaxParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdamaxParamState>(param);
                 state->step++;
 
                 // Initialize state (parameter dtype)
@@ -95,8 +98,11 @@ public:
                     state->exp_avg = detail::zeros_state(*param);
                     state->exp_inf = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->exp_avg, *param, "Adamax", "exp_avg");
-                detail::check_state_buffer(state->exp_inf, *param, "Adamax", "exp_inf");
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "Adamax", "exp_avg");
+                    detail::check_state_buffer(state->exp_inf, *param, "Adamax", "exp_inf");
+                    state->validated_for.capture(*param);
+                }
 
                 // Weight decay (L2)
                 if (wd != 0.0) {

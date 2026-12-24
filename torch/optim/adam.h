@@ -107,7 +107,7 @@ public:
             // one group may have seen a different number of gradients (skipped /
             // undefined grads, params appended later, partially loaded state).
             // Common case: one bucket -> one fused call, as before.
-            std::vector<AdamStepBucket> buckets;
+            size_t used_buckets = 0;
             // Keep contiguous grads alive until fused_adam_multi completes
             std::vector<Tensor> grad_holders;
 
@@ -116,11 +116,15 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "Adam", /*supports_double=*/true,
-                                         /*supports_cuda=*/true);
-
-                // Get or create state
-                auto* state = get_or_create_state<AdamParamState>(param);
+                // Parameter / state checks run only when the parameter's layout changed
+                // (detail::ParamSignature); this step's gradient is checked every step.
+                auto* state = get_state<AdamParamState>(param);
+                const bool validated = detail::validated(state, *param);
+                if (!validated) {
+                    detail::check_param(*param, "Adam", /*supports_double=*/true, /*supports_cuda=*/true);
+                }
+                detail::check_grad(*param, grad, "Adam");
+                if (state == nullptr) state = get_or_create_state<AdamParamState>(param);
 
                 // Increment step counter
                 state->step++;
@@ -154,19 +158,21 @@ public:
                 }
 
                 // The fused kernel indexes parameter, gradient and state buffers with
-                // the parameter's numel: validate the (possibly loaded) state first.
+                // the parameter's numel: validate the (possibly loaded) state before use.
                 if (amsgrad && !state->max_exp_avg_sq.defined()) {
                     state->max_exp_avg_sq = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->exp_avg, *param, "Adam", "exp_avg");
-                detail::check_state_buffer(state->exp_avg_sq, *param, "Adam", "exp_avg_sq");
-                if (amsgrad) {
-                    detail::check_state_buffer(state->max_exp_avg_sq, *param, "Adam", "max_exp_avg_sq");
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "Adam", "exp_avg");
+                    detail::check_state_buffer(state->exp_avg_sq, *param, "Adam", "exp_avg_sq");
+                    if (state->max_exp_avg_sq.defined()) {
+                        detail::check_state_buffer(state->max_exp_avg_sq, *param, "Adam", "max_exp_avg_sq");
+                    }
+                    state->validated_for.capture(*param);
                 }
 
                 // Float64 or non-contiguous parameters: per-parameter tensor ops
-                if (param->data().dtype() != c10::ScalarType::Float ||
-                    !param->data().is_contiguous()) {
+                if (!state->validated_for.fused) {
                     step_tensor_ops(param, grad, state, lr, wd, beta1, beta2, eps, amsgrad);
                     continue;
                 }
@@ -185,7 +191,7 @@ public:
                 pack.exp_avg_sq = state->exp_avg_sq.mutable_data_ptr<float>();
                 pack.numel = param->numel();
 
-                AdamStepBucket& bucket = bucket_for(buckets, state->step);
+                AdamStepBucket& bucket = bucket_for(used_buckets, state->step);
                 bucket.packs.push_back(pack);
                 if (amsgrad) {
                     bucket.amsgrad_ptrs.push_back(state->max_exp_avg_sq.mutable_data_ptr<float>());
@@ -196,7 +202,8 @@ public:
             // Phase 2: Fused multi-parameter Adam step (one call per distinct
             // step count; bias correction computed from that step count)
             // ================================================================
-            for (auto& bucket : buckets) {
+            for (size_t b = 0; b < used_buckets; ++b) {
+                AdamStepBucket& bucket = buckets_[b];
                 at::native::hot::fused_adam_multi(
                     bucket.packs.data(), static_cast<int>(bucket.packs.size()),
                     static_cast<float>(lr),
@@ -210,18 +217,26 @@ public:
 
 private:
     struct AdamStepBucket {
-        int64_t step;
+        int64_t step = 0;
         std::vector<at::native::hot::AdamParamPack> packs;
         std::vector<float*> amsgrad_ptrs;  // max_exp_avg_sq pointers (AMSGrad)
     };
 
-    static AdamStepBucket& bucket_for(std::vector<AdamStepBucket>& buckets, int64_t step) {
-        for (auto& b : buckets) {
-            if (b.step == step) return b;
+    // Buckets live across steps (their vectors keep their capacity): collecting the
+    // packs allocates nothing in the steady state. `used` = buckets in use this group.
+    AdamStepBucket& bucket_for(size_t& used, int64_t step) {
+        for (size_t i = 0; i < used; ++i) {
+            if (buckets_[i].step == step) return buckets_[i];
         }
-        buckets.push_back(AdamStepBucket{step, {}, {}});
-        return buckets.back();
+        if (used == buckets_.size()) buckets_.emplace_back();
+        AdamStepBucket& b = buckets_[used++];
+        b.step = step;
+        b.packs.clear();
+        b.amsgrad_ptrs.clear();
+        return b;
     }
+
+    std::vector<AdamStepBucket> buckets_;
 
     // CPU per-parameter update with dtype-dispatched tensor ops (Float64 or
     // non-contiguous parameters); same math as the fused kernel.
@@ -359,7 +374,7 @@ public:
             // ================================================================
             // Bucketed by per-parameter step count (see Adam::step): the bias
             // corrections must use each parameter's own t.
-            std::vector<AdamWStepBucket> buckets;
+            size_t used_buckets = 0;
             std::vector<Tensor> grad_holders;
 
             for (auto* param : group.params) {
@@ -367,11 +382,15 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "AdamW", /*supports_double=*/true,
-                                         /*supports_cuda=*/true);
-
-                // Get or create state
-                auto* state = get_or_create_state<AdamParamState>(param);
+                // Parameter / state checks run only when the parameter's layout changed
+                // (detail::ParamSignature); this step's gradient is checked every step.
+                auto* state = get_state<AdamParamState>(param);
+                const bool validated = detail::validated(state, *param);
+                if (!validated) {
+                    detail::check_param(*param, "AdamW", /*supports_double=*/true, /*supports_cuda=*/true);
+                }
+                detail::check_grad(*param, grad, "AdamW");
+                if (state == nullptr) state = get_or_create_state<AdamParamState>(param);
 
                 // Increment step counter
                 state->step++;
@@ -404,15 +423,16 @@ public:
                     if (amsgrad && !state->max_exp_avg_sq.defined()) {
                         state->max_exp_avg_sq = detail::zeros_state(*param);
                     }
-                    detail::check_state_buffer(state->exp_avg, *param, "AdamW", "exp_avg");
-                    detail::check_state_buffer(state->exp_avg_sq, *param, "AdamW", "exp_avg_sq");
-                    if (amsgrad) {
-                        detail::check_state_buffer(state->max_exp_avg_sq, *param, "AdamW", "max_exp_avg_sq");
+                    if (!validated) {
+                        detail::check_state_buffer(state->exp_avg, *param, "AdamW", "exp_avg");
+                        detail::check_state_buffer(state->exp_avg_sq, *param, "AdamW", "exp_avg_sq");
+                        if (state->max_exp_avg_sq.defined()) {
+                            detail::check_state_buffer(state->max_exp_avg_sq, *param, "AdamW", "max_exp_avg_sq");
+                        }
+                        state->validated_for.capture(*param);
                     }
                 }
-                if (is_cuda || amsgrad ||
-                    param->data().dtype() != c10::ScalarType::Float ||
-                    !param->data().is_contiguous()) {
+                if (is_cuda || amsgrad || !state->validated_for.fused) {
                     // Fallback: per-parameter path. On CPU it works on a contiguous
                     // tensor (written back for non-contiguous parameters).
                     std::unique_ptr<detail::ContiguousParam> pw;
@@ -487,7 +507,7 @@ public:
                 pack.exp_avg = state->exp_avg.mutable_data_ptr<float>();
                 pack.exp_avg_sq = state->exp_avg_sq.mutable_data_ptr<float>();
                 pack.numel = param->numel();
-                bucket_for(buckets, state->step).packs.push_back(pack);
+                bucket_for(used_buckets, state->step).packs.push_back(pack);
             }
 
             // ================================================================
@@ -495,7 +515,8 @@ public:
             // step count). Weight decay + moment updates + param update in a
             // SINGLE pass per element.
             // ================================================================
-            for (auto& bucket : buckets) {
+            for (size_t b = 0; b < used_buckets; ++b) {
+                AdamWStepBucket& bucket = buckets_[b];
                 at::native::hot::fused_adamw_multi(
                     bucket.packs.data(), static_cast<int>(bucket.packs.size()),
                     static_cast<float>(lr),
@@ -508,17 +529,23 @@ public:
 
 private:
     struct AdamWStepBucket {
-        int64_t step;
+        int64_t step = 0;
         std::vector<at::native::hot::AdamWParamPack> packs;
     };
 
-    static AdamWStepBucket& bucket_for(std::vector<AdamWStepBucket>& buckets, int64_t step) {
-        for (auto& b : buckets) {
-            if (b.step == step) return b;
+    // Kept across steps (see Adam::bucket_for): no allocation per step.
+    AdamWStepBucket& bucket_for(size_t& used, int64_t step) {
+        for (size_t i = 0; i < used; ++i) {
+            if (buckets_[i].step == step) return buckets_[i];
         }
-        buckets.push_back(AdamWStepBucket{step, {}});
-        return buckets.back();
+        if (used == buckets_.size()) buckets_.emplace_back();
+        AdamWStepBucket& b = buckets_[used++];
+        b.step = step;
+        b.packs.clear();
+        return b;
     }
+
+    std::vector<AdamWStepBucket> buckets_;
 
 public:
 

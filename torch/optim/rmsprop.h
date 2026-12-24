@@ -98,7 +98,10 @@ public:
 
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "RMSprop");
+                auto* known_state = get_state<RMSpropParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "RMSprop");
+                detail::check_grad(*param, grad, "RMSprop");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
@@ -109,7 +112,7 @@ public:
                 }
 
                 // Get or create state
-                auto* state = get_or_create_state<RMSpropParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<RMSpropParamState>(param);
 
                 // Initialize state buffers (parameter dtype)
                 if (!state->square_avg.defined()) {
@@ -121,12 +124,15 @@ public:
                 if (centered && !state->grad_avg.defined()) {
                     state->grad_avg = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->square_avg, *param, "RMSprop", "square_avg");
-                if (momentum > 0) {
-                    detail::check_state_buffer(state->momentum_buffer, *param, "RMSprop", "momentum_buffer");
-                }
-                if (centered) {
-                    detail::check_state_buffer(state->grad_avg, *param, "RMSprop", "grad_avg");
+                if (!validated) {
+                    detail::check_state_buffer(state->square_avg, *param, "RMSprop", "square_avg");
+                    if (state->momentum_buffer.defined()) {
+                        detail::check_state_buffer(state->momentum_buffer, *param, "RMSprop", "momentum_buffer");
+                    }
+                    if (state->grad_avg.defined()) {
+                        detail::check_state_buffer(state->grad_avg, *param, "RMSprop", "grad_avg");
+                    }
+                    state->validated_for.capture(*param);
                 }
 
                 // Update running average of squared gradients

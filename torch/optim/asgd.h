@@ -104,12 +104,15 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "ASGD");
+                auto* known_state = get_state<ASGDParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "ASGD");
+                detail::check_grad(*param, grad, "ASGD");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<ASGDParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<ASGDParamState>(param);
                 state->step++;
 
                 if (!state->ax.defined()) {
@@ -117,7 +120,10 @@ public:
                     state->eta = lr;
                     state->mu = 1.0;
                 }
-                detail::check_state_buffer(state->ax, *param, "ASGD", "ax");
+                if (!validated) {
+                    detail::check_state_buffer(state->ax, *param, "ASGD", "ax");
+                    state->validated_for.capture(*param);
+                }
 
                 // Apply L2 weight decay to gradient
                 if (wd != 0.0) {

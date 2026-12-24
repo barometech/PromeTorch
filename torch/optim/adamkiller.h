@@ -136,12 +136,15 @@ public:
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
                 // The update below runs raw float32 loops: float32 CPU parameters only.
-                detail::check_param_grad(*param, grad, "AdamKiller", /*supports_double=*/false);
+                auto* known_state = get_state<AdamKillerParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "AdamKiller", /*supports_double=*/false);
+                detail::check_grad(*param, grad, "AdamKiller");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
 
                 // Get or create state
-                auto* state = get_or_create_state<AdamKillerParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<AdamKillerParamState>(param);
                 state->step++;
 
                 // Initialize buffers
@@ -152,13 +155,16 @@ public:
                 if (options_.use_gradient_prediction && !state->grad_diff_ema.defined()) {
                     state->grad_diff_ema = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->m, *param, "AdamKiller", "m");
-                detail::check_state_buffer(state->v, *param, "AdamKiller", "v");
-                if (state->prev_grad.defined()) {
-                    detail::check_state_buffer(state->prev_grad, *param, "AdamKiller", "prev_grad");
-                }
-                if (state->grad_diff_ema.defined()) {
-                    detail::check_state_buffer(state->grad_diff_ema, *param, "AdamKiller", "grad_diff_ema");
+                if (!validated) {
+                    detail::check_state_buffer(state->m, *param, "AdamKiller", "m");
+                    detail::check_state_buffer(state->v, *param, "AdamKiller", "v");
+                    if (state->prev_grad.defined()) {
+                        detail::check_state_buffer(state->prev_grad, *param, "AdamKiller", "prev_grad");
+                    }
+                    if (state->grad_diff_ema.defined()) {
+                        detail::check_state_buffer(state->grad_diff_ema, *param, "AdamKiller", "grad_diff_ema");
+                    }
+                    state->validated_for.capture(*param);
                 }
 
                 // Work on CPU for numerical operations

@@ -73,16 +73,22 @@ public:
                 if (!param->defined()) continue;
                 Tensor grad = param->grad();
                 if (!grad.defined()) continue;
-                detail::check_param_grad(*param, grad, "Lion");
+                auto* known_state = get_state<LionParamState>(param);
+                const bool validated = detail::validated(known_state, *param);
+                if (!validated) detail::check_param(*param, "Lion");
+                detail::check_grad(*param, grad, "Lion");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
 
-                auto* state = get_or_create_state<LionParamState>(param);
+                auto* state = known_state != nullptr ? known_state : get_or_create_state<LionParamState>(param);
                 if (!state->exp_avg.defined()) {
                     state->exp_avg = detail::zeros_state(*param);
                 }
-                detail::check_state_buffer(state->exp_avg, *param, "Lion", "exp_avg");
+                if (!validated) {
+                    detail::check_state_buffer(state->exp_avg, *param, "Lion", "exp_avg");
+                    state->validated_for.capture(*param);
+                }
 
                 // Decoupled weight decay
                 if (wd != 0.0) {
