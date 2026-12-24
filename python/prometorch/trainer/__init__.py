@@ -72,7 +72,86 @@ class TrainerConfig:
 
 
 class LightningModule(_LightningModuleBase):
-    """Base class. Override `training_step` and `configure_optimizer`."""
+    """Base class. Override `training_step` and `configure_optimizer`.
+
+    Sub-modules assigned as Python attributes (``self.lin = nn.Linear(...)``)
+    are not registered in the C++ base, so the base ``parameters()`` /
+    ``state_dict()`` returned nothing and ``Trainer.save_checkpoint`` wrote an
+    empty checkpoint (audit PT-AUDIT-A07-020).  The overrides below merge the
+    C++-registered state with the Python attribute sub-modules.
+    """
+
+    def _py_submodules(self):
+        try:
+            items = list(vars(self).items())
+        except TypeError:
+            return []
+        return [(n, v) for n, v in items
+                if not n.startswith("_") and callable(getattr(v, "state_dict", None))
+                and callable(getattr(v, "parameters", None))]
+
+    def named_parameters(self, prefix: str = ""):
+        out = []
+        try:
+            out.extend(_LightningModuleBase.named_parameters(self))
+        except Exception:
+            pass
+        for name, mod in self._py_submodules():
+            try:
+                pairs = mod.named_parameters()
+            except TypeError:
+                pairs = mod.named_parameters(prefix="")
+            for n, p in pairs:
+                out.append((f"{name}.{n}", p))
+        if prefix:
+            out = [(f"{prefix}.{n}", p) for n, p in out]
+        return out
+
+    def parameters(self):
+        return [p for _, p in self.named_parameters()]
+
+    def state_dict(self):
+        sd = {}
+        try:
+            sd.update(_LightningModuleBase.state_dict(self))
+        except Exception:
+            pass
+        for name, mod in self._py_submodules():
+            for k, v in mod.state_dict().items():
+                sd[f"{name}.{k}"] = v
+        return sd
+
+    def load_state_dict(self, state_dict, strict: bool = True):
+        children = dict(self._py_submodules())
+        per_child, own = {}, {}
+        for k, v in state_dict.items():
+            head, _, rest = k.partition(".")
+            if head in children and rest:
+                per_child.setdefault(head, {})[rest] = v
+            else:
+                own[k] = v
+        if strict:
+            missing = set(self.state_dict()) - set(state_dict)
+            if missing:
+                raise RuntimeError(f"Missing key(s) in state_dict: {sorted(missing)}")
+        for name, sd in per_child.items():
+            children[name].load_state_dict(sd, strict)
+        if own:
+            _LightningModuleBase.load_state_dict(self, own, strict)
+
+    def train(self, mode: bool = True):
+        try:
+            _LightningModuleBase.train(self, mode)
+        except Exception:
+            pass
+        for _, mod in self._py_submodules():
+            if hasattr(mod, "train"):
+                mod.train(mode)
+        return self
+
+    def eval(self):
+        return self.train(False)
+
     def training_step(self, batch, batch_idx: int):
         raise NotImplementedError
 
@@ -139,25 +218,28 @@ class Trainer:
                 if loss is None:
                     raise RuntimeError("training_step returned None")
 
-                # Scale for accumulation
-                if cfg.accumulate_grad_batches > 1 and hasattr(loss, "mul_"):
-                    try: loss.mul_(1.0 / cfg.accumulate_grad_batches)
-                    except Exception: pass
+                lv = _loss_to_float(loss)
 
-                # Backward — backward() lives on the tensor in PromeTorch
-                if hasattr(loss, "backward"):
-                    try: loss.backward()
-                    except Exception: pass
+                # Scale for accumulation OUT OF PLACE so the scaling is part of
+                # the graph: the old in-place loss.mul_(1/k) changed only the
+                # value, the gradient stayed un-scaled (k-times too large), and
+                # its errors were swallowed (audit PT-AUDIT-A07-021).
+                if cfg.accumulate_grad_batches > 1:
+                    loss = loss * (1.0 / cfg.accumulate_grad_batches)
 
-                lv = _loss_to_float(loss) * (
-                    cfg.accumulate_grad_batches if cfg.accumulate_grad_batches > 1 else 1)
+                # Backward / optimizer errors must surface: they used to be
+                # swallowed by `except Exception: pass`, so a loss without a
+                # graph "trained" silently without updating anything.
+                if not hasattr(loss, "backward"):
+                    raise RuntimeError("training_step must return a tensor with .backward()")
+                loss.backward()
+
                 epoch_loss += lv
                 n_batches += 1
 
                 do_step = (batch_idx + 1) % cfg.accumulate_grad_batches == 0
                 if do_step and hasattr(optimizer, "step"):
-                    try: optimizer.step()
-                    except Exception: pass
+                    optimizer.step()
                     if hasattr(optimizer, "zero_grad"):
                         optimizer.zero_grad()
                     self.global_step += 1
@@ -186,11 +268,19 @@ class Trainer:
         except Exception: pass
         total = 0.0
         n = 0
-        for idx, batch in enumerate(val_loader):
-            m = module.validation_step(batch, idx)
-            if m is not None:
-                total += _loss_to_float(m)
-                n += 1
+        # validation must not record an autograd graph (Lightning semantics)
+        try:
+            from prometorch import no_grad as _no_grad
+            _ctx = _no_grad()
+        except Exception:  # pragma: no cover - stub build
+            import contextlib
+            _ctx = contextlib.nullcontext()
+        with _ctx:
+            for idx, batch in enumerate(val_loader):
+                m = module.validation_step(batch, idx)
+                if m is not None:
+                    total += _loss_to_float(m)
+                    n += 1
         avg = total / max(1, n)
         print(f"[epoch {epoch}][val] avg={avg:.4f} batches={n}")
         module.on_validation_end(epoch, avg)

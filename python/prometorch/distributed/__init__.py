@@ -30,6 +30,8 @@ except (ImportError, AttributeError):
 # Module-level singleton: the ProcessGroup currently bound to this process.
 # ---------------------------------------------------------------------------
 _current_pg = None
+_master_addr = "127.0.0.1"
+_master_port = 29500
 
 
 if _HAS_CPP:
@@ -51,8 +53,12 @@ if _HAS_CPP:
         global _current_pg
         _current_pg = _cpp.init_process_group_single_rank(
             backend, rank, world_size)
-        _current_pg.__master_addr = master_addr
-        _current_pg.__master_port = master_port
+        # NOTE: the C++ ProcessGroup is not a dynamic-attr type, so master_addr
+        # / master_port are kept module-side rather than assigned onto it
+        # (the old `_current_pg.__master_addr = ...` raised AttributeError and
+        # broke init_process_group entirely — audit PT-AUDIT-A07-016).
+        global _master_addr, _master_port
+        _master_addr, _master_port = master_addr, master_port
         return _current_pg
 
     def all_reduce(tensor, op=None):

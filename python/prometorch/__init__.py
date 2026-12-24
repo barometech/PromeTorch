@@ -22,6 +22,16 @@ _C_SYMBOLS = (
     "cumsum", "rsqrt", "norm", "topk", "sort", "zeros_like", "ones_like",
     "from_numpy", "nan_to_num", "isinf", "isnan", "isfinite",
     "multinomial", "einsum",
+    # Same ops as the Tensor methods / operators, all autograd-aware (audit A07).
+    # (`abs`/`pow` and builtin-named dtype aliases are served by the module
+    # __getattr__ below so they do not shadow Python builtins inside this file.)
+    "add", "sub", "mul", "div", "neg", "mv",
+    "reshape", "flatten", "transpose", "permute", "unsqueeze", "squeeze",
+    "var", "std", "argmax", "argmin", "log_softmax",
+    "gather", "scatter", "masked_fill",
+    # dtypes
+    "float32", "float64", "float16", "bfloat16", "int8", "int16", "int32",
+    "int64", "uint8", "complex64", "complex128",
     # Autograd
     "is_grad_enabled", "set_grad_enabled", "backward", "grad",
     # Serialization
@@ -91,6 +101,24 @@ except (ImportError, RuntimeError) as _err:
     cuda_device_count = globals().get("cuda_device_count", lambda: 0)
     _CppNoGrad = None
     _CppEnableGrad = None
+
+
+# Names that would shadow Python builtins if placed in this module's globals
+# (torch.bool / torch.float / torch.abs ...) are resolved lazily (PEP 562).
+_BUILTIN_NAMED_ALIASES = {
+    "bool": "bool", "float": "float", "double": "double", "half": "half",
+    "long": "long", "int": "int32", "short": "int16", "abs": "abs", "pow": "pow",
+}
+
+
+def __getattr__(name):
+    target = _BUILTIN_NAMED_ALIASES.get(name)
+    if target is not None:
+        _cm = globals().get("_C_module")
+        if _cm is not None and hasattr(_cm, target):
+            return getattr(_cm, target)
+    raise AttributeError(f"module 'prometorch' has no attribute '{name}'")
+
 
 # PyTorch-compatible .pt/.pth (ZIP+pickle) save/load — optional.
 try:
@@ -204,6 +232,9 @@ cuda = type('cuda', (), {
 # PyTorch's documented semantics. If you need a no_grad block to cover code
 # that crosses threads, re-enter the context inside the worker.
 
+_cpp_set_grad_enabled = set_grad_enabled  # the C++ function (or the stub)
+
+
 class _GradModeContextDecorator:
     """Base for no_grad / enable_grad: works as both context manager and
     decorator. Stack-safe (each __enter__ saves the previous state and
@@ -219,12 +250,12 @@ class _GradModeContextDecorator:
 
     def __enter__(self):
         self._prev_stack.append(is_grad_enabled())
-        set_grad_enabled(self._target_mode)
+        _cpp_set_grad_enabled(self._target_mode)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self._prev_stack:
-            set_grad_enabled(self._prev_stack.pop())
+            _cpp_set_grad_enabled(self._prev_stack.pop())
         return False  # do not suppress exceptions
 
     def __call__(self, func):
@@ -274,6 +305,24 @@ class enable_grad(_GradModeContextDecorator):
     """
     _target_mode = True
 
+
+class set_grad_enabled:  # noqa: N801 (torch name)
+    """``set_grad_enabled(mode)`` as in torch: applies ``mode`` immediately
+    (plain call) and, used as ``with set_grad_enabled(mode):``, restores the
+    previous mode on exit. The bare C++ function returned None, so the context
+    manager form raised TypeError (audit PT-AUDIT-A07-048)."""
+
+    def __init__(self, mode):
+        self._prev = bool(is_grad_enabled())
+        _cpp_set_grad_enabled(bool(mode))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        _cpp_set_grad_enabled(self._prev)
+        return False
+
 def compile(model, **kwargs):  # no-op if _C doesn't support it
     """Compile a model for fast inference using PromePile JIT.
 
@@ -310,9 +359,18 @@ def compile(model, **kwargs):  # no-op if _C doesn't support it
 
 
 def manual_seed(seed: int):
-    """Set the random seed for reproducibility."""
+    """Set the random seed for reproducibility.
+
+    Seeds Python's ``random``, the C++ default generator (rand/randn/randint)
+    and the C library ``rand()`` used by ``nn.init`` / ``multinomial``.
+    Previously only Python's ``random`` was seeded, so ``manual_seed`` had no
+    effect on any prometorch tensor (audit PT-AUDIT-A07-012).
+    """
     import random
     random.seed(seed)
+    _cm = globals().get("_C_module")
+    if _cm is not None and hasattr(_cm, "manual_seed"):
+        _cm.manual_seed(int(seed))
 
 
 # ============================================================================

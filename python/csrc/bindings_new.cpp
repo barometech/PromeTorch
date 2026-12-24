@@ -36,6 +36,7 @@
 
 // ---- Core tensor/module types (already bound elsewhere) ----
 #include "aten/src/ATen/ATen.h"
+#include "aten/src/ATen/native/cpu/ShapeOps.h"
 #include "torch/nn/nn.h"
 #include "torch/nn/module.h"
 #include "torch/optim/optimizer.h"
@@ -163,13 +164,22 @@ void init_distributed_bindings(py::module& m) {
         .export_values();
 
     py::class_<ProcessGroup, ProcessGroupPtr>(m, "ProcessGroup")
+        // Collectives block on a cross-rank barrier; the GIL MUST be released or
+        // two Python-thread ranks deadlock — rank 0 waits on the condition
+        // variable while holding the GIL, so rank 1 can never run (audit
+        // PT-AUDIT-A07-015).
         .def("all_reduce", [](ProcessGroup& self, at::Tensor& t, ReduceOp op) {
+            py::gil_scoped_release nogil;
             self.all_reduce(t, op);
         }, py::arg("tensor"), py::arg("op") = ReduceOp::SUM)
         .def("broadcast", [](ProcessGroup& self, at::Tensor& t, int src) {
+            py::gil_scoped_release nogil;
             self.broadcast(t, src);
         }, py::arg("tensor"), py::arg("src") = 0)
-        .def("barrier", &ProcessGroup::barrier)
+        .def("barrier", [](ProcessGroup& self) {
+            py::gil_scoped_release nogil;
+            self.barrier();
+        })
         .def_property_readonly("rank", &ProcessGroup::rank)
         .def_property_readonly("world_size", &ProcessGroup::world_size)
         .def_property_readonly("backend", &ProcessGroup::backend);
@@ -571,17 +581,52 @@ void init_quantization_bindings(py::module& m) {
 // ============================================================================
 // autograd (forward-mode + vmap)  --------------------------------------------
 // ============================================================================
-void init_autograd_extra_bindings(py::module& m) {
-    using torch::autograd::forward_ad::DualLevel;
+namespace {
+// Forward-AD level guard exposed to Python.  The bare torch DualLevel only pops
+// its level in the C++ destructor, so `with DualLevel(): ...` left the level
+// active until the Python object was garbage-collected (audit PT-AUDIT-A07-006);
+// this holder pops on __exit__.
+struct PyDualLevel {
+    std::unique_ptr<torch::autograd::forward_ad::DualLevel> level;
+    PyDualLevel() : level(std::make_unique<torch::autograd::forward_ad::DualLevel>()) {}
+    PyDualLevel& enter() {
+        if (!level) level = std::make_unique<torch::autograd::forward_ad::DualLevel>();
+        return *this;
+    }
+    void exit(py::object, py::object, py::object) { level.reset(); }
+};
 
-    // The level is opened at construction and closed by __exit__ (or when the
-    // Python object dies). __exit__ used to be a no-op, so `with DualLevel() as
-    // lvl:` kept the level active after the block for as long as `lvl` lived.
-    py::class_<DualLevel>(m, "DualLevel")
+// Move `from` axis to position 0 with a real movedim (permute), not a 0<->from
+// swap: swapping also reorders the other axes for rank >= 3 (audit R18 /
+// PT-AUDIT-A07-007).
+at::Tensor movedim_to_front(const at::Tensor& t, int64_t from) {
+    int64_t nd = t.dim();
+    int64_t d = from < 0 ? from + nd : from;
+    if (d < 0 || d >= nd) throw py::index_error("vmap: in_dim out of range");
+    if (d == 0) return t;
+    std::vector<int64_t> perm;
+    perm.push_back(d);
+    for (int64_t i = 0; i < nd; ++i) if (i != d) perm.push_back(i);
+    return at::native::permute(t, perm);
+}
+at::Tensor movedim_front_to(const at::Tensor& t, int64_t to) {
+    int64_t nd = t.dim();
+    int64_t d = to < 0 ? to + nd : to;
+    if (d < 0 || d >= nd) throw py::index_error("vmap: out_dim out of range");
+    if (d == 0) return t;
+    // inverse of movedim_to_front(d): source axis order is [batch, others...]
+    std::vector<int64_t> perm(static_cast<size_t>(nd));
+    int64_t src = 1;
+    for (int64_t pos = 0; pos < nd; ++pos) perm[static_cast<size_t>(pos)] = (pos == d) ? 0 : src++;
+    return at::native::permute(t, perm);
+}
+} // namespace
+
+void init_autograd_extra_bindings(py::module& m) {
+    py::class_<PyDualLevel>(m, "DualLevel")
         .def(py::init<>())
-        .def("__enter__", [](DualLevel& self) -> DualLevel& { return self; },
-             py::return_value_policy::reference)
-        .def("__exit__", [](DualLevel& self, py::args) { self.exit(); });
+        .def("__enter__", &PyDualLevel::enter, py::return_value_policy::reference)
+        .def("__exit__", &PyDualLevel::exit);
 
     m.def("make_dual", &torch::autograd::forward_ad::make_dual,
           py::arg("primal"), py::arg("tangent"));
@@ -590,40 +635,69 @@ void init_autograd_extra_bindings(py::module& m) {
         return py::make_tuple(u.primal, u.tangent);
     }, py::arg("tensor"));
 
+    // jvp: forward-mode Jacobian-vector product for an arbitrary Python `f`.
+    // The tangent side-map only propagates through forward_ad::* ops, which a
+    // Python callable cannot use, so make_dual/unpack_dual returned a zero
+    // tangent for every ordinary op (silent wrong result, audit PT-AUDIT-A07-005).
+    // We instead compute the exact JVP through the double-backward trick
+    //   g(u) = d(f)/dx . dummy_u          (reverse, create_graph)
+    //   Jf.v = d(g)/du . v                (reverse)
+    // which only needs the ordinary Python ops the user already wrote.  If the
+    // engine cannot build the required second graph we raise instead of
+    // returning a wrong value.
     m.def("jvp", [](py::function f, const at::Tensor& primal,
                     const at::Tensor& tangent) {
-        // Call the user fn under a DualLevel with (primal, tangent) attached.
-        DualLevel level;
-        at::Tensor dual = torch::autograd::forward_ad::make_dual(primal, tangent);
-        py::object result = f(dual);
-        at::Tensor out = result.cast<at::Tensor>();
-        // Ordinary Tensor ops do not propagate forward-mode tangents (only the
-        // C++ torch::autograd::forward_ad::* ops do, and none is bound to
-        // Python). An output without a tangent therefore means "not
-        // differentiated", not "zero derivative": refuse instead of returning
-        // a silent zero JVP (audit A03, R22).
-        if (!torch::autograd::forward_ad::detail::TangentMap::instance().has(
-                out.unsafeGetTensorImpl())) {
-            throw py::value_error(
-                "jvp: the output of f carries no forward-mode tangent. Ordinary "
-                "prometorch Tensor ops do not support forward-mode AD; jvp is only "
-                "available for functions built from torch::autograd::forward_ad ops "
-                "(C++). Use reverse mode (prometorch.autograd.grad) instead.");
+        if (primal.sizes() != tangent.sizes()) {
+            throw py::value_error("jvp: primal and tangent must have the same shape");
         }
-        auto u = torch::autograd::forward_ad::unpack_dual(out);
-        return py::make_tuple(u.primal, u.tangent);
+        at::Tensor x;
+        {
+            torch::autograd::NoGradGuard ng;
+            x = at::native::clone(primal.contiguous());
+        }
+        x.set_requires_grad(true);
+        py::object result = f(x);
+        at::Tensor y = result.cast<at::Tensor>();
+        if (!y.requires_grad()) {
+            throw std::runtime_error(
+                "jvp: f(primal) does not depend on primal through differentiable ops "
+                "(the output has no grad_fn); cannot compute a Jacobian-vector product");
+        }
+        at::Tensor u;
+        {
+            torch::autograd::NoGradGuard ng;
+            u = at::ones(y.sizes(), at::TensorOptions().dtype(y.dtype()));
+        }
+        u.set_requires_grad(true);
+        auto g = torch::autograd::grad({y}, {x}, {u}, /*retain_graph=*/true,
+                                       /*create_graph=*/true, /*allow_unused=*/false);
+        if (g.empty() || !g[0].defined() || !g[0].requires_grad()) {
+            throw std::runtime_error(
+                "jvp: forward-mode AD via double backward is unavailable for this function "
+                "(the vector-Jacobian product did not build a differentiable graph). "
+                "Wrap the computation in forward_ad::* ops or use finite differences.");
+        }
+        auto jv = torch::autograd::grad({g[0]}, {u}, {tangent}, /*retain_graph=*/false,
+                                        /*create_graph=*/false, /*allow_unused=*/false);
+        at::Tensor tan = (!jv.empty() && jv[0].defined())
+                         ? jv[0]
+                         : at::zeros(y.sizes(), at::TensorOptions().dtype(y.dtype()));
+        return py::make_tuple(y.detach(), tan);
     }, py::arg("f"), py::arg("primal"), py::arg("tangent"),
-       "Compute (f(primal), Jf @ tangent) using forward-mode AD.");
+       "Compute (f(primal), Jf @ tangent) via reverse-over-reverse AD.");
 
     m.def("vmap", [](py::function f, const at::Tensor& input,
                      int64_t in_dim, int64_t out_dim) {
-        return torch::autograd::vmap(
-            [f](at::Tensor x) -> at::Tensor {
+        if (input.dim() < 1) throw py::value_error("vmap: input must have at least 1 dimension");
+        at::Tensor x = movedim_to_front(input, in_dim);  // real movedim, not a swap
+        at::Tensor stacked = torch::autograd::vmap(
+            [f](at::Tensor slice) -> at::Tensor {
                 py::gil_scoped_acquire gil;
-                py::object out = f(x);
+                py::object out = f(slice);
                 return out.cast<at::Tensor>();
             },
-            input, in_dim, out_dim);
+            x, /*in_dim=*/0, /*out_dim=*/0);
+        return movedim_front_to(stacked, out_dim);
     }, py::arg("f"), py::arg("input"),
        py::arg("in_dim") = 0, py::arg("out_dim") = 0,
        "Vectorized map: apply f over slices of `input` along `in_dim`.");

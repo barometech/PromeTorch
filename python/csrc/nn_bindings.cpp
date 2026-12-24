@@ -6,13 +6,21 @@
 #include <pybind11/stl.h>
 #include <pybind11/functional.h>
 #include <sstream>
+#include <functional>
+#include <utility>
 #include <cmath>
 
 #include "aten/src/ATen/ATen.h"
 #include "torch/nn/nn.h"
 #include "torch/serialization.h"
+#include "torch/csrc/autograd/autograd.h"
+
+#include "py_fp.h"
+#include "py_ops.h"
+#include "py_losses.h"
 
 namespace py = pybind11;
+namespace ag = torch::autograd;
 
 // ============================================================================
 // NN Module Bindings (Full)
@@ -78,7 +86,15 @@ void init_nn_bindings(py::module& m) {
         })
         .def("named_children", [](torch::nn::Module& self) {
             return self.named_children();
-        });
+        })
+        // forward / __call__ on the base class (virtual dispatch). A module that
+        // reaches Python as a plain torch::nn::Module because its C++ class is not
+        // registered — e.g. prometorch.vision.mobilenet_v2() — had neither, so it
+        // could not be run from Python at all (audit PT-AUDIT-A07-046).
+        .def("forward", [](torch::nn::Module& self, const at::Tensor& x) { return self.forward(x); },
+             py::arg("input"))
+        .def("__call__", [](torch::nn::Module& self, const at::Tensor& x) { return self.forward(x); },
+             py::arg("input"));
 
     // ========================================================================
     // Sequential container
@@ -394,52 +410,66 @@ void init_nn_bindings(py::module& m) {
     // ========================================================================
     // Loss functions
     // ========================================================================
-    py::class_<torch::nn::MSELoss, torch::nn::Module, std::shared_ptr<torch::nn::MSELoss>>(m, "MSELoss")
-        .def(py::init<torch::nn::Reduction>(), py::arg("reduction") = torch::nn::Reduction::Mean)
-        .def("forward", [](torch::nn::MSELoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+    // nn.*Loss: differentiable forward (python/csrc/py_losses.h).  `reduction`
+    // accepts the Reduction enum (old API) or 'mean' | 'sum' | 'none'.
+    py::class_<pyloss::MSELoss, torch::nn::Module, std::shared_ptr<pyloss::MSELoss>>(m, "MSELoss")
+        .def(py::init([](py::object r) { return std::make_shared<pyloss::MSELoss>(pyloss::reduction_str(r)); }),
+             py::arg("reduction") = torch::nn::Reduction::Mean)
+        .def("forward", [](pyloss::MSELoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::mse(input, target, self.red);
         })
-        .def("__call__", [](torch::nn::MSELoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+        .def("__call__", [](pyloss::MSELoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::mse(input, target, self.red);
         });
 
-    py::class_<torch::nn::CrossEntropyLoss, torch::nn::Module, std::shared_ptr<torch::nn::CrossEntropyLoss>>(m, "CrossEntropyLoss")
-        .def(py::init<torch::nn::Reduction, int64_t, double>(),
+    py::class_<pyloss::CrossEntropyLoss, torch::nn::Module, std::shared_ptr<pyloss::CrossEntropyLoss>>(m, "CrossEntropyLoss")
+        .def(py::init([](py::object r, int64_t ignore_index, double label_smoothing, py::object weight) {
+                 if (label_smoothing < 0.0 || label_smoothing > 1.0) throw py::value_error("label_smoothing must be in [0, 1]");
+                 return std::make_shared<pyloss::CrossEntropyLoss>(pyloss::reduction_str(r), ignore_index,
+                                                                   label_smoothing, pyloss::opt_tensor(weight));
+             }),
              py::arg("reduction") = torch::nn::Reduction::Mean,
-             py::arg("ignore_index") = -100, py::arg("label_smoothing") = 0.0)
-        .def("forward", [](torch::nn::CrossEntropyLoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+             py::arg("ignore_index") = -100, py::arg("label_smoothing") = 0.0, py::arg("weight") = py::none())
+        .def("forward", [](pyloss::CrossEntropyLoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::cross_entropy(input, target, self.weight, self.ignore_index, self.red, self.label_smoothing);
         })
-        .def("__call__", [](torch::nn::CrossEntropyLoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+        .def("__call__", [](pyloss::CrossEntropyLoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::cross_entropy(input, target, self.weight, self.ignore_index, self.red, self.label_smoothing);
         });
 
-    py::class_<torch::nn::NLLLoss, torch::nn::Module, std::shared_ptr<torch::nn::NLLLoss>>(m, "NLLLoss")
-        .def(py::init<torch::nn::Reduction, int64_t>(),
-             py::arg("reduction") = torch::nn::Reduction::Mean, py::arg("ignore_index") = -100)
-        .def("forward", [](torch::nn::NLLLoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+    py::class_<pyloss::NLLLoss, torch::nn::Module, std::shared_ptr<pyloss::NLLLoss>>(m, "NLLLoss")
+        .def(py::init([](py::object r, int64_t ignore_index, py::object weight) {
+                 return std::make_shared<pyloss::NLLLoss>(pyloss::reduction_str(r), ignore_index, pyloss::opt_tensor(weight));
+             }),
+             py::arg("reduction") = torch::nn::Reduction::Mean, py::arg("ignore_index") = -100,
+             py::arg("weight") = py::none())
+        .def("forward", [](pyloss::NLLLoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::nll(input, target, self.weight, self.ignore_index, self.red);
         })
-        .def("__call__", [](torch::nn::NLLLoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+        .def("__call__", [](pyloss::NLLLoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::nll(input, target, self.weight, self.ignore_index, self.red);
         });
 
-    py::class_<torch::nn::BCELoss, torch::nn::Module, std::shared_ptr<torch::nn::BCELoss>>(m, "BCELoss")
-        .def(py::init<torch::nn::Reduction>(), py::arg("reduction") = torch::nn::Reduction::Mean)
-        .def("forward", [](torch::nn::BCELoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+    py::class_<pyloss::BCELoss, torch::nn::Module, std::shared_ptr<pyloss::BCELoss>>(m, "BCELoss")
+        .def(py::init([](py::object r, py::object weight) {
+                 return std::make_shared<pyloss::BCELoss>(pyloss::reduction_str(r), pyloss::opt_tensor(weight));
+             }),
+             py::arg("reduction") = torch::nn::Reduction::Mean, py::arg("weight") = py::none())
+        .def("forward", [](pyloss::BCELoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::bce(input, target, self.weight, self.red);
         })
-        .def("__call__", [](torch::nn::BCELoss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+        .def("__call__", [](pyloss::BCELoss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::bce(input, target, self.weight, self.red);
         });
 
-    py::class_<torch::nn::L1Loss, torch::nn::Module, std::shared_ptr<torch::nn::L1Loss>>(m, "L1Loss")
-        .def(py::init<torch::nn::Reduction>(), py::arg("reduction") = torch::nn::Reduction::Mean)
-        .def("forward", [](torch::nn::L1Loss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+    py::class_<pyloss::L1Loss, torch::nn::Module, std::shared_ptr<pyloss::L1Loss>>(m, "L1Loss")
+        .def(py::init([](py::object r) { return std::make_shared<pyloss::L1Loss>(pyloss::reduction_str(r)); }),
+             py::arg("reduction") = torch::nn::Reduction::Mean)
+        .def("forward", [](pyloss::L1Loss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::l1(input, target, self.red);
         })
-        .def("__call__", [](torch::nn::L1Loss& self, const at::Tensor& input, const at::Tensor& target) {
-            return self.forward(input, target);
+        .def("__call__", [](pyloss::L1Loss& self, const at::Tensor& input, const at::Tensor& target) {
+            return pyloss::l1(input, target, self.red);
         });
 
     // ========================================================================
@@ -447,219 +477,142 @@ void init_nn_bindings(py::module& m) {
     // ========================================================================
     py::module functional = m.def_submodule("functional", "Functional API");
 
+    // Every functional here builds the autograd graph (audit A07): the old
+    // hand-written float loops / raw at::Tensor operators produced tensors with
+    // no grad_fn, so loss.backward() silently left the upstream parameters
+    // without gradients (training was a no-op).
     functional.def("relu", [](const at::Tensor& input, bool inplace) {
         (void)inplace;
-        return input.relu();
+        return ag::relu_autograd(input);
     }, py::arg("input"), py::arg("inplace") = false);
 
     functional.def("leaky_relu", [](const at::Tensor& input, double negative_slope, bool inplace) {
         (void)inplace;
-        // leaky_relu: max(0, x) + negative_slope * min(0, x)
-        // Avoid Bool->Float conversion
-        at::Tensor result = input.clone();
-        float ns = static_cast<float>(negative_slope);
-        float* d = result.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < result.numel(); i++) {
-            if (d[i] < 0.0f) d[i] *= ns;
-        }
-        return result;
+        return ag::leaky_relu_autograd(input, negative_slope);
     }, py::arg("input"), py::arg("negative_slope") = 0.01, py::arg("inplace") = false);
 
     functional.def("elu", [](const at::Tensor& input, double alpha, bool inplace) {
         (void)inplace;
-        at::Tensor result = input.clone();
-        float a = static_cast<float>(alpha);
-        float* d = result.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < result.numel(); i++) {
-            if (d[i] <= 0.0f) d[i] = a * (std::exp(d[i]) - 1.0f);
-        }
-        return result;
+        return ag::elu_autograd(input, alpha);
     }, py::arg("input"), py::arg("alpha") = 1.0, py::arg("inplace") = false);
 
     functional.def("selu", [](const at::Tensor& input, bool inplace) {
         (void)inplace;
-        constexpr float alpha = 1.6732632423543772f;
-        constexpr float scale = 1.0507009873554805f;
-        at::Tensor result = input.clone();
-        float* d = result.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < result.numel(); i++) {
-            if (d[i] <= 0.0f)
-                d[i] = scale * alpha * (std::exp(d[i]) - 1.0f);
-            else
-                d[i] = scale * d[i];
-        }
-        return result;
+        return ag::selu_autograd(input);
     }, py::arg("input"), py::arg("inplace") = false);
 
-    functional.def("gelu", [](const at::Tensor& input) {
-        // GELU(x) = x * Phi(x) approx x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-        double sqrt_2_over_pi = std::sqrt(2.0 / 3.14159265358979323846);
-        at::Tensor x3 = input * input * input;
-        at::Tensor inner = (input + x3 * 0.044715) * sqrt_2_over_pi;
-        return input * (inner.tanh() + 1.0) * 0.5;
-    }, py::arg("input"));
+    functional.def("gelu", [](const at::Tensor& input, const std::string& approximate) {
+        // matches torch.nn.functional.gelu(approximate=): 'none' = exact erf GELU,
+        // 'tanh' = tanh approximation.
+        return ag::gelu_autograd(input, /*approximate=*/approximate == "tanh");
+    }, py::arg("input"), py::arg("approximate") = "none");
 
-    functional.def("silu", [](const at::Tensor& input) {
-        return input * input.sigmoid();
-    }, py::arg("input"));
+    functional.def("silu", [](const at::Tensor& input, bool inplace) {
+        (void)inplace;
+        return ag::silu_autograd(input);
+    }, py::arg("input"), py::arg("inplace") = false);
 
     functional.def("sigmoid", [](const at::Tensor& input) {
-        return input.sigmoid();
-    });
+        return ag::sigmoid_autograd(input);
+    }, py::arg("input"));
 
     functional.def("tanh", [](const at::Tensor& input) {
-        return input.tanh();
-    });
+        return ag::tanh_autograd(input);
+    }, py::arg("input"));
 
-    functional.def("softmax", [](const at::Tensor& input, int64_t dim) {
-        int64_t ndim = input.dim();
-        if (dim < 0) dim += ndim;
-        auto max_result = input.max(dim, true);
-        at::Tensor max_vals = std::get<0>(max_result);
-        at::Tensor shifted = input - max_vals;
-        at::Tensor exp_vals = shifted.exp();
-        at::Tensor sum_exp = exp_vals.sum(dim, true);
-        return exp_vals / sum_exp;
-    }, py::arg("input"), py::arg("dim"));
-
-    functional.def("log_softmax", [](const at::Tensor& input, int64_t dim) {
-        int64_t ndim = input.dim();
-        if (dim < 0) dim += ndim;
-        auto max_result = input.max(dim, true);
-        at::Tensor max_vals = std::get<0>(max_result);
-        at::Tensor shifted = input - max_vals;
-        at::Tensor exp_vals = shifted.exp();
-        at::Tensor sum_exp = exp_vals.sum(dim, true);
-        return shifted - sum_exp.log();
-    }, py::arg("input"), py::arg("dim"));
+    functional.def("softmax", &pyops::softmax, py::arg("input"), py::arg("dim"));
+    functional.def("log_softmax", &pyops::log_softmax, py::arg("input"), py::arg("dim"));
 
     functional.def("dropout", [](const at::Tensor& input, double p, bool training, bool inplace) {
         (void)inplace;
-        if (!training || p == 0.0) {
-            return input;
+        if (p < 0.0 || p > 1.0) throw py::value_error("dropout probability must be in [0, 1]");
+        if (!training || p == 0.0) return input;
+        pyops::require_floating(input, "dropout");
+        // Bernoulli(1-p) keep-mask, scaled by 1/(1-p) (inverted dropout).  The
+        // mask is a constant w.r.t. autograd; multiplying the graph tensor by it
+        // keeps the gradient path (MulBackward).
+        at::Tensor mask;
+        {
+            torch::autograd::NoGradGuard ng;
+            at::Tensor r = torch::rand(input.sizes(), at::TensorOptions().dtype(input.dtype()));
+            at::Tensor ones = at::ones(input.sizes().vec(), at::TensorOptions().dtype(input.dtype()));
+            at::Tensor zeros = at::zeros(input.sizes().vec(), at::TensorOptions().dtype(input.dtype()));
+            mask = at::native::where(r.ge(at::Scalar(p)), ones, zeros);   // 1 where kept
         }
-        // Generate random mask: 1.0 where rand > p, 0.0 otherwise
-        // Avoid Bool->Float conversion by comparing floats directly
-        at::Tensor rand_vals = torch::rand(input.sizes());
-        // Create float mask: rand > p gives 1.0, else 0.0
-        // Use element-wise: (rand - p) > 0 ? 1 : 0 via relu + sign-like
-        float threshold = static_cast<float>(p);
-        float* rv = rand_vals.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < rand_vals.numel(); i++) {
-            rv[i] = rv[i] > threshold ? 1.0f : 0.0f;
-        }
-        return input * rand_vals / (1.0 - p);
+        at::Tensor kept = ag::mul_autograd(input, mask);
+        return ag::mul_scalar_autograd(kept, at::Scalar(1.0 / (1.0 - p)));
     }, py::arg("input"), py::arg("p") = 0.5, py::arg("training") = true, py::arg("inplace") = false);
 
     functional.def("linear", [](const at::Tensor& input, const at::Tensor& weight, py::object bias) {
-        at::Tensor output;
-        at::Tensor weight_t = weight.t();
-        if (input.dim() == 1) {
-            output = weight.mv(input);
-        } else {
-            output = input.matmul(weight_t);
-        }
-        if (!bias.is_none()) {
-            output = output + bias.cast<at::Tensor>();
-        }
-        return output;
+        at::Tensor out = ag::matmul_autograd(input, ag::t_autograd(weight));
+        if (!bias.is_none()) out = ag::add_autograd(out, bias.cast<at::Tensor>());
+        return out;
     }, py::arg("input"), py::arg("weight"), py::arg("bias") = py::none());
 
+    // cross_entropy / nll_loss / binary_cross_entropy / mse_loss / l1_loss:
+    // shared differentiable implementations (python/csrc/py_losses.h).  The
+    // previous bindings called the non-differentiable C++ loss modules, dropped
+    // `weight`, and CrossEntropyLoss misread int64 targets.
     functional.def("cross_entropy", [](const at::Tensor& input, const at::Tensor& target,
-                                        py::object weight, int64_t ignore_index,
-                                        const std::string& reduction, double label_smoothing) {
-        // Use CrossEntropyLoss module internally
-        torch::nn::Reduction red = torch::nn::Reduction::Mean;
-        if (reduction == "sum") red = torch::nn::Reduction::Sum;
-        else if (reduction == "none") red = torch::nn::Reduction::None;
-        torch::nn::CrossEntropyLoss loss_fn(red, ignore_index, label_smoothing);
-        return loss_fn.forward(input, target);
+                                       py::object weight, int64_t ignore_index,
+                                       const std::string& reduction, double label_smoothing) {
+        return pyloss::cross_entropy(input, target, pyloss::opt_tensor(weight), ignore_index, reduction, label_smoothing);
     }, py::arg("input"), py::arg("target"), py::arg("weight") = py::none(),
        py::arg("ignore_index") = -100, py::arg("reduction") = "mean",
        py::arg("label_smoothing") = 0.0);
 
     functional.def("nll_loss", [](const at::Tensor& input, const at::Tensor& target,
-                                   py::object weight, int64_t ignore_index,
-                                   const std::string& reduction) {
-        torch::nn::Reduction red = torch::nn::Reduction::Mean;
-        if (reduction == "sum") red = torch::nn::Reduction::Sum;
-        else if (reduction == "none") red = torch::nn::Reduction::None;
-        torch::nn::NLLLoss loss_fn(red, ignore_index);
-        return loss_fn.forward(input, target);
+                                  py::object weight, int64_t ignore_index,
+                                  const std::string& reduction) {
+        return pyloss::nll(input, target, pyloss::opt_tensor(weight), ignore_index, reduction);
     }, py::arg("input"), py::arg("target"), py::arg("weight") = py::none(),
        py::arg("ignore_index") = -100, py::arg("reduction") = "mean");
 
     functional.def("binary_cross_entropy", [](const at::Tensor& input, const at::Tensor& target,
-                                               py::object weight, const std::string& reduction) {
-        torch::nn::Reduction red = torch::nn::Reduction::Mean;
-        if (reduction == "sum") red = torch::nn::Reduction::Sum;
-        else if (reduction == "none") red = torch::nn::Reduction::None;
-        torch::nn::BCELoss loss_fn(red);
-        return loss_fn.forward(input, target);
+                                              py::object weight, const std::string& reduction) {
+        return pyloss::bce(input, target, pyloss::opt_tensor(weight), reduction);
     }, py::arg("input"), py::arg("target"), py::arg("weight") = py::none(),
        py::arg("reduction") = "mean");
 
     functional.def("pad", [](const at::Tensor& input, std::vector<int64_t> pad, const std::string& mode, double value) {
-        // Constant padding for N-d tensors
-        // pad format: (left, right) for 1D last dim, (left, right, top, bottom) for 2D last 2 dims
-        at::Tensor result = input;
-
-        int64_t ndim = input.dim();
-        int64_t num_pad_dims = static_cast<int64_t>(pad.size()) / 2;
-
-        // Build output shape
-        std::vector<int64_t> out_shape(input.sizes().begin(), input.sizes().end());
+        // Only constant padding is implemented; reflect/replicate/circular used
+        // to silently produce constant padding (wrong values) — refuse instead.
+        if (mode != "constant") {
+            throw std::runtime_error("F.pad: mode '" + mode + "' is not supported (only 'constant'); "
+                                     "reflect/replicate/circular padding is not implemented");
+        }
+        if (pad.size() % 2 != 0) throw py::value_error("F.pad: padding length must be even");
+        for (int64_t p : pad) if (p < 0) throw std::runtime_error("F.pad: negative padding is not supported");
+        const int64_t ndim = input.dim();
+        const int64_t num_pad_dims = static_cast<int64_t>(pad.size()) / 2;
+        if (num_pad_dims > ndim) throw py::value_error("F.pad: padding covers more dimensions than the input has");
+        // concatenate constant blocks around the input along each padded dim:
+        // the graph goes through cat (CatBackward routes the gradient to input)
+        at::Tensor x = input;
         for (int64_t i = 0; i < num_pad_dims; ++i) {
-            int64_t dim = ndim - 1 - i;  // pad starts from last dim
-            int64_t pad_before = pad[2 * i];
-            int64_t pad_after = pad[2 * i + 1];
-            out_shape[dim] += pad_before + pad_after;
+            const int64_t dim = ndim - 1 - i;
+            const int64_t before = pad[2 * i], after = pad[2 * i + 1];
+            if (before == 0 && after == 0) continue;
+            std::vector<at::Tensor> parts;
+            auto block = [&](int64_t n) {
+                std::vector<int64_t> shp(x.sizes().begin(), x.sizes().end());
+                shp[static_cast<size_t>(dim)] = n;
+                return torch::full(shp, value, at::TensorOptions().dtype(x.dtype()));
+            };
+            if (before > 0) parts.push_back(block(before));
+            parts.push_back(x);
+            if (after > 0) parts.push_back(block(after));
+            x = pyops::cat(parts, dim);
         }
-
-        at::Tensor output = torch::full(out_shape, value, at::TensorOptions().dtype(input.dtype()));
-
-        // Copy input into the right position
-        // Build slice indices
-        std::vector<std::pair<int64_t, int64_t>> slices;
-        for (int64_t d = 0; d < ndim; ++d) {
-            slices.push_back({0, input.size(d)});
-        }
-        for (int64_t i = 0; i < num_pad_dims; ++i) {
-            int64_t dim = ndim - 1 - i;
-            int64_t pad_before = pad[2 * i];
-            slices[dim] = {pad_before, pad_before + input.size(dim)};
-        }
-
-        // Use slice operations to copy
-        at::Tensor dst = output;
-        at::Tensor src = input;
-        for (int64_t d = 0; d < ndim; ++d) {
-            dst = dst.slice(d, slices[d].first, slices[d].second);
-        }
-        dst.copy_(src);
-
-        return output;
+        return x;
     }, py::arg("input"), py::arg("pad"), py::arg("mode") = "constant", py::arg("value") = 0.0);
 
     functional.def("mse_loss", [](const at::Tensor& input, const at::Tensor& target, const std::string& reduction) {
-        at::Tensor diff = input - target;
-        at::Tensor loss = diff * diff;
-        if (reduction == "mean") {
-            return loss.mean();
-        } else if (reduction == "sum") {
-            return loss.sum();
-        }
-        return loss;
+        return pyloss::mse(input, target, reduction);
     }, py::arg("input"), py::arg("target"), py::arg("reduction") = "mean");
 
     functional.def("l1_loss", [](const at::Tensor& input, const at::Tensor& target, const std::string& reduction) {
-        at::Tensor diff = (input - target).abs();
-        if (reduction == "mean") {
-            return diff.mean();
-        } else if (reduction == "sum") {
-            return diff.sum();
-        }
-        return diff;
+        return pyloss::l1(input, target, reduction);
     }, py::arg("input"), py::arg("target"), py::arg("reduction") = "mean");
 
     // ========================================================================
@@ -667,28 +620,61 @@ void init_nn_bindings(py::module& m) {
     // ========================================================================
     py::module utils = m.def_submodule("utils", "NN utilities");
 
-    utils.def("clip_grad_norm_", [](py::list params, double max_norm, double norm_type) {
-        // Collect parameter tensors, compute total norm, then clip
-        double total_norm = 0.0;
+    utils.def("clip_grad_norm_", [](py::object parameters, double max_norm, double norm_type) {
+        // total_norm follows torch.nn.utils.clip_grad_norm_: for norm_type=inf it
+        // is max |grad| (the old version always computed the L2 norm regardless
+        // of norm_type, so gradient clipping used the wrong scale).
+        // Gradients are read in their own dtype (float64 gradients were read as
+        // float32: total_norm 2.125 instead of 5 for [3,-4]), any iterable of
+        // tensors is accepted (torch passes generators), the real .grad is scaled
+        // in place (a non-contiguous gradient was scaled in a temporary copy) and
+        // inf is recognised by its bit pattern (std::isinf folds under the E2K
+        // -ffast flags) — audit PT-AUDIT-A07-031/032.
         std::vector<at::Tensor> grads;
-        for (auto& t : params) {
-            at::Tensor tensor = t.cast<at::Tensor>();
-            // Parameters from Python are the data tensors; we need to check grad
-            // In our framework, grad is stored on the tensor
-            at::Tensor g = tensor.grad();
-            if (g.defined()) {
-                grads.push_back(g);
-                const float* gd = g.data_ptr<float>();
-                for (int64_t i = 0; i < g.numel(); i++) {
-                    total_norm += (double)gd[i] * gd[i];
-                }
+        auto collect = [&](py::handle h) {
+            at::Tensor g = h.cast<at::Tensor>().grad();
+            if (!g.defined()) return;
+            if (g.dtype() != c10::ScalarType::Float && g.dtype() != c10::ScalarType::Double) {
+                throw py::type_error("clip_grad_norm_: only float32/float64 gradients are supported (got " +
+                                     std::string(c10::toString(g.dtype())) + ")");
             }
+            grads.push_back(g);
+        };
+        if (py::isinstance<at::Tensor>(parameters)) {
+            collect(parameters);
+        } else {
+            for (auto h : parameters) collect(h);
         }
-        total_norm = std::sqrt(total_norm);
-        double clip_coef = max_norm / (total_norm + 1e-6);
+        const bool inf_norm = pyfp::is_inf(norm_type);
+        if (inf_norm ? norm_type < 0 : !(norm_type > 0)) {
+            throw py::value_error("clip_grad_norm_: norm_type must be positive or inf");
+        }
+        double total_norm = 0.0;
+        for (const auto& g : grads) {
+            const at::Tensor c = g.is_contiguous() ? g : g.contiguous();
+            const int64_t n = c.numel();
+            auto accumulate = [&](const auto* d) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const double a = std::fabs(static_cast<double>(d[i]));
+                    if (inf_norm) total_norm = std::max(total_norm, a);
+                    else if (norm_type == 1.0) total_norm += a;
+                    else total_norm += std::pow(a, norm_type);
+                }
+            };
+            if (c.dtype() == c10::ScalarType::Float) accumulate(c.data_ptr<float>());
+            else accumulate(c.data_ptr<double>());
+        }
+        if (!inf_norm && norm_type != 1.0) total_norm = std::pow(total_norm, 1.0 / norm_type);
+        const double clip_coef = max_norm / (total_norm + 1e-6);
         if (clip_coef < 1.0) {
             for (auto& g : grads) {
-                g.mul_(at::Scalar(clip_coef));
+                if (g.is_contiguous()) {
+                    g.mul_(at::Scalar(clip_coef));
+                } else {
+                    at::Tensor c = g.contiguous();
+                    c.mul_(at::Scalar(clip_coef));
+                    g.copy_(c);
+                }
             }
         }
         return total_norm;
@@ -707,64 +693,90 @@ void init_nn_bindings(py::module& m) {
         return tensor;
     });
 
-    m.def("uniform_", [](at::Tensor& tensor, double a, double b) {
-        float* data = tensor.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < tensor.numel(); ++i) {
-            double r = static_cast<double>(::rand()) / RAND_MAX;
-            data[i] = static_cast<float>(a + r * (b - a));
+    // Initialisers write raw values and must honour dtype and strides.  The old
+    // loops reinterpreted every dtype as float32 (float64 tensors got garbage),
+    // ignored strides, and normal_ divided by (RAND_MAX + 1): a signed-int
+    // overflow on glibc (RAND_MAX = 2^31-1) that made u1 negative, so every
+    // element of nn.init.normal_ became NaN (audit PT-AUDIT-A07-019).
+    // The random source stays the C library rand() (seeded by manual_seed).
+    auto rnd01 = []() { return static_cast<double>(::rand()) / static_cast<double>(RAND_MAX); };
+    auto rnd01_open = []() {  // (0, 1]: safe for log()
+        return (static_cast<double>(::rand()) + 1.0) / (static_cast<double>(RAND_MAX) + 1.0);
+    };
+    auto init_fill = [](at::Tensor& t, const char* op, const std::function<double()>& gen) {
+        if (t.dtype() != c10::ScalarType::Float && t.dtype() != c10::ScalarType::Double) {
+            throw py::type_error(std::string(op) + ": only float32/float64 tensors are supported (got " +
+                                 c10::toString(t.dtype()) + ")");
         }
+        at::Tensor c = t.is_contiguous() ? t : t.contiguous();
+        const int64_t n = c.numel();
+        if (c.dtype() == c10::ScalarType::Float) {
+            float* d = c.mutable_data_ptr<float>();
+            for (int64_t i = 0; i < n; ++i) d[i] = static_cast<float>(gen());
+        } else {
+            double* d = c.mutable_data_ptr<double>();
+            for (int64_t i = 0; i < n; ++i) d[i] = gen();
+        }
+        if (!pyops::same_impl(c, t)) t.copy_(c);
+    };
+    // PyTorch fan computation: receptive field = prod(size[2:])
+    auto fans = [](const at::Tensor& t) {
+        if (t.dim() < 2) throw py::value_error("Fan in and fan out can not be computed for tensor with fewer than 2 dimensions");
+        int64_t rf = 1;
+        for (int64_t d = 2; d < t.dim(); ++d) rf *= t.size(d);
+        return std::make_pair(t.size(1) * rf, t.size(0) * rf);
+    };
+
+    m.def("uniform_", [init_fill, rnd01](at::Tensor& tensor, double a, double b) {
+        init_fill(tensor, "uniform_", [&]() { return a + rnd01() * (b - a); });
         return tensor;
     }, py::arg("tensor"), py::arg("a") = 0.0, py::arg("b") = 1.0);
 
-    m.def("normal_", [](at::Tensor& tensor, double mean, double std_val) {
-        float* data = tensor.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < tensor.numel(); ++i) {
-            double u1 = static_cast<double>(::rand() + 1) / (RAND_MAX + 1);
-            double u2 = static_cast<double>(::rand()) / RAND_MAX;
-            double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2);
-            data[i] = static_cast<float>(mean + std_val * z);
-        }
+    m.def("normal_", [init_fill, rnd01, rnd01_open](at::Tensor& tensor, double mean, double std_val) {
+        init_fill(tensor, "normal_", [&]() {
+            const double u1 = rnd01_open();
+            const double u2 = rnd01();
+            return mean + std_val * std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2);
+        });
         return tensor;
     }, py::arg("tensor"), py::arg("mean") = 0.0, py::arg("std") = 1.0);
 
-    m.def("xavier_uniform_", [](at::Tensor& tensor, double gain) {
-        auto size = tensor.sizes();
-        int64_t fan_in = size.size() > 1 ? size[1] : size[0];
-        int64_t fan_out = size[0];
-        double std_val = gain * std::sqrt(2.0 / static_cast<double>(fan_in + fan_out));
-        double a = std::sqrt(3.0) * std_val;
-        float* data = tensor.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < tensor.numel(); ++i) {
-            double r = static_cast<double>(::rand()) / RAND_MAX;
-            data[i] = static_cast<float>(-a + r * 2.0 * a);
-        }
+    m.def("xavier_uniform_", [init_fill, rnd01, fans](at::Tensor& tensor, double gain) {
+        auto f = fans(tensor);
+        const double std_val = gain * std::sqrt(2.0 / static_cast<double>(f.first + f.second));
+        const double a = std::sqrt(3.0) * std_val;
+        init_fill(tensor, "xavier_uniform_", [&]() { return -a + rnd01() * 2.0 * a; });
         return tensor;
     }, py::arg("tensor"), py::arg("gain") = 1.0);
 
-    m.def("kaiming_uniform_", [](at::Tensor& tensor, double a, const std::string& mode, const std::string& nonlinearity) {
+    m.def("kaiming_uniform_", [init_fill, rnd01, fans](at::Tensor& tensor, double a, const std::string& mode,
+                                                       const std::string& nonlinearity) {
+        if (mode != "fan_in" && mode != "fan_out") throw py::value_error("kaiming_uniform_: mode must be 'fan_in' or 'fan_out'");
         (void)nonlinearity;
-        auto size = tensor.sizes();
-        int64_t fan = (mode == "fan_out") ? size[0] : (size.size() > 1 ? size[1] : size[0]);
-        double std_val = std::sqrt(2.0 / ((1.0 + a * a) * static_cast<double>(fan)));
-        double bound = std::sqrt(3.0) * std_val;
-        float* data = tensor.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < tensor.numel(); ++i) {
-            double r = static_cast<double>(::rand()) / RAND_MAX;
-            data[i] = static_cast<float>(-bound + r * 2.0 * bound);
-        }
+        auto f = fans(tensor);
+        const int64_t fan = (mode == "fan_out") ? f.second : f.first;
+        const double std_val = std::sqrt(2.0 / ((1.0 + a * a) * static_cast<double>(fan)));
+        const double bound = std::sqrt(3.0) * std_val;
+        init_fill(tensor, "kaiming_uniform_", [&]() { return -bound + rnd01() * 2.0 * bound; });
         return tensor;
     }, py::arg("tensor"), py::arg("a") = 0.0, py::arg("mode") = "fan_in", py::arg("nonlinearity") = "leaky_relu");
 
     // orthogonal_ initialization (via QR decomposition approximation)
     m.def("orthogonal_", [](at::Tensor& tensor, double gain) {
         // Simple orthogonal init: fill with random normal, then orthogonalize via Gram-Schmidt
-        int64_t rows = tensor.size(0);
-        int64_t cols = tensor.numel() / rows;
-        float* data = tensor.mutable_data_ptr<float>();
+        if (tensor.dtype() != c10::ScalarType::Float) {
+            throw py::type_error(std::string("orthogonal_: only float32 tensors are supported (got ") +
+                                 c10::toString(tensor.dtype()) + ")");
+        }
+        if (tensor.dim() < 2) throw py::value_error("orthogonal_: only tensors with 2 or more dimensions are supported");
+        at::Tensor work = tensor.is_contiguous() ? tensor : tensor.contiguous();
+        int64_t rows = work.size(0);
+        int64_t cols = work.numel() / rows;
+        float* data = work.mutable_data_ptr<float>();
 
         // Fill with random normal
-        for (int64_t i = 0; i < tensor.numel(); ++i) {
-            double u1 = (double)(::rand() + 1) / (RAND_MAX + 1.0);
+        for (int64_t i = 0; i < work.numel(); ++i) {
+            double u1 = ((double)::rand() + 1.0) / ((double)RAND_MAX + 1.0);
             double u2 = (double)::rand() / RAND_MAX;
             data[i] = (float)(std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2));
         }
@@ -811,6 +823,7 @@ void init_nn_bindings(py::module& m) {
             }
         }
 
+        if (!pyops::same_impl(work, tensor)) tensor.copy_(work);
         return tensor;
     }, py::arg("tensor"), py::arg("gain") = 1.0);
 }

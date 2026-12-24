@@ -111,6 +111,10 @@ void init_autograd_bindings(py::module& m) {
     // backward function - uses tensor_backward from autograd.h
     m.def("backward", [](const at::Tensor& tensor, py::object grad_tensor,
                          bool retain_graph, bool create_graph) {
+        // PyTorch raises for a root without grad; the engine silently did nothing.
+        if (!tensor.requires_grad()) {
+            throw std::runtime_error("element 0 of tensors does not require grad and does not have a grad_fn");
+        }
         if (grad_tensor.is_none()) {
             torch::autograd::tensor_backward(tensor, at::Tensor(), retain_graph, create_graph);
         } else {
