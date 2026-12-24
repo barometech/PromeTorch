@@ -21,7 +21,10 @@
 
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
+#include "torch/autograd/function.h"
+#include "torch/csrc/autograd/autograd_meta.h"
 #include "torch/nn/module.h"
+#include <chrono>
 #include <vector>
 #include <mutex>
 #include <condition_variable>
@@ -93,8 +96,100 @@ protected:
 using ProcessGroupPtr = std::shared_ptr<ProcessGroup>;
 
 // ============================================================================
+// Helpers shared by the in-process backends
+// ============================================================================
+namespace pg_detail {
+
+// The in-process collectives operate on raw float32 storage: another dtype
+// would be reinterpreted byte-wise, a strided view would be read/written
+// outside its elements.
+inline void check_tensor(const at::Tensor& t, const char* what) {
+    if (!t.defined()) throw std::runtime_error(std::string(what) + ": undefined tensor");
+    if (t.dtype() != c10::ScalarType::Float)
+        throw std::runtime_error(std::string(what) + ": only float32 tensors are supported (got " +
+                                 c10::toString(t.dtype()) + ")");
+    if (!t.is_contiguous())
+        throw std::runtime_error(std::string(what) + ": tensor must be contiguous");
+}
+
+// Reduces `bufs` (all of length n) into `out` (resized to n for this call).
+inline void reduce_into(std::vector<float>& out, const std::vector<std::vector<float>>& bufs,
+                        int64_t n, ReduceOp op) {
+    const int W = (int)bufs.size();
+    switch (op) {
+        case ReduceOp::SUM:
+        case ReduceOp::AVG:
+            out.assign((size_t)n, 0.0f);
+            for (int r = 0; r < W; ++r)
+                for (int64_t i = 0; i < n; ++i) out[(size_t)i] += bufs[(size_t)r][(size_t)i];
+            if (op == ReduceOp::AVG) {
+                float inv = 1.0f / static_cast<float>(W);
+                for (int64_t i = 0; i < n; ++i) out[(size_t)i] *= inv;
+            }
+            break;
+        case ReduceOp::MAX:
+            out = bufs[0];
+            for (int r = 1; r < W; ++r)
+                for (int64_t i = 0; i < n; ++i) out[(size_t)i] = std::max(out[(size_t)i], bufs[(size_t)r][(size_t)i]);
+            break;
+        case ReduceOp::MIN:
+            out = bufs[0];
+            for (int r = 1; r < W; ++r)
+                for (int64_t i = 0; i < n; ++i) out[(size_t)i] = std::min(out[(size_t)i], bufs[(size_t)r][(size_t)i]);
+            break;
+    }
+}
+
+// Every rank calls this after the deposit barrier: all ranks see the same
+// element counts and therefore all throw (nobody is left waiting).
+inline void check_counts(const std::vector<int64_t>& counts, int64_t mine, int rank, const char* what) {
+    for (size_t r = 0; r < counts.size(); ++r) {
+        if (counts[r] != mine)
+            throw std::runtime_error(std::string(what) + ": rank " + std::to_string(r) + " passed " +
+                                     std::to_string(counts[r]) + " elements, rank " +
+                                     std::to_string(rank) + " passed " + std::to_string(mine) +
+                                     " (tensor sizes differ between ranks)");
+    }
+}
+inline void check_counts(const std::vector<std::vector<float>>& bufs, int64_t mine, int rank, const char* what) {
+    std::vector<int64_t> c;
+    for (const auto& b : bufs) c.push_back((int64_t)b.size());
+    check_counts(c, mine, rank, what);
+}
+
+// Bounded, failure-aware generation barrier for the ranks (threads) of ONE process.
+inline void timed_barrier(std::mutex& m, std::condition_variable& cv, int& count, int& generation,
+                          bool& broken, int world_size, int timeout_ms) {
+    std::unique_lock<std::mutex> lock(m);
+    if (broken) throw std::runtime_error("shared_memory process group is unusable after an earlier failure");
+    int gen = generation;
+    count++;
+    if (count >= world_size) {
+        count = 0;
+        generation++;
+        cv.notify_all();
+        return;
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    if (!cv.wait_until(lock, deadline, [&] { return generation > gen || broken; })) {
+        int arrived = count;
+        broken = true;
+        cv.notify_all();
+        throw std::runtime_error("shared_memory barrier: only " + std::to_string(arrived) + " of " +
+                                 std::to_string(world_size) + " ranks arrived within " +
+                                 std::to_string(timeout_ms / 1000) + " s. The shared_memory/gloo "
+                                 "backend only connects ranks that are threads of ONE process; separate "
+                                 "processes need the TCP process group (torch/distributed/ddp.h).");
+    }
+    if (broken) throw std::runtime_error("shared_memory process group is unusable after an earlier failure");
+}
+
+}  // namespace pg_detail
+
+// ============================================================================
 // SharedMemoryBackend — intra-process, works on CPU (always available)
 // ============================================================================
+// All ranks must be threads of the same process (they share SharedState).
 
 class SharedMemoryBackend : public ProcessGroup {
 public:
@@ -103,24 +198,19 @@ public:
         std::mutex mutex;
         std::vector<std::vector<float>> buffers;
         std::vector<float> result_buffer;
+        std::vector<int64_t> counts;   // element count per rank (broadcast)
 
         std::mutex barrier_mutex;
         std::condition_variable barrier_cv;
         int barrier_count = 0;
         int barrier_generation = 0;
         int world_size = 1;
+        int timeout_ms = 300000;   // every wait is bounded (same default as DDPConfig)
+        bool broken = false;
 
         void barrier_wait() {
-            std::unique_lock<std::mutex> lock(barrier_mutex);
-            int gen = barrier_generation;
-            barrier_count++;
-            if (barrier_count >= world_size) {
-                barrier_count = 0;
-                barrier_generation++;
-                barrier_cv.notify_all();
-            } else {
-                barrier_cv.wait(lock, [&] { return barrier_generation > gen; });
-            }
+            pg_detail::timed_barrier(barrier_mutex, barrier_cv, barrier_count, barrier_generation,
+                                     broken, world_size, timeout_ms);
         }
     };
 
@@ -129,52 +219,35 @@ public:
         , state_(std::move(state))
     {}
 
+    // Bound of every collective wait (shared by all ranks of the group).
+#define PT_SHM_PG_HAS_TIMEOUT 1
+    void set_timeout_ms(int ms) { state_->timeout_ms = ms > 0 ? ms : 1; }
+    int timeout_ms() const { return state_->timeout_ms; }
+
     void all_reduce(at::Tensor& tensor, ReduceOp op = ReduceOp::SUM) override {
-        int64_t numel = tensor.numel();
-        size_t nbytes = numel * sizeof(float);
+        pg_detail::check_tensor(tensor, "SharedMemoryBackend::all_reduce");
+        const int64_t numel = tensor.numel();
+        const size_t nbytes = numel * sizeof(float);
 
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
             if (state_->buffers.size() != static_cast<size_t>(world_size_)) {
                 state_->buffers.resize(world_size_);
-                state_->result_buffer.resize(numel);
             }
-            state_->buffers[rank_].resize(numel);
-            std::memcpy(state_->buffers[rank_].data(), tensor.data_ptr<float>(), nbytes);
+            const float* src = tensor.data_ptr<float>();
+            state_->buffers[rank_].assign(src, src + numel);
         }
 
         state_->barrier_wait();
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            pg_detail::check_counts(state_->buffers, numel, rank_, "SharedMemoryBackend::all_reduce");
+        }
 
-        // Rank 0 computes reduction
+        // Rank 0 computes reduction (result buffer sized for THIS call)
         if (rank_ == 0) {
             std::lock_guard<std::mutex> lock(state_->mutex);
-            std::fill(state_->result_buffer.begin(), state_->result_buffer.end(), 0.0f);
-
-            switch (op) {
-                case ReduceOp::SUM:
-                case ReduceOp::AVG:
-                    for (int r = 0; r < world_size_; ++r)
-                        for (int64_t i = 0; i < numel; ++i)
-                            state_->result_buffer[i] += state_->buffers[r][i];
-                    if (op == ReduceOp::AVG) {
-                        float inv = 1.0f / static_cast<float>(world_size_);
-                        for (int64_t i = 0; i < numel; ++i)
-                            state_->result_buffer[i] *= inv;
-                    }
-                    break;
-                case ReduceOp::MAX:
-                    state_->result_buffer = state_->buffers[0];
-                    for (int r = 1; r < world_size_; ++r)
-                        for (int64_t i = 0; i < numel; ++i)
-                            state_->result_buffer[i] = std::max(state_->result_buffer[i], state_->buffers[r][i]);
-                    break;
-                case ReduceOp::MIN:
-                    state_->result_buffer = state_->buffers[0];
-                    for (int r = 1; r < world_size_; ++r)
-                        for (int64_t i = 0; i < numel; ++i)
-                            state_->result_buffer[i] = std::min(state_->result_buffer[i], state_->buffers[r][i]);
-                    break;
-            }
+            pg_detail::reduce_into(state_->result_buffer, state_->buffers, numel, op);
         }
 
         state_->barrier_wait();
@@ -188,19 +261,31 @@ public:
     }
 
     void broadcast(at::Tensor& tensor, int src = 0) override {
-        if (rank_ == src) {
+        pg_detail::check_tensor(tensor, "SharedMemoryBackend::broadcast");
+        if (src < 0 || src >= world_size_) throw std::runtime_error("SharedMemoryBackend::broadcast: bad src");
+        const int64_t numel = tensor.numel();
+        {
             std::lock_guard<std::mutex> lock(state_->mutex);
-            state_->result_buffer.resize(tensor.numel());
-            std::memcpy(state_->result_buffer.data(), tensor.data_ptr<float>(),
-                       tensor.numel() * sizeof(float));
+            if (state_->counts.size() != static_cast<size_t>(world_size_)) {
+                state_->counts.resize(world_size_);
+            }
+            // every rank records its element count; the source also its data
+            state_->counts[rank_] = numel;
+            if (rank_ == src) {
+                const float* p = tensor.data_ptr<float>();
+                state_->result_buffer.assign(p, p + numel);
+            }
         }
 
         state_->barrier_wait();
 
-        if (rank_ != src) {
+        {
             std::lock_guard<std::mutex> lock(state_->mutex);
-            std::memcpy(tensor.mutable_data_ptr<float>(), state_->result_buffer.data(),
-                       tensor.numel() * sizeof(float));
+            pg_detail::check_counts(state_->counts, numel, rank_, "SharedMemoryBackend::broadcast");
+            if (rank_ != src) {
+                std::memcpy(tensor.mutable_data_ptr<float>(), state_->result_buffer.data(),
+                           (size_t)numel * sizeof(float));
+            }
         }
 
         state_->barrier_wait();
@@ -400,12 +485,16 @@ public:
 
     // Initialize distributed context
     void init(int world_size) {
+        if (world_size < 1) throw std::runtime_error("DistributedContext::init: world_size must be >= 1");
         std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> block(barrier_mutex_);
         world_size_ = world_size;
         initialized_ = true;
         barrier_count_ = 0;
         barrier_generation_ = 0;
+        broken_ = false;
         buffers_.clear();
+        counts_.clear();
     }
 
     void finalize() {
@@ -413,10 +502,14 @@ public:
         initialized_ = false;
         world_size_ = 1;
         buffers_.clear();
+        counts_.clear();
     }
 
     bool is_initialized() const { return initialized_; }
     int world_size() const { return world_size_; }
+
+    // Bound of every wait (ranks are threads of this process).
+    void set_timeout_ms(int ms) { timeout_ms_ = ms > 0 ? ms : 1; }
 
     // ================================================================
     // AllReduce: all ranks contribute a tensor, all get the reduced result
@@ -424,54 +517,32 @@ public:
 
     // Synchronous AllReduce (called from each rank's thread)
     void all_reduce(at::Tensor& tensor, int rank, ReduceOp op = ReduceOp::SUM) {
-        int64_t numel = tensor.numel();
-        size_t nbytes = numel * sizeof(float);
+        pg_detail::check_tensor(tensor, "dist::all_reduce");
+        check_rank(rank);
+        const int64_t numel = tensor.numel();
+        const size_t nbytes = numel * sizeof(float);
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            // Initialize buffer on first call
             if (buffers_.size() != static_cast<size_t>(world_size_)) {
                 buffers_.resize(world_size_);
-                result_buffer_.resize(numel);
             }
             // Copy this rank's data into shared buffer
-            buffers_[rank].resize(numel);
-            std::memcpy(buffers_[rank].data(), tensor.data_ptr<float>(), nbytes);
+            const float* src = tensor.data_ptr<float>();
+            buffers_[rank].assign(src, src + numel);
         }
 
         // Barrier — wait for all ranks
         barrier();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pg_detail::check_counts(buffers_, numel, rank, "dist::all_reduce");
+        }
 
-        // Rank 0 computes the reduction
+        // Rank 0 computes the reduction (result buffer sized for THIS call)
         if (rank == 0) {
             std::lock_guard<std::mutex> lock(mutex_);
-            std::fill(result_buffer_.begin(), result_buffer_.end(), 0.0f);
-
-            switch (op) {
-                case ReduceOp::SUM:
-                case ReduceOp::AVG:
-                    for (int r = 0; r < world_size_; ++r)
-                        for (int64_t i = 0; i < numel; ++i)
-                            result_buffer_[i] += buffers_[r][i];
-                    if (op == ReduceOp::AVG) {
-                        float inv = 1.0f / static_cast<float>(world_size_);
-                        for (int64_t i = 0; i < numel; ++i)
-                            result_buffer_[i] *= inv;
-                    }
-                    break;
-                case ReduceOp::MAX:
-                    result_buffer_ = buffers_[0];
-                    for (int r = 1; r < world_size_; ++r)
-                        for (int64_t i = 0; i < numel; ++i)
-                            result_buffer_[i] = std::max(result_buffer_[i], buffers_[r][i]);
-                    break;
-                case ReduceOp::MIN:
-                    result_buffer_ = buffers_[0];
-                    for (int r = 1; r < world_size_; ++r)
-                        for (int64_t i = 0; i < numel; ++i)
-                            result_buffer_[i] = std::min(result_buffer_[i], buffers_[r][i]);
-                    break;
-            }
+            pg_detail::reduce_into(result_buffer_, buffers_, numel, op);
         }
 
         // Barrier — wait for reduction to complete
@@ -492,39 +563,41 @@ public:
     // ================================================================
 
     void broadcast(at::Tensor& tensor, int rank, int src = 0) {
-        if (rank == src) {
+        pg_detail::check_tensor(tensor, "dist::broadcast");
+        check_rank(rank);
+        check_rank(src);
+        const int64_t numel = tensor.numel();
+        {
             std::lock_guard<std::mutex> lock(mutex_);
-            result_buffer_.resize(tensor.numel());
-            std::memcpy(result_buffer_.data(), tensor.data_ptr<float>(),
-                       tensor.numel() * sizeof(float));
+            if (counts_.size() != static_cast<size_t>(world_size_)) counts_.resize(world_size_);
+            counts_[rank] = numel;
+            if (rank == src) {
+                const float* p = tensor.data_ptr<float>();
+                result_buffer_.assign(p, p + numel);
+            }
         }
 
         barrier();
 
-        if (rank != src) {
+        {
             std::lock_guard<std::mutex> lock(mutex_);
-            std::memcpy(tensor.mutable_data_ptr<float>(), result_buffer_.data(),
-                       tensor.numel() * sizeof(float));
+            pg_detail::check_counts(counts_, numel, rank, "dist::broadcast");
+            if (rank != src) {
+                std::memcpy(tensor.mutable_data_ptr<float>(), result_buffer_.data(),
+                           (size_t)numel * sizeof(float));
+            }
         }
 
         barrier();
     }
 
     // ================================================================
-    // Barrier: wait for all ranks
+    // Barrier: wait for all ranks (bounded by the timeout)
     // ================================================================
 
     void barrier() {
-        std::unique_lock<std::mutex> lock(barrier_mutex_);
-        int gen = barrier_generation_;
-        barrier_count_++;
-        if (barrier_count_ >= world_size_) {
-            barrier_count_ = 0;
-            barrier_generation_++;
-            barrier_cv_.notify_all();
-        } else {
-            barrier_cv_.wait(lock, [&] { return barrier_generation_ > gen; });
-        }
+        pg_detail::timed_barrier(barrier_mutex_, barrier_cv_, barrier_count_, barrier_generation_,
+                                 broken_, world_size_, timeout_ms_);
     }
 
     // ================================================================
@@ -543,18 +616,27 @@ public:
 private:
     DistributedContext() = default;
 
+    void check_rank(int rank) const {
+        if (rank < 0 || rank >= world_size_)
+            throw std::runtime_error("dist: rank " + std::to_string(rank) + " out of range [0, " +
+                                     std::to_string(world_size_) + ")");
+    }
+
     bool initialized_ = false;
     int world_size_ = 1;
 
     std::mutex mutex_;
     std::vector<std::vector<float>> buffers_;
     std::vector<float> result_buffer_;
+    std::vector<int64_t> counts_;
 
     // Barrier state
     std::mutex barrier_mutex_;
     std::condition_variable barrier_cv_;
     int barrier_count_ = 0;
     int barrier_generation_ = 0;
+    bool broken_ = false;
+    int timeout_ms_ = 300000;
 };
 
 // ============================================================================
@@ -641,51 +723,14 @@ public:
     // gradient accumulation across micro-batches).
     void finish_gradient_synchronization() {
         if (!require_grad_sync_) return;
-
-        auto params = module_->parameters(/*recurse=*/true);
-        int ws = process_group_->world_size();
-
-        for (auto* param : params) {
-            if (!param->data().requires_grad()) continue;
-
-            auto* meta = param->data().autograd_meta();
-            if (!meta || !meta->grad_) continue;
-
-            // Wrap the shared_ptr<TensorImpl> grad into a Tensor for AllReduce
-            at::Tensor grad_tensor(meta->grad_);
-            if (!grad_tensor.defined() || grad_tensor.numel() == 0) continue;
-
-            // AllReduce: SUM gradients across all ranks
-            process_group_->all_reduce(grad_tensor, ReduceOp::SUM);
-
-            // Average by world_size (divide in-place)
-            float inv_ws = 1.0f / static_cast<float>(ws);
-            float* gdata = grad_tensor.mutable_data_ptr<float>();
-            int64_t numel = grad_tensor.numel();
-            for (int64_t i = 0; i < numel; ++i) {
-                gdata[i] *= inv_ws;
-            }
-        }
+        sync_all_grads(ReduceOp::SUM, /*divide=*/true);
     }
 
     // Convenience: sync gradients using ReduceOp::AVG directly.
     // No-op when require_grad_sync_ is false (DDPNoSyncGuard).
     void sync_gradients() {
         if (!require_grad_sync_) return;
-
-        auto params = module_->parameters(/*recurse=*/true);
-
-        for (auto* param : params) {
-            if (!param->data().requires_grad()) continue;
-
-            auto* meta = param->data().autograd_meta();
-            if (!meta || !meta->grad_) continue;
-
-            at::Tensor grad_tensor(meta->grad_);
-            if (!grad_tensor.defined() || grad_tensor.numel() == 0) continue;
-
-            process_group_->all_reduce(grad_tensor, ReduceOp::AVG);
-        }
+        sync_all_grads(ReduceOp::AVG, /*divide=*/false);
     }
 
     // Access the wrapped module
@@ -704,11 +749,64 @@ private:
     // legacy behaviour (every call performs AllReduce).
     bool require_grad_sync_ = true;
 
+    // Every rank must issue the SAME sequence of collectives. Which parameters
+    // hold a gradient differs between ranks when a parameter is unused on some
+    // of them; iterating "params that have a grad" paired unrelated tensors
+    // across ranks. Protocol: unique trainable parameters in registration order
+    // (tied weights once) -> all-reduce a has-grad flag per parameter -> the
+    // parameters that have a gradient on some rank are reduced on every rank,
+    // a missing local gradient contributing zeros (PyTorch DDP
+    // find_unused_parameters semantics); unused-everywhere parameters keep an
+    // undefined .grad.
+    void sync_all_grads(ReduceOp op, bool divide) {
+        auto params = module_->parameters(/*recurse=*/true);
+        std::vector<at::Tensor> uniq;
+        std::vector<const void*> seen;
+        for (auto* param : params) {
+            if (!param) continue;
+            at::Tensor& w = param->data();
+            if (!w.defined() || !w.requires_grad()) continue;
+            const void* key = w.getIntrusivePtr().get();
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            uniq.push_back(w);
+        }
+        if (uniq.empty()) return;
+        at::Tensor flags = at::zeros({(int64_t)uniq.size()});
+        float* fl = flags.mutable_data_ptr<float>();
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            auto* meta = uniq[i].autograd_meta();
+            fl[i] = (meta && meta->grad_ && at::Tensor(meta->grad_).numel() > 0) ? 1.0f : 0.0f;
+        }
+        process_group_->all_reduce(flags, ReduceOp::SUM);
+
+        const float inv_ws = 1.0f / static_cast<float>(process_group_->world_size());
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            if (fl[i] == 0.0f) continue;
+            at::Tensor& w = uniq[i];
+            auto* meta = w.autograd_meta();
+            at::Tensor g;
+            if (meta && meta->grad_) g = at::Tensor(meta->grad_);
+            if (!g.defined() || g.numel() == 0) {
+                g = at::zeros(w.sizes().vec());
+                torch::autograd::ensure_autograd_meta_impl(w)->grad_ = g.getIntrusivePtr();
+            }
+            at::Tensor gc = g.is_contiguous() ? g : g.contiguous();
+            process_group_->all_reduce(gc, op);
+            if (divide) {
+                float* gd = gc.mutable_data_ptr<float>();
+                for (int64_t k = 0; k < gc.numel(); ++k) gd[k] *= inv_ws;
+            }
+            if (gc.getIntrusivePtr().get() != g.getIntrusivePtr().get()) g.copy_(gc);
+        }
+    }
+
     // Broadcast all parameters from rank 0 to ensure identical starting weights
     void broadcast_params_from_rank0() {
         auto params = module_->parameters(/*recurse=*/true);
         for (auto* param : params) {
             at::Tensor& t = param->data();
+            if (!t.defined() || t.numel() == 0) continue;
             process_group_->broadcast(t, /*src=*/0);
         }
         // Also broadcast buffers (e.g., running_mean, running_var in BatchNorm)
@@ -758,9 +856,113 @@ private:
 // ============================================================================
 // SyncBatchNorm — BatchNorm with cross-rank mean/variance synchronization
 // ============================================================================
-// During training, computes local sum and sum-of-squares, AllReduces across
-// all ranks, then normalizes with the global statistics.
+// During training, computes the global mean and variance over all ranks
+// (two all-reduces), then normalizes with the global statistics.
 // Ensures consistent normalization across all ranks (important for DDP).
+// Differentiable (PyTorch SyncBatchNorm semantics): weight/bias gradients are
+// the LOCAL sums (DDP then averages them), the input gradient uses the
+// all-reduced sums of dy and dy*xhat, so every rank must run backward.
+
+namespace syncbn_detail {
+
+struct Saved {
+    ProcessGroupPtr pg;
+    bool batch_stats = true;      // statistics of this batch (training / no running stats)
+    bool affine = true;
+    int64_t N = 0, C = 0, S = 1;
+    float count = 1.0f;           // global number of elements per channel
+    std::vector<float> mean, inv_std, gamma, beta;
+    at::Tensor xhat;
+};
+
+// Hand-off from SyncBatchNorm::forward to SyncBNFunction::forward (same thread).
+inline std::shared_ptr<Saved>& pending() {
+    static thread_local std::shared_ptr<Saved> p;
+    return p;
+}
+
+inline void pg_sum(const ProcessGroupPtr& pg, std::vector<float>& v) {
+    if (!pg || pg->world_size() <= 1 || v.empty()) return;
+    at::Tensor t = at::empty({(int64_t)v.size()});
+    std::memcpy(t.mutable_data_ptr<float>(), v.data(), v.size() * sizeof(float));
+    pg->all_reduce(t, ReduceOp::SUM);
+    std::memcpy(v.data(), t.data_ptr<float>(), v.size() * sizeof(float));
+}
+
+struct SyncBNFunction : torch::autograd::Function<SyncBNFunction> {
+    // in = {x} or {x, weight, bias}
+    static torch::autograd::variable_list forward(torch::autograd::FunctionCtx& ctx,
+                                                  torch::autograd::variable_list&& in) {
+        std::shared_ptr<Saved> s = pending();
+        pending().reset();
+        const int64_t N = s->N, C = s->C, S = s->S;
+        at::Tensor x = in[0].is_contiguous() ? in[0] : in[0].contiguous();
+        at::Tensor y = at::empty(x.sizes().vec());
+        at::Tensor xhat = at::empty(x.sizes().vec());
+        const float* xp = x.data_ptr<float>();
+        float* yp = y.mutable_data_ptr<float>();
+        float* hp = xhat.mutable_data_ptr<float>();
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t c = 0; c < C; ++c) {
+                const float m = s->mean[(size_t)c], is = s->inv_std[(size_t)c];
+                const float g = s->gamma[(size_t)c], b = s->beta[(size_t)c];
+                for (int64_t k = 0; k < S; ++k) {
+                    int64_t idx = (n * C + c) * S + k;
+                    hp[idx] = (xp[idx] - m) * is;
+                    yp[idx] = hp[idx] * g + b;
+                }
+            }
+        s->xhat = xhat;
+        ctx.save_data("s", s);
+        return {y};
+    }
+
+    static torch::autograd::variable_list backward(torch::autograd::FunctionCtx& ctx,
+                                                   torch::autograd::variable_list&& grads) {
+        std::shared_ptr<Saved> s = ctx.get_data<std::shared_ptr<Saved>>("s");
+        const int64_t N = s->N, C = s->C, S = s->S;
+        at::Tensor dy = grads[0].is_contiguous() ? grads[0] : grads[0].contiguous();
+        const float* d = dy.data_ptr<float>();
+        const float* hp = s->xhat.data_ptr<float>();
+        std::vector<double> sdy((size_t)C, 0.0), sdyx((size_t)C, 0.0);
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t c = 0; c < C; ++c)
+                for (int64_t k = 0; k < S; ++k) {
+                    int64_t idx = (n * C + c) * S + k;
+                    sdy[(size_t)c] += d[idx];
+                    sdyx[(size_t)c] += (double)d[idx] * hp[idx];
+                }
+        at::Tensor dgamma, dbeta;
+        if (s->affine) {
+            dgamma = at::empty({C});
+            dbeta = at::empty({C});
+            float* gw = dgamma.mutable_data_ptr<float>();
+            float* gb = dbeta.mutable_data_ptr<float>();
+            for (int64_t c = 0; c < C; ++c) { gw[c] = (float)sdyx[(size_t)c]; gb[c] = (float)sdy[(size_t)c]; }
+        }
+        std::vector<float> glob((size_t)(2 * C), 0.0f);
+        if (s->batch_stats) {
+            for (int64_t c = 0; c < C; ++c) { glob[(size_t)c] = (float)sdy[(size_t)c]; glob[(size_t)(C + c)] = (float)sdyx[(size_t)c]; }
+            pg_sum(s->pg, glob);
+        }
+        at::Tensor dx = at::empty(dy.sizes().vec());
+        float* dxp = dx.mutable_data_ptr<float>();
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t c = 0; c < C; ++c) {
+                const float scale = s->gamma[(size_t)c] * s->inv_std[(size_t)c];
+                const float m_dy = s->batch_stats ? glob[(size_t)c] / s->count : 0.0f;
+                const float m_dyx = s->batch_stats ? glob[(size_t)(C + c)] / s->count : 0.0f;
+                for (int64_t k = 0; k < S; ++k) {
+                    int64_t idx = (n * C + c) * S + k;
+                    dxp[idx] = scale * (d[idx] - m_dy - hp[idx] * m_dyx);
+                }
+            }
+        if (s->affine) return {dx, dgamma, dbeta};
+        return {dx};
+    }
+};
+
+}  // namespace syncbn_detail
 
 class SyncBatchNorm : public nn::Module {
 public:
@@ -791,119 +993,101 @@ public:
         }
     }
 
-    at::Tensor forward(const at::Tensor& input) override {
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
+    at::Tensor forward(const at::Tensor& input_in) override {
+        if (input_in.dim() < 2) throw std::runtime_error("SyncBatchNorm: input must be [N, C, *]");
+        if (input_in.dtype() != c10::ScalarType::Float)
+            throw std::runtime_error("SyncBatchNorm: only float32 input is supported");
+        at::Tensor input = input_in.is_contiguous() ? input_in : input_in.contiguous();
+        const int64_t batch_size = input.size(0);
+        const int64_t channels = input.size(1);
+        if (channels != num_features_)
+            throw std::runtime_error("SyncBatchNorm: expected " + std::to_string(num_features_) +
+                                     " channels, got " + std::to_string(channels));
         int64_t spatial = 1;
-        for (int d = 2; d < input.dim(); ++d) {
-            spatial *= input.size(d);
-        }
-
-        at::Tensor output = input.clone();
-        float* out_data = output.mutable_data_ptr<float>();
+        for (int d = 2; d < input.dim(); ++d) spatial *= input.size(d);
         const float* in_data = input.data_ptr<float>();
 
-        nn::Buffer* running_mean_buf = get_buffer("running_mean");
-        nn::Buffer* running_var_buf = get_buffer("running_var");
+        // Batch statistics in training, and also in eval without running
+        // statistics (PyTorch semantics).
+        const bool batch_stats = is_training() || !track_running_stats_;
+        auto saved = std::make_shared<syncbn_detail::Saved>();
+        saved->pg = process_group_;
+        saved->batch_stats = batch_stats;
+        saved->affine = affine_;
+        saved->N = batch_size; saved->C = channels; saved->S = spatial;
+        saved->mean.assign((size_t)channels, 0.0f);
+        saved->inv_std.assign((size_t)channels, 0.0f);
+        saved->gamma.assign((size_t)channels, 1.0f);
+        saved->beta.assign((size_t)channels, 0.0f);
 
-        std::vector<float> mean(channels, 0.0f);
-        std::vector<float> var(channels, 0.0f);
+        std::vector<float> var((size_t)channels, 0.0f);
+        if (batch_stats) {
+            // Two-pass global statistics over all ranks: mean, then the sum of
+            // squared deviations (no E[x^2]-E[x]^2 cancellation).
+            std::vector<double> acc((size_t)channels, 0.0);
+            for (int64_t n = 0; n < batch_size; ++n)
+                for (int64_t c = 0; c < channels; ++c)
+                    for (int64_t s = 0; s < spatial; ++s)
+                        acc[(size_t)c] += in_data[(n * channels + c) * spatial + s];
+            std::vector<float> red((size_t)channels + 1);
+            for (int64_t c = 0; c < channels; ++c) red[(size_t)c] = (float)acc[(size_t)c];
+            red[(size_t)channels] = (float)(batch_size * spatial);
+            syncbn_detail::pg_sum(process_group_, red);
+            const float total = red[(size_t)channels];
+            if (!(total > 0.0f)) throw std::runtime_error("SyncBatchNorm: empty global batch");
+            for (int64_t c = 0; c < channels; ++c) saved->mean[(size_t)c] = red[(size_t)c] / total;
 
-        if (is_training()) {
-            int64_t local_count = batch_size * spatial;
-
-            // Step 1: Compute local sum and sum-of-squares per channel
-            std::vector<float> local_sum(channels, 0.0f);
-            std::vector<float> local_sum_sq(channels, 0.0f);
-
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t n = 0; n < batch_size; ++n) {
+            std::fill(acc.begin(), acc.end(), 0.0);
+            for (int64_t n = 0; n < batch_size; ++n)
+                for (int64_t c = 0; c < channels; ++c)
                     for (int64_t s = 0; s < spatial; ++s) {
-                        int64_t idx = n * channels * spatial + c * spatial + s;
-                        float val = in_data[idx];
-                        local_sum[c] += val;
-                        local_sum_sq[c] += val * val;
+                        double dv = (double)in_data[(n * channels + c) * spatial + s] - saved->mean[(size_t)c];
+                        acc[(size_t)c] += dv * dv;
                     }
-                }
-            }
+            std::vector<float> m2((size_t)channels);
+            for (int64_t c = 0; c < channels; ++c) m2[(size_t)c] = (float)acc[(size_t)c];
+            syncbn_detail::pg_sum(process_group_, m2);
+            for (int64_t c = 0; c < channels; ++c) var[(size_t)c] = m2[(size_t)c] / total;   // biased
+            saved->count = total;
 
-            // Step 2: AllReduce sum and sum_sq across all ranks
-            // Pack into tensors for collective communication
-            at::Tensor sum_tensor = at::zeros({channels});
-            at::Tensor sum_sq_tensor = at::zeros({channels});
-            at::Tensor count_tensor = at::zeros({1});
-
-            float* sum_ptr = sum_tensor.mutable_data_ptr<float>();
-            float* sum_sq_ptr = sum_sq_tensor.mutable_data_ptr<float>();
-            float* count_ptr = count_tensor.mutable_data_ptr<float>();
-
-            for (int64_t c = 0; c < channels; ++c) {
-                sum_ptr[c] = local_sum[c];
-                sum_sq_ptr[c] = local_sum_sq[c];
-            }
-            count_ptr[0] = static_cast<float>(local_count);
-
-            if (process_group_) {
-                process_group_->all_reduce(sum_tensor, ReduceOp::SUM);
-                process_group_->all_reduce(sum_sq_tensor, ReduceOp::SUM);
-                process_group_->all_reduce(count_tensor, ReduceOp::SUM);
-            }
-
-            // Step 3: Compute global mean and variance
-            float total_count = count_ptr[0];
-            for (int64_t c = 0; c < channels; ++c) {
-                mean[c] = sum_ptr[c] / total_count;
-                // Var = E[X^2] - (E[X])^2
-                var[c] = sum_sq_ptr[c] / total_count - mean[c] * mean[c];
-                // Clamp to avoid negative variance from floating-point errors
-                if (var[c] < 0.0f) var[c] = 0.0f;
-            }
-
-            // Step 4: Update running stats (using global statistics)
-            if (track_running_stats_) {
-                float* rm = running_mean_buf->data().mutable_data_ptr<float>();
-                float* rv = running_var_buf->data().mutable_data_ptr<float>();
+            // Update running stats (using global statistics)
+            if (is_training() && track_running_stats_) {
+                float* rm = get_buffer("running_mean")->data().mutable_data_ptr<float>();
+                float* rv = get_buffer("running_var")->data().mutable_data_ptr<float>();
                 float mom = static_cast<float>(momentum_);
-
                 for (int64_t c = 0; c < channels; ++c) {
-                    rm[c] = (1.0f - mom) * rm[c] + mom * mean[c];
+                    rm[c] = (1.0f - mom) * rm[c] + mom * saved->mean[(size_t)c];
                     // Store unbiased variance in running_var (PyTorch convention)
-                    float var_unbiased = (total_count > 1.0f)
-                        ? var[c] * total_count / (total_count - 1.0f)
-                        : var[c];
+                    float var_unbiased = (total > 1.0f) ? var[(size_t)c] * total / (total - 1.0f) : var[(size_t)c];
                     rv[c] = (1.0f - mom) * rv[c] + mom * var_unbiased;
                 }
+                at::Tensor& nbt = get_buffer("num_batches_tracked")->data();
+                if (nbt.defined() && nbt.numel() == 1 && nbt.dtype() == c10::ScalarType::Float)
+                    nbt.mutable_data_ptr<float>()[0] += 1.0f;
             }
         } else {
-            // Eval mode: use running statistics (no sync needed)
-            if (track_running_stats_) {
-                const float* rm = running_mean_buf->data().data_ptr<float>();
-                const float* rv = running_var_buf->data().data_ptr<float>();
-                for (int64_t c = 0; c < channels; ++c) {
-                    mean[c] = rm[c];
-                    var[c] = rv[c];
-                }
-            }
+            // Eval mode with running statistics (no sync needed)
+            const float* rm = get_buffer("running_mean")->data().data_ptr<float>();
+            const float* rv = get_buffer("running_var")->data().data_ptr<float>();
+            for (int64_t c = 0; c < channels; ++c) { saved->mean[(size_t)c] = rm[c]; var[(size_t)c] = rv[c]; }
         }
+        for (int64_t c = 0; c < channels; ++c)
+            saved->inv_std[(size_t)c] = 1.0f / std::sqrt(var[(size_t)c] + static_cast<float>(eps_));
 
-        // Step 5: Normalize
-        const float* gamma = affine_ ? get_parameter("weight")->data().data_ptr<float>() : nullptr;
-        const float* beta = affine_ ? get_parameter("bias")->data().data_ptr<float>() : nullptr;
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                float inv_std = 1.0f / std::sqrt(var[c] + static_cast<float>(eps_));
-                float g = affine_ ? gamma[c] : 1.0f;
-                float b = affine_ ? beta[c] : 0.0f;
-
-                for (int64_t s = 0; s < spatial; ++s) {
-                    int64_t idx = n * channels * spatial + c * spatial + s;
-                    out_data[idx] = (in_data[idx] - mean[c]) * inv_std * g + b;
-                }
-            }
+        // Normalize through a differentiable function: gradients flow to the
+        // input and to weight/bias (the input gradient of batch statistics is
+        // itself reduced across ranks in backward).
+        torch::autograd::variable_list inputs{input};
+        if (affine_) {
+            at::Tensor w = get_parameter("weight")->data(), b = get_parameter("bias")->data();
+            const float* gw = w.data_ptr<float>();
+            const float* gb = b.data_ptr<float>();
+            for (int64_t c = 0; c < channels; ++c) { saved->gamma[(size_t)c] = gw[c]; saved->beta[(size_t)c] = gb[c]; }
+            inputs.push_back(w);
+            inputs.push_back(b);
         }
-
-        return output;
+        syncbn_detail::pending() = saved;
+        return syncbn_detail::SyncBNFunction::apply(std::move(inputs))[0];
     }
 
     // Convert a regular BatchNorm module to SyncBatchNorm
@@ -1092,13 +1276,21 @@ inline ProcessGroupPtr init_process_group_single_rank(
     int world_size
 ) {
     if (backend == "shared_memory" || backend == "gloo") {
-        // Shared-memory single-rank: use the global DistributedContext
-        // (all ranks must be in the same process)
+        // Shared-memory single-rank: all ranks must be THREADS of this process
+        // ("gloo" is an alias of the same in-process backend, not real Gloo).
+        // Separate processes never meet: their collectives fail with a clear
+        // error after SharedState::timeout_ms instead of hanging forever.
+        if (world_size < 1 || rank < 0 || rank >= world_size)
+            throw std::runtime_error("init_process_group_single_rank: bad rank/world_size");
         static auto state = std::make_shared<SharedMemoryBackend::SharedState>();
         static std::once_flag flag;
         std::call_once(flag, [&]() {
             state->world_size = world_size;
         });
+        if (state->world_size != world_size)
+            throw std::runtime_error("init_process_group_single_rank: world_size " + std::to_string(world_size) +
+                                     " differs from the one this process group was created with (" +
+                                     std::to_string(state->world_size) + ")");
         return std::make_shared<SharedMemoryBackend>(rank, world_size, state);
     }
 #if defined(PT_USE_CUDA) && defined(PT_USE_NCCL)
@@ -1156,8 +1348,16 @@ inline ProcessGroupPtr init_process_group_single_rank(
 // ============================================================================
 
 // Simple data-parallel training step
-// fn(rank, data_shard) -> loss_scalar
-// Gradients are averaged across all ranks
+// fn(rank, data_shard, label_shard) -> loss_scalar (fn runs forward + backward)
+// Gradients are averaged across all ranks: after the call every parameter's
+// .grad holds (previous .grad) + mean over ranks of the per-shard gradients.
+//
+// The "ranks" share ONE set of parameters in this process, so their backward
+// passes accumulate into the same .grad. They are therefore run one after
+// another and the accumulated contribution is divided by world_size. (Running
+// them on threads and all-reducing the shared .grad raced with the backward
+// passes still in flight and averaged partial sums: wrong, non-deterministic
+// gradients — audit 1fe1c4a.)
 template<typename ForwardFn>
 float data_parallel_step(
     ForwardFn fn,
@@ -1166,40 +1366,40 @@ float data_parallel_step(
     std::vector<at::Tensor>& params,
     int world_size
 ) {
+    if (world_size < 1) throw std::runtime_error("data_parallel_step: world_size must be >= 1");
     auto& ctx = DistributedContext::get();
     if (!ctx.is_initialized()) ctx.init(world_size);
+    if (ctx.world_size() != world_size)
+        throw std::runtime_error("data_parallel_step: DistributedContext was initialized with world_size " +
+                                 std::to_string(ctx.world_size()));
 
-    float total_loss = 0.0f;
-
-    // Launch threads for each rank
-    std::vector<std::thread> threads;
-    std::vector<float> losses(world_size, 0.0f);
-
-    for (int rank = 0; rank < world_size; ++rank) {
-        threads.emplace_back([&, rank]() {
-            // Scatter data
-            at::Tensor data_shard = ctx.scatter(data, rank);
-            at::Tensor label_shard = ctx.scatter(labels, rank);
-
-            // Forward + backward (user function)
-            losses[rank] = fn(rank, data_shard, label_shard);
-
-            // AllReduce gradients (average)
-            for (auto& p : params) {
-                if (p.requires_grad()) {
-                    auto* meta = p.autograd_meta();
-                    if (meta && meta->grad_) {
-                        at::Tensor grad_tensor(meta->grad_);
-                        ctx.all_reduce(grad_tensor, rank, ReduceOp::AVG);
-                    }
-                }
-            }
-        });
+    // Gradients that existed before this step are kept as they are.
+    std::vector<at::Tensor> before(params.size());
+    for (size_t i = 0; i < params.size(); ++i) {
+        at::Tensor g = params[i].defined() ? params[i].grad() : at::Tensor();
+        if (g.defined()) before[i] = g.clone();
     }
 
-    for (auto& t : threads) t.join();
+    float total_loss = 0.0f;
+    for (int rank = 0; rank < world_size; ++rank) {
+        at::Tensor data_shard = ctx.scatter(data, rank);
+        at::Tensor label_shard = ctx.scatter(labels, rank);
+        total_loss += fn(rank, data_shard, label_shard);
+    }
 
-    for (float l : losses) total_loss += l;
+    const float inv = 1.0f / static_cast<float>(world_size);
+    for (size_t i = 0; i < params.size(); ++i) {
+        at::Tensor g = params[i].defined() ? params[i].grad() : at::Tensor();
+        if (!g.defined()) continue;
+        if (!g.is_contiguous() || g.dtype() != c10::ScalarType::Float)
+            throw std::runtime_error("data_parallel_step: gradients must be contiguous float32");
+        float* gd = g.mutable_data_ptr<float>();
+        const float* bd = before[i].defined() ? before[i].data_ptr<float>() : nullptr;
+        for (int64_t k = 0; k < g.numel(); ++k) {
+            const float b = bd ? bd[k] : 0.0f;
+            gd[k] = b + (gd[k] - b) * inv;
+        }
+    }
     return total_loss / static_cast<float>(world_size);
 }
 

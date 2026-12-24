@@ -3,7 +3,9 @@
 // ============================================================================
 // Header-only. CPU-only. No CUDA, no NCCL, no MPI.
 // Cross-process collectives via /dev/shm tmpfs files (rename-atomic publish,
-// generation counter to avoid stale reads, file-based barrier rendezvous).
+// generation counter, file-based barrier rendezvous) inside a per-run session
+// directory <sync_dir>/s_<id> (torch/distributed/file_session.h), so files of
+// an earlier job with the same sync_dir are never read.
 //
 //   ColumnParallelLinear : weight sharded along OUT (rows of W in PyTorch
 //                          [out, in] storage). Optional all_gather of output.
@@ -16,9 +18,20 @@
 //   tp_all_reduce_sum(local, tp)    — element-wise sum across all ranks.
 //   tp_barrier(tp)                  — file-based rendezvous.
 //
+// Autograd (Megatron conventions; the loss is computed identically on every
+// rank from replicated tensors):
+//   tp_all_reduce_sum : backward = identity
+//   tp_all_gather     : backward = this rank's slice of the gradient
+//   ColumnParallelLinear input (replicated): backward all-reduces dL/dx
+//   RowParallelLinear, input_is_parallel=false: backward all-gathers dL/dx
+// Backward therefore also runs collectives: every rank must run backward on
+// the same graph (as in any tensor-parallel training).
+//
 // All collectives are blocking and run on the calling thread. They serialize
-// tensors as raw float32 (currently the only TP-supported dtype) and use a
-// monotonic generation counter held by TPConfig to disambiguate calls.
+// tensors as raw float32 (currently the only TP-supported dtype). The
+// generation counter and the session are shared by every TPConfig (and every
+// copy of it) with the same (sync_dir, rank, world_size) in a process, so
+// several layers built from one TPConfig stay in lock-step.
 // ============================================================================
 #pragma once
 
@@ -28,6 +41,8 @@
 #include "torch/nn/modules/linear.h"
 #include "torch/csrc/autograd/autograd.h"
 #include "torch/csrc/autograd/grad_mode.h"
+#include "torch/autograd/function.h"
+#include "torch/distributed/file_session.h"
 #include "aten/src/ATen/ATen.h"
 
 #include <cmath>
@@ -35,6 +50,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -42,19 +60,12 @@
 #if defined(_WIN32)
   #include <direct.h>
   #include <io.h>
-  #define PT_TP_MKDIR(p) _mkdir(p)
-  #define PT_TP_ACCESS(p) _access((p), 0)
   #define PT_TP_UNLINK(p) _unlink(p)
-  #include <windows.h>
-  static inline void pt_tp_usleep(unsigned us) { ::Sleep((us + 999) / 1000); }
 #else
   #include <unistd.h>
   #include <sys/stat.h>
   #include <sys/types.h>
-  #define PT_TP_MKDIR(p) ::mkdir((p), 0777)
-  #define PT_TP_ACCESS(p) ::access((p), 0)
   #define PT_TP_UNLINK(p) ::unlink(p)
-  static inline void pt_tp_usleep(unsigned us) { ::usleep(us); }
 #endif
 
 namespace torch {
@@ -63,19 +74,25 @@ namespace parallel {
 
 using at::Tensor;
 
+namespace detail {
+// State shared by every TPConfig with the same (sync_dir, rank, world_size).
+struct TPState {
+    int64_t gen = 0;                 // monotonic collective counter
+    int64_t last_barrier_gen = 0;    // markers of this barrier are removed by rank 0 at the next one
+    std::string session_dir;         // <sync_dir>/s_<id>, empty until the first collective
+};
+}  // namespace detail
+
 // ============================================================================
 // TPConfig — process-group description.
 // ============================================================================
-// gen_ is the monotonic generation counter; each collective bumps it so that
-// stale files from prior iterations cannot be misread.
 
 struct TPConfig {
     int rank = 0;
     int world_size = 1;
     std::string sync_dir = "/dev/shm/pt_tp";
-    long timeout_us = 60L * 1000000L;     // 60s default
-    mutable int64_t gen_ = 0;             // mutated by collectives
-    mutable bool dir_ready_ = false;
+    long timeout_us = 60L * 1000000L;     // 60s default (wall clock, per wait)
+    mutable std::shared_ptr<detail::TPState> state_;   // shared by copies; see detail::state_for
 };
 
 // ----------------------------------------------------------------------------
@@ -84,17 +101,40 @@ struct TPConfig {
 
 namespace detail {
 
-inline void ensure_dir(const TPConfig& tp) {
-    if (tp.dir_ready_) return;
-    PT_TP_MKDIR(tp.sync_dir.c_str());  // ignore EEXIST
-    tp.dir_ready_ = true;
+inline std::shared_ptr<TPState> state_for(const TPConfig& tp) {
+    if (tp.state_) return tp.state_;
+    static std::mutex mu;
+    static std::map<std::string, std::weak_ptr<TPState>> registry;
+    std::lock_guard<std::mutex> lk(mu);
+    const std::string key = tp.sync_dir + "|" + std::to_string(tp.rank) + "|" + std::to_string(tp.world_size);
+    auto sp = registry[key].lock();
+    if (!sp) { sp = std::make_shared<TPState>(); registry[key] = sp; }
+    tp.state_ = sp;
+    return sp;
+}
+
+inline int timeout_ms(const TPConfig& tp) {
+    long ms = tp.timeout_us / 1000;
+    return ms < 1 ? 1 : (ms > 2000000000L ? 2000000000 : (int)ms);
+}
+
+// Joins (once) the per-run session of this process group.
+inline const std::string& session(const TPConfig& tp) {
+    auto st = state_for(tp);
+    if (st->session_dir.empty()) {
+        if (tp.world_size < 1 || tp.rank < 0 || tp.rank >= tp.world_size)
+            throw std::runtime_error("tp: bad rank/world_size");
+        st->session_dir = torch::distributed::file_session::establish_file_session(
+            tp.sync_dir, tp.rank, tp.world_size, timeout_ms(tp), 1000);
+    }
+    return st->session_dir;
 }
 
 inline std::string make_path(const TPConfig& tp, const char* tag,
                              int64_t gen, int rank) {
     char buf[512];
     std::snprintf(buf, sizeof(buf), "%s/%s_g%lld_r%d.bin",
-                  tp.sync_dir.c_str(), tag, (long long)gen, rank);
+                  session(tp).c_str(), tag, (long long)gen, rank);
     return std::string(buf);
 }
 
@@ -102,7 +142,7 @@ inline std::string make_ready(const TPConfig& tp, const char* tag,
                               int64_t gen, int rank) {
     char buf[512];
     std::snprintf(buf, sizeof(buf), "%s/%s_g%lld_r%d.ready",
-                  tp.sync_dir.c_str(), tag, (long long)gen, rank);
+                  session(tp).c_str(), tag, (long long)gen, rank);
     return std::string(buf);
 }
 
@@ -112,41 +152,19 @@ inline std::string make_ready(const TPConfig& tp, const char* tag,
 inline void atomic_write_blob(const std::string& final_path,
                               const std::string& ready_path,
                               const void* data, size_t bytes) {
-    std::string tmp = final_path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) {
-        throw std::runtime_error("tp: fopen tmp failed: " + tmp);
-    }
-    size_t wrote = std::fwrite(data, 1, bytes, f);
-    std::fflush(f);
-    std::fclose(f);
-    if (wrote != bytes) {
-        PT_TP_UNLINK(tmp.c_str());
-        throw std::runtime_error("tp: short write " + tmp);
-    }
-    // rename is atomic on POSIX/tmpfs. On Windows we settle for unlink+rename.
-#if defined(_WIN32)
-    PT_TP_UNLINK(final_path.c_str());
-    if (std::rename(tmp.c_str(), final_path.c_str()) != 0) {
-        throw std::runtime_error("tp: rename failed: " + final_path);
-    }
-#else
-    if (std::rename(tmp.c_str(), final_path.c_str()) != 0) {
-        throw std::runtime_error("tp: rename failed: " + final_path);
-    }
-#endif
+    torch::distributed::file_session::atomic_write(final_path, data, bytes);
     FILE* mf = std::fopen(ready_path.c_str(), "w");
-    if (mf) { std::fputc('1', mf); std::fclose(mf); }
+    if (!mf) throw std::runtime_error("tp: cannot create " + ready_path);
+    std::fclose(mf);
 }
 
 inline void wait_for(const std::string& path, long timeout_us) {
-    long waited = 0;
-    while (PT_TP_ACCESS(path.c_str()) != 0) {
-        pt_tp_usleep(1000);
-        waited += 1000;
-        if (waited > timeout_us) {
+    torch::distributed::file_session::Deadline dl(timeout_us / 1000 > 0 ? timeout_us / 1000 : 1);
+    while (!torch::distributed::file_session::path_exists(path)) {
+        if (dl.expired()) {
             throw std::runtime_error("tp: timeout waiting for " + path);
         }
+        torch::distributed::file_session::sleep_us(1000);
     }
 }
 
@@ -154,8 +172,12 @@ inline void read_blob(const std::string& path, void* dst, size_t bytes) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) throw std::runtime_error("tp: fopen failed: " + path);
     size_t got = std::fread(dst, 1, bytes, f);
+    char extra;
+    bool trailing = std::fread(&extra, 1, 1, f) != 0;
     std::fclose(f);
-    if (got != bytes) throw std::runtime_error("tp: short read " + path);
+    if (got != bytes || trailing)
+        throw std::runtime_error("tp: size mismatch reading " + path +
+                                 " (ranks passed tensors of different shapes)");
 }
 
 inline void cleanup_gen(const TPConfig& tp, const char* tag, int64_t gen) {
@@ -173,46 +195,45 @@ inline void cleanup_gen(const TPConfig& tp, const char* tag, int64_t gen) {
 
 inline void tp_barrier(const TPConfig& tp) {
     if (tp.world_size <= 1) return;
-    detail::ensure_dir(tp);
-    int64_t gen = ++tp.gen_;
+    auto st = detail::state_for(tp);
+    int64_t gen = ++st->gen;
     std::string my_ready = detail::make_ready(tp, "bar", gen, tp.rank);
     FILE* f = std::fopen(my_ready.c_str(), "w");
-    if (f) { std::fputc('1', f); std::fclose(f); }
+    if (!f) throw std::runtime_error("tp: cannot create " + my_ready);
+    std::fclose(f);
     for (int r = 0; r < tp.world_size; ++r) {
         detail::wait_for(detail::make_ready(tp, "bar", gen, r), tp.timeout_us);
     }
     if (tp.rank == 0) {
-        // Lazy cleanup of *previous* barrier generation only — current one is
-        // still being read by stragglers.
-        if (gen > 1) detail::cleanup_gen(tp, "bar", gen - 1);
+        // Every rank has arrived at this barrier, hence has left the previous
+        // one: its markers can go. The current markers stay until the next
+        // barrier (a straggler may still be polling for them).
+        if (st->last_barrier_gen > 0) detail::cleanup_gen(tp, "bar", st->last_barrier_gen);
     }
+    st->last_barrier_gen = gen;
 }
 
 // ----------------------------------------------------------------------------
-// All-gather along arbitrary dim. Each rank contributes a contiguous shard;
-// shards must already share all dims except `gather_dim`.
+// Raw (non-autograd) collectives.
 // ----------------------------------------------------------------------------
+namespace detail {
 
-inline Tensor tp_all_gather(const Tensor& local, int gather_dim,
-                            const TPConfig& tp) {
-    if (tp.world_size <= 1) return local;
+inline Tensor all_gather_raw(const Tensor& local, int gather_dim, const TPConfig& tp) {
     if (local.dtype() != c10::ScalarType::Float) {
         throw std::runtime_error("tp_all_gather: only float32 supported");
     }
-    detail::ensure_dir(tp);
-    int64_t gen = ++tp.gen_;
+    auto st = state_for(tp);
+    int64_t gen = ++st->gen;
 
     Tensor local_c = local.contiguous();
     size_t local_bytes = local_c.numel() * sizeof(float);
 
     // 1. Publish my shard.
-    detail::atomic_write_blob(
-        detail::make_path(tp, "ag", gen, tp.rank),
-        detail::make_ready(tp, "ag", gen, tp.rank),
-        local_c.data_ptr<float>(), local_bytes);
+    atomic_write_blob(make_path(tp, "ag", gen, tp.rank), make_ready(tp, "ag", gen, tp.rank),
+                      local_c.data_ptr<float>(), local_bytes);
 
-    // 2. Collect every rank's shard (assumes all shards have identical shape;
-    //    for unequal splits the caller is responsible for padding upstream).
+    // 2. Collect every rank's shard (all shards must have identical shape;
+    //    read_blob rejects a shard of a different size).
     std::vector<Tensor> shards;
     shards.reserve(tp.world_size);
     for (int r = 0; r < tp.world_size; ++r) {
@@ -220,10 +241,9 @@ inline Tensor tp_all_gather(const Tensor& local, int gather_dim,
             shards.push_back(local_c);
             continue;
         }
-        detail::wait_for(detail::make_ready(tp, "ag", gen, r), tp.timeout_us);
+        wait_for(make_ready(tp, "ag", gen, r), tp.timeout_us);
         Tensor t = at::empty(local_c.sizes());
-        detail::read_blob(detail::make_path(tp, "ag", gen, r),
-                          t.mutable_data_ptr<float>(), local_bytes);
+        read_blob(make_path(tp, "ag", gen, r), t.mutable_data_ptr<float>(), local_bytes);
         shards.push_back(t);
     }
 
@@ -233,31 +253,24 @@ inline Tensor tp_all_gather(const Tensor& local, int gather_dim,
     // 4. Synchronize so no rank deletes files another is still reading, then
     //    rank 0 reaps the generation.
     tp_barrier(tp);
-    if (tp.rank == 0) detail::cleanup_gen(tp, "ag", gen);
+    if (tp.rank == 0) cleanup_gen(tp, "ag", gen);
 
     return full;
 }
 
-// ----------------------------------------------------------------------------
-// All-reduce sum. Every rank ends up with the same elementwise sum.
-// ----------------------------------------------------------------------------
-
-inline Tensor tp_all_reduce_sum(const Tensor& local, const TPConfig& tp) {
-    if (tp.world_size <= 1) return local;
+inline Tensor all_reduce_sum_raw(const Tensor& local, const TPConfig& tp) {
     if (local.dtype() != c10::ScalarType::Float) {
         throw std::runtime_error("tp_all_reduce_sum: only float32 supported");
     }
-    detail::ensure_dir(tp);
-    int64_t gen = ++tp.gen_;
+    auto st = state_for(tp);
+    int64_t gen = ++st->gen;
 
     Tensor local_c = local.contiguous();
     int64_t n = local_c.numel();
     size_t bytes = n * sizeof(float);
 
-    detail::atomic_write_blob(
-        detail::make_path(tp, "ar", gen, tp.rank),
-        detail::make_ready(tp, "ar", gen, tp.rank),
-        local_c.data_ptr<float>(), bytes);
+    atomic_write_blob(make_path(tp, "ar", gen, tp.rank), make_ready(tp, "ar", gen, tp.rank),
+                      local_c.data_ptr<float>(), bytes);
 
     Tensor result = at::empty(local_c.sizes());
     float* out = result.mutable_data_ptr<float>();
@@ -266,15 +279,119 @@ inline Tensor tp_all_reduce_sum(const Tensor& local, const TPConfig& tp) {
     std::vector<float> tmp(n);
     for (int r = 0; r < tp.world_size; ++r) {
         if (r == tp.rank) continue;
-        detail::wait_for(detail::make_ready(tp, "ar", gen, r), tp.timeout_us);
-        detail::read_blob(detail::make_path(tp, "ar", gen, r),
-                          tmp.data(), bytes);
+        wait_for(make_ready(tp, "ar", gen, r), tp.timeout_us);
+        read_blob(make_path(tp, "ar", gen, r), tmp.data(), bytes);
         for (int64_t i = 0; i < n; ++i) out[i] += tmp[i];
     }
 
     tp_barrier(tp);
-    if (tp.rank == 0) detail::cleanup_gen(tp, "ar", gen);
+    if (tp.rank == 0) cleanup_gen(tp, "ar", gen);
     return result;
+}
+
+// ---- autograd wrappers (torch::autograd::Function) ----
+using torch::autograd::FunctionCtx;
+using torch::autograd::variable_list;
+
+// forward: all-reduce SUM; backward: identity (the loss is replicated).
+struct AllReduceSumFn : torch::autograd::Function<AllReduceSumFn> {
+    static variable_list forward(FunctionCtx& ctx, variable_list&& in) {
+        return {all_reduce_sum_raw(in[0], ctx.get_data<TPConfig>("tp"))};
+    }
+    static variable_list backward(FunctionCtx&, variable_list&& g) { return {g[0]}; }
+};
+
+// forward: all-gather along dim; backward: this rank's slice of the gradient.
+struct AllGatherFn : torch::autograd::Function<AllGatherFn> {
+    static variable_list forward(FunctionCtx& ctx, variable_list&& in) {
+        const TPConfig tp = ctx.get_data<TPConfig>("tp");
+        int64_t dim = ctx.get_data<int64_t>("dim");
+        return {all_gather_raw(in[0], (int)dim, tp)};
+    }
+    static variable_list backward(FunctionCtx& ctx, variable_list&& g) {
+        const TPConfig tp = ctx.get_data<TPConfig>("tp");
+        int64_t dim = ctx.get_data<int64_t>("dim");
+        int64_t len = ctx.get_data<int64_t>("len");
+        return {g[0].narrow(dim, (int64_t)tp.rank * len, len).contiguous()};
+    }
+};
+
+// forward: identity (replicated input); backward: all-reduce SUM of dL/dx.
+struct CopyToTPRegionFn : torch::autograd::Function<CopyToTPRegionFn> {
+    static variable_list forward(FunctionCtx&, variable_list&& in) { return {in[0].clone()}; }
+    static variable_list backward(FunctionCtx& ctx, variable_list&& g) {
+        return {all_reduce_sum_raw(g[0], ctx.get_data<TPConfig>("tp"))};
+    }
+};
+
+// forward: keep this rank's slice of the last dim; backward: all-gather dL/dx.
+struct ScatterToTPRegionFn : torch::autograd::Function<ScatterToTPRegionFn> {
+    static variable_list forward(FunctionCtx& ctx, variable_list&& in) {
+        const TPConfig tp = ctx.get_data<TPConfig>("tp");
+        int64_t len = ctx.get_data<int64_t>("len");
+        int64_t last = in[0].dim() - 1;
+        return {in[0].narrow(last, (int64_t)tp.rank * len, len).contiguous()};
+    }
+    static variable_list backward(FunctionCtx& ctx, variable_list&& g) {
+        const TPConfig tp = ctx.get_data<TPConfig>("tp");
+        return {all_gather_raw(g[0], (int)(g[0].dim() - 1), tp)};
+    }
+};
+
+// Runs Fn with ctx data filled in before forward. A copy of the TPConfig is
+// kept in the ctx (it shares the TPState), so no lifetime constraint.
+template <typename Fn>
+inline Tensor apply_tp_fn(const Tensor& x, const TPConfig& tp, int64_t dim, int64_t len) {
+    // Function<>::apply creates the ctx internally; stash the parameters in a
+    // thread-local that forward() moves into the ctx.
+    struct Args { const TPConfig* tp; int64_t dim; int64_t len; };
+    static thread_local Args args;
+    args = Args{&tp, dim, len};
+    struct Wrapped : torch::autograd::Function<Wrapped> {
+        static variable_list forward(FunctionCtx& ctx, variable_list&& in) {
+            ctx.save_data("tp", *args.tp);   // copy: shares the TPState, no dangling pointer
+            ctx.save_data("dim", args.dim);
+            ctx.save_data("len", args.len);
+            return Fn::forward(ctx, std::move(in));
+        }
+        static variable_list backward(FunctionCtx& ctx, variable_list&& g) {
+            return Fn::backward(ctx, std::move(g));
+        }
+    };
+    return Wrapped::apply({x})[0];
+}
+
+inline bool needs_graph(const Tensor& t) {
+    return torch::autograd::GradMode::is_enabled() && t.requires_grad();
+}
+
+}  // namespace detail
+
+// ----------------------------------------------------------------------------
+// All-gather along arbitrary dim. Each rank contributes a contiguous shard;
+// shards must already share all dims except `gather_dim`.
+// Differentiable (backward: slice), when the input requires grad.
+// ----------------------------------------------------------------------------
+
+inline Tensor tp_all_gather(const Tensor& local, int gather_dim,
+                            const TPConfig& tp) {
+    if (tp.world_size <= 1) return local;
+    if (gather_dim < 0) gather_dim += (int)local.dim();
+    if (detail::needs_graph(local))
+        return detail::apply_tp_fn<detail::AllGatherFn>(local, tp, gather_dim, local.size(gather_dim));
+    return detail::all_gather_raw(local, gather_dim, tp);
+}
+
+// ----------------------------------------------------------------------------
+// All-reduce sum. Every rank ends up with the same elementwise sum.
+// Differentiable (backward: identity), when the input requires grad.
+// ----------------------------------------------------------------------------
+
+inline Tensor tp_all_reduce_sum(const Tensor& local, const TPConfig& tp) {
+    if (tp.world_size <= 1) return local;
+    if (detail::needs_graph(local))
+        return detail::apply_tp_fn<detail::AllReduceSumFn>(local, tp, 0, 0);
+    return detail::all_reduce_sum_raw(local, tp);
 }
 
 // ============================================================================
@@ -303,6 +420,9 @@ public:
         , gather_output_(gather_output)
         , has_bias_(bias)
     {
+        if (tp_.world_size < 1 || tp_.rank < 0 || tp_.rank >= tp_.world_size) {
+            throw std::runtime_error("ColumnParallelLinear: bad rank/world_size");
+        }
         if (out_features % tp_.world_size != 0) {
             throw std::runtime_error(
                 "ColumnParallelLinear: out_features must be divisible by world_size");
@@ -350,7 +470,12 @@ public:
         }
     }
 
-    Tensor forward(const Tensor& input) override {
+    Tensor forward(const Tensor& input_in) override {
+        // The input is replicated on every rank; each rank's dL/dx is only the
+        // contribution of its output slice, so backward all-reduces it.
+        Tensor input = (tp_.world_size > 1 && detail::needs_graph(input_in))
+                           ? detail::apply_tp_fn<detail::CopyToTPRegionFn>(input_in, tp_, 0, 0)
+                           : input_in;
         Tensor W = get_parameter("weight")->data();   // [shard, in]
         // y_local = input @ W^T   -> last dim becomes `shard`.
         Tensor Wt = torch::autograd::t_autograd(W);
@@ -373,11 +498,8 @@ public:
         }
         if (!gather_output_ || tp_.world_size == 1) return y;
 
-        // Gather along the last (feature) dim. all_gather is currently a
-        // forward-only collective; gradients of the gathered output are
-        // assumed to flow only through this rank's shard (which is the
-        // standard Megatron convention when followed by a RowParallelLinear).
-        return tp_all_gather(y, /*gather_dim=*/y.dim() - 1, tp_);
+        // Gather along the last (feature) dim; backward keeps this rank's slice.
+        return tp_all_gather(y, /*gather_dim=*/(int)(y.dim() - 1), tp_);
     }
 
     int64_t in_features() const { return in_features_; }
@@ -439,6 +561,9 @@ public:
         , input_is_parallel_(input_is_parallel)
         , has_bias_(bias)
     {
+        if (tp_.world_size < 1 || tp_.rank < 0 || tp_.rank >= tp_.world_size) {
+            throw std::runtime_error("RowParallelLinear: bad rank/world_size");
+        }
         if (in_features % tp_.world_size != 0) {
             throw std::runtime_error(
                 "RowParallelLinear: in_features must be divisible by world_size");
@@ -482,11 +607,15 @@ public:
         Tensor x = input;
 
         if (!input_is_parallel_) {
-            // Slice the last dim down to our shard. We keep this outside of
-            // autograd: the upstream layer is expected to produce a sharded
-            // tensor; non-parallel input is a convenience for testing only.
-            int64_t last = x.dim() - 1;
-            x = x.narrow(last, tp_.rank * shard_, shard_).contiguous();
+            if (x.size(x.dim() - 1) != in_features_)
+                throw std::runtime_error("RowParallelLinear: full input expected (last dim = in_features)");
+            // Slice the last dim down to our shard; backward all-gathers dL/dx.
+            if (tp_.world_size > 1 && detail::needs_graph(x)) {
+                x = detail::apply_tp_fn<detail::ScatterToTPRegionFn>(x, tp_, 0, shard_);
+            } else {
+                int64_t last = x.dim() - 1;
+                x = x.narrow(last, tp_.rank * shard_, shard_).contiguous();
+            }
         }
 
         // Flatten leading dims for mm.
@@ -508,8 +637,8 @@ public:
             partial = torch::autograd::reshape_autograd(partial, shape);
         }
 
-        // All-reduce SUM across the in-dim shards. Bias is added *after*
-        // the reduce so it isn't summed `world_size` times.
+        // All-reduce SUM across the in-dim shards (backward: identity). Bias
+        // is added *after* the reduce so it isn't summed `world_size` times.
         Tensor reduced = (tp_.world_size > 1) ? tp_all_reduce_sum(partial, tp_)
                                               : partial;
         if (has_bias_) {
