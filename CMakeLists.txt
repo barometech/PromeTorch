@@ -1563,6 +1563,22 @@ if(PT_BUILD_TESTS)
 
     pt_gtest_discover(nn_modules_tests cpu)
 
+    # JIT / PromePile / ONNX / MLIR / mobile: compiled result == eager, or an error
+    add_executable(export_compile_tests
+        test/cpp/test_export_compile.cpp
+    )
+    target_link_libraries(export_compile_tests
+        PRIVATE
+        torch_nn
+        GTest::gtest
+        GTest::gtest_main
+        ${CMAKE_DL_LIBS}
+    )
+    if(PT_USE_OPENMP AND OpenMP_CXX_FOUND)
+        target_link_libraries(export_compile_tests PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    pt_gtest_discover(export_compile_tests cpu)
+
     # Attention / SDPA Test (forward + backward, bool/causal/additive masks, dropout)
     add_executable(attention_tests
         test/cpp/test_attention.cpp

@@ -623,18 +623,30 @@ TEST(AmpAutocast, LowerPrecisionCpuAutocastFailsLoudly) {
 }
 
 // amp.h module helpers iterate named_parameters() -> Parameter*; they used to
-// fail to compile as soon as they were instantiated. Tensor::to has no Half/BF16
-// conversion, so on CPU the lower-precision casts must throw and leave the
-// module untouched.
-TEST(AmpHelpers, ModuleCastHelpersCompileAndFailLoudly) {
-    torch::nn::Linear lin(3, 2, true);
-    torch::amp::float32(lin);                              // Float params: no-op
-    EXPECT_EQ(lin.get_parameter("weight")->data().dtype(), ScalarType::Float);
-    EXPECT_ANY_THROW(torch::amp::half(lin));
-    EXPECT_ANY_THROW(torch::amp::bfloat16(lin));
-    EXPECT_EQ(lin.get_parameter("weight")->data().dtype(), ScalarType::Float);
-    EXPECT_EQ(lin.get_parameter("bias")->data().dtype(), ScalarType::Float);
-    EXPECT_TRUE(lin.get_parameter("weight")->data().requires_grad());
+// fail to compile as soon as they were instantiated. The casts convert values;
+// CPU has no Half/BF16 kernels, so running the cast module must throw rather
+// than read the 16-bit weights as something else.
+TEST(AmpHelpers, ModuleCastHelpersConvertValuesAndBack) {
+    for (ScalarType dt : {ScalarType::Half, ScalarType::BFloat16}) {
+        torch::nn::Linear lin(3, 2, true);
+        torch::amp::float32(lin);                          // Float params: no-op
+        auto* w = lin.get_parameter("weight");
+        const Tensor before = w->data().clone();
+        if (dt == ScalarType::Half) torch::amp::half(lin); else torch::amp::bfloat16(lin);
+        EXPECT_EQ(w->data().dtype(), dt);
+        EXPECT_EQ(lin.get_parameter("bias")->data().dtype(), dt);
+        EXPECT_TRUE(w->data().requires_grad());
+        EXPECT_ANY_THROW(lin.forward(mat_f(4, 3, 0.1f, 0.1f)));
+
+        torch::amp::float32(lin);
+        ASSERT_EQ(w->data().dtype(), ScalarType::Float);
+        const float rel = dt == ScalarType::Half ? 1.0f / 2048 : 1.0f / 256;   // half an ulp
+        for (int64_t i = 0; i < before.numel(); ++i) {
+            const float a = before.data_ptr<float>()[i];
+            EXPECT_NEAR(w->data().data_ptr<float>()[i], a, std::fabs(a) * rel + 1e-7f) << i;
+        }
+        EXPECT_NO_THROW(lin.forward(mat_f(4, 3, 0.1f, 0.1f)));
+    }
 }
 
 // ============================================================================
