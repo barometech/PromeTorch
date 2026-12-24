@@ -26,6 +26,7 @@
 
 #include "torch/nn/module.h"
 #include "torch/nn/modules/container.h"
+#include "torch/nn/modules/dropout.h"
 #include "torch/nn/modules/linear.h"
 #include "torch/nn/modules/activation.h"
 #include "torch/nn/modules/conv.h"
@@ -82,7 +83,10 @@ inline int32_t r_i32(std::ifstream& f) {
 
 // Dump one float tensor as: shape_dim, dims..., numel_bytes, data.
 inline void write_weight(std::ofstream& f, const Tensor& t) {
-    Tensor c = t.contiguous();
+    Tensor c = (t.is_cpu() ? t : t.cpu()).contiguous();
+    if (c.nbytes() > static_cast<size_t>(INT32_MAX)) {
+        throw std::runtime_error("mobile: a weight larger than 2 GiB does not fit the format");
+    }
     if (c.dtype() != c10::ScalarType::Float) {
         throw std::runtime_error("mobile: only float32 weights supported");
     }
@@ -96,16 +100,30 @@ inline void write_weight(std::ofstream& f, const Tensor& t) {
     w_bytes(f, c.data_ptr(), static_cast<size_t>(nbytes));
 }
 
-inline Tensor read_weight(std::ifstream& f) {
-    int32_t dim = r_i32(f);
-    std::vector<int64_t> shape(dim);
-    for (int32_t i = 0; i < dim; ++i) shape[i] = r_i32(f);
-    int32_t nbytes = r_i32(f);
-    Tensor t = at::empty(shape, at::TensorOptions().dtype(c10::ScalarType::Float));
-    if (static_cast<int32_t>(t.nbytes()) != nbytes) {
-        throw std::runtime_error("mobile: weight nbytes mismatch");
+// Count field of a (possibly corrupted) file: every counted item takes at least
+// `item_bytes`, so a valid count never exceeds what is left in the file.
+inline int32_t r_count(std::ifstream& f, std::streamoff file_size, std::streamoff item_bytes,
+                       const char* what) {
+    const int32_t n = r_i32(f);
+    if (n < 0 || static_cast<std::streamoff>(n) > (file_size - f.tellg()) / item_bytes)
+        throw std::runtime_error(std::string("mobile: corrupted file, bad ") + what + " " + std::to_string(n));
+    return n;
+}
+
+inline Tensor read_weight(std::ifstream& f, std::streamoff file_size) {
+    const int32_t dim = r_count(f, file_size, 4, "weight rank");
+    std::vector<int64_t> shape(static_cast<size_t>(dim));
+    int64_t numel = 1;
+    for (auto& d : shape) {
+        d = r_i32(f);
+        if (d < 0 || (d > 0 && numel > file_size / d))
+            throw std::runtime_error("mobile: corrupted file, bad weight shape");
+        numel *= d;
     }
-    r_bytes(f, t.mutable_data_ptr<float>(), static_cast<size_t>(nbytes));
+    const int32_t nbytes = r_count(f, file_size, 1, "weight size");
+    if (numel * 4 != nbytes) throw std::runtime_error("mobile: weight nbytes mismatch");
+    Tensor t = at::empty(shape, at::TensorOptions().dtype(c10::ScalarType::Float));
+    if (nbytes > 0) r_bytes(f, t.mutable_data_ptr<float>(), static_cast<size_t>(nbytes));
     return t;
 }
 
@@ -125,51 +143,49 @@ struct OpRecord {
 // ----------------------------------------------------------------------------
 class MobileExecutor {
 public:
+    // false: the file cannot be opened or is not a PTMB file of this version.
+    // Throws on a truncated or corrupted file. The executor keeps its previous
+    // model unless the whole file was read and checked.
     bool load(const std::string& path) {
-        std::ifstream f(path, std::ios::binary);
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) return false;
+        const std::streamoff size = f.tellg();
+        f.seekg(0);
 
         char magic[4];
         detail::r_bytes(f, magic, 4);
         if (std::memcmp(magic, MOBILE_MAGIC, 4) != 0) return false;
+        if (detail::r_i32(f) != MOBILE_VERSION) return false;
 
-        int32_t version = detail::r_i32(f);
-        if (version != MOBILE_VERSION) return false;
+        std::vector<Tensor> weights(static_cast<size_t>(detail::r_count(f, size, 8, "weight count")));
+        for (auto& w : weights) w = detail::read_weight(f, size);
 
-        // Weights
-        int32_t nw = detail::r_i32(f);
-        weights_.clear();
-        weights_.reserve(nw);
-        for (int32_t i = 0; i < nw; ++i) {
-            weights_.push_back(detail::read_weight(f));
-        }
-
-        // Ops
-        int32_t nops = detail::r_i32(f);
-        ops_.clear();
-        ops_.reserve(nops);
-        for (int32_t i = 0; i < nops; ++i) {
-            OpRecord rec;
+        std::vector<OpRecord> ops(static_cast<size_t>(detail::r_count(f, size, 12, "op count")));
+        std::vector<nn::ModulePtr> modules;
+        for (auto& rec : ops) {
             rec.op_type = detail::r_i32(f);
-            int32_t nwi = detail::r_i32(f);
-            rec.weight_ids.resize(nwi);
-            for (int32_t k = 0; k < nwi; ++k) rec.weight_ids[k] = detail::r_i32(f);
-            int32_t np = detail::r_i32(f);
-            rec.params.resize(np);
-            for (int32_t k = 0; k < np; ++k) rec.params[k] = detail::r_i32(f);
-            ops_.push_back(std::move(rec));
+            rec.weight_ids.resize(static_cast<size_t>(detail::r_count(f, size, 4, "weight id count")));
+            for (auto& id : rec.weight_ids) id = detail::r_i32(f);
+            rec.params.resize(static_cast<size_t>(detail::r_count(f, size, 4, "param count")));
+            for (auto& p : rec.params) p = detail::r_i32(f);
+            modules.push_back(prepare(rec, weights));
         }
+        weights_ = std::move(weights);
+        ops_ = std::move(ops);
+        modules_ = std::move(modules);
+        loaded_ = true;
         return true;
     }
 
     Tensor forward(const Tensor& input) {
+        if (!loaded_) throw std::runtime_error("mobile: forward() called without a loaded model");
+        if (input.dtype() != c10::ScalarType::Float || !input.is_cpu())
+            throw std::runtime_error("mobile: input must be a float32 CPU tensor");
         // Inference only — no autograd.
         torch::autograd::NoGradGuard ng;
 
         Tensor x = input;
-        for (const auto& op : ops_) {
-            x = run_op(op, x);
-        }
+        for (size_t i = 0; i < ops_.size(); ++i) x = run_op(ops_[i], modules_[i].get(), x);
         return x;
     }
 
@@ -177,124 +193,119 @@ public:
     size_t num_ops()     const { return ops_.size();     }
 
 private:
-    Tensor run_op(const OpRecord& op, const Tensor& x) {
+    // Checks one record against the format and builds the module that executes it
+    // (once, at load time: conv used to be constructed on every forward).
+    static nn::ModulePtr prepare(const OpRecord& op, const std::vector<Tensor>& weights) {
+        auto need = [&](bool ok, const char* what) {
+            if (!ok) throw std::runtime_error("mobile: corrupted file, op " + std::to_string(op.op_type) + ": " + what);
+        };
+        auto shape_is = [&](size_t k, std::vector<int64_t> want) {
+            need(weights[static_cast<size_t>(op.weight_ids[k])].sizes().vec() == want, "weight shape");
+        };
+        for (auto id : op.weight_ids) need(id >= 0 && static_cast<size_t>(id) < weights.size(), "weight id out of range");
+        const auto& p = op.params;
+        const auto& w = op.weight_ids;
+        switch (op.op_type) {
+            case OP_RELU: case OP_SIGMOID: case OP_TANH:
+                return nullptr;
+            case OP_LINEAR: {
+                need(p.size() == 3 && w.size() == (p[2] ? 2u : 1u), "record layout");
+                shape_is(0, {p[1], p[0]});
+                if (p[2]) shape_is(1, {p[1]});
+                return nullptr;
+            }
+            case OP_FLATTEN: need(p.size() == 2, "record layout"); return nullptr;
+            case OP_SOFTMAX: need(p.size() == 1, "record layout"); return nullptr;
+            case OP_CONV2D: {
+                need(p.size() == 12 && w.size() == (p[11] ? 2u : 1u), "record layout");
+                for (int i : {0, 1, 2, 3, 4, 5, 8, 9, 10}) need(p[i] > 0, "parameter must be positive");
+                need(p[6] >= 0 && p[7] >= 0, "negative padding");
+                need(p[0] % p[10] == 0 && p[1] % p[10] == 0, "channels not divisible by groups");
+                shape_is(0, {p[1], p[0] / p[10], p[2], p[3]});
+                if (p[11]) shape_is(1, {p[1]});
+                auto conv = std::make_shared<nn::Conv2d>(
+                    p[0], p[1], std::array<int64_t, 2>{p[2], p[3]}, std::array<int64_t, 2>{p[4], p[5]},
+                    std::array<int64_t, 2>{p[6], p[7]}, std::array<int64_t, 2>{p[8], p[9]}, p[10], p[11] != 0);
+                conv->get_parameter("weight")->data().copy_(weights[static_cast<size_t>(w[0])]);
+                if (p[11]) conv->get_parameter("bias")->data().copy_(weights[static_cast<size_t>(w[1])]);
+                return conv;
+            }
+            case OP_MAXPOOL2D: {
+                // 9th parameter (ceil_mode) is absent in files written before it was stored.
+                need(p.size() == 8 || p.size() == 9, "record layout");
+                for (int i : {0, 1, 2, 3, 6, 7}) need(p[i] > 0, "parameter must be positive");
+                need(p[4] >= 0 && p[5] >= 0 && 2 * p[4] <= p[0] && 2 * p[5] <= p[1], "bad padding");
+                return std::make_shared<nn::MaxPool2d>(
+                    std::array<int64_t, 2>{p[0], p[1]}, std::array<int64_t, 2>{p[2], p[3]},
+                    std::array<int64_t, 2>{p[4], p[5]}, std::array<int64_t, 2>{p[6], p[7]},
+                    p.size() == 9 && p[8] != 0);
+            }
+            case OP_BATCHNORM2D: {
+                need(p.size() == 3 && w.size() == (p[1] ? 5u : 3u), "record layout");
+                for (size_t k = 0; k + 1 < w.size(); ++k) shape_is(k, {p[0]});
+                shape_is(w.size() - 1, {1});
+                return nullptr;
+            }
+            default:
+                need(false, "unknown op type");
+                return nullptr;
+        }
+    }
+
+    Tensor run_op(const OpRecord& op, nn::Module* module, const Tensor& x) {
+        if (module) return module->forward(x);
         switch (op.op_type) {
             case OP_LINEAR: {
-                // params: [in_features, out_features, has_bias]
-                // weights: [W (and bias if has_bias)]
-                Tensor W = weights_[op.weight_ids[0]];
-                bool has_bias = op.params.size() > 2 && op.params[2] != 0;
-                Tensor xc = x.contiguous();
-                Tensor Wt = W.t().contiguous();
-                Tensor y;
-                if (xc.dim() == 2) {
-                    y = xc.mm(Wt);
-                } else {
-                    int64_t M = 1;
-                    for (int64_t d = 0; d < xc.dim() - 1; ++d) M *= xc.size(d);
-                    Tensor x2 = xc.reshape({M, xc.size(-1)});
-                    y = x2.mm(Wt);
-                    std::vector<int64_t> os(xc.sizes().begin(), xc.sizes().end() - 1);
-                    os.push_back(W.size(0));
-                    y = y.reshape(os);
-                }
-                if (has_bias) {
-                    Tensor b = weights_[op.weight_ids[1]];
-                    y = y.add(b);
-                }
-                return y;
+                // params: [in_features, out_features, has_bias]; weights: [W, (bias)]
+                PT_CHECK_MSG(x.dim() >= 1 && x.size(-1) == op.params[0], "mobile: wrong input size for Linear");
+                const Tensor& W = weights_[op.weight_ids[0]];
+                std::vector<int64_t> os = x.sizes().vec();
+                os.back() = op.params[1];
+                Tensor y = x.contiguous().reshape({-1, op.params[0]}).mm(W.t()).reshape(os);
+                return op.params[2] ? y.add(weights_[op.weight_ids[1]]) : y;
             }
             case OP_RELU:    return x.relu();
             case OP_SIGMOID: return x.sigmoid();
             case OP_TANH:    return x.tanh();
-            case OP_CONV2D: {
-                // params: [in_c, out_c, kH, kW, sH, sW, pH, pW, dH, dW, groups, has_bias]
-                Tensor W = weights_[op.weight_ids[0]];
-                bool has_bias = op.params[11] != 0;
-                Tensor b = has_bias ? weights_[op.weight_ids[1]] : Tensor();
-                int64_t in_c = op.params[0], out_c = op.params[1];
-                int64_t kH = op.params[2], kW = op.params[3];
-                int64_t sH = op.params[4], sW = op.params[5];
-                int64_t pH = op.params[6], pW = op.params[7];
-                int64_t dH = op.params[8], dW = op.params[9];
-                int64_t groups = op.params[10];
-                // Reuse Conv2d module forward — the cleanest path that hits the
-                // same im2col + sgemm kernel as training. We swap in our weights.
-                nn::Conv2d conv(in_c, out_c,
-                                std::array<int64_t,2>{kH, kW},
-                                std::array<int64_t,2>{sH, sW},
-                                std::array<int64_t,2>{pH, pW},
-                                std::array<int64_t,2>{dH, dW},
-                                groups, has_bias);
-                conv.get_parameter("weight")->data().copy_(W);
-                if (has_bias) conv.get_parameter("bias")->data().copy_(b);
-                return conv.forward(x);
-            }
-            case OP_MAXPOOL2D: {
-                // params: [kH, kW, sH, sW, pH, pW, dH, dW]
-                int64_t kH = op.params[0];
-                int64_t sH = op.params[2], pH = op.params[4], dH = op.params[6];
-                nn::MaxPool2d pool(kH, sH, pH, dH);
-                return pool.forward(x);
-            }
             case OP_BATCHNORM2D: {
-                // params: [num_features, affine, track]   (eps stored in weights[2] scalar)
+                // params: [num_features, affine, track]
                 // weights: [gamma?, beta?, running_mean, running_var, eps_tensor]
-                int64_t num_features = op.params[0];
-                bool affine = op.params[1] != 0;
-                int wid = 0;
-                Tensor gamma = affine ? weights_[op.weight_ids[wid++]] : at::ones({num_features});
-                Tensor beta  = affine ? weights_[op.weight_ids[wid++]] : at::zeros({num_features});
-                Tensor rm    = weights_[op.weight_ids[wid++]];
-                Tensor rv    = weights_[op.weight_ids[wid++]];
-                Tensor eps_t = weights_[op.weight_ids[wid++]];
-                float eps = eps_t.data_ptr<float>()[0];
+                const int64_t C = op.params[0];
+                PT_CHECK_MSG(x.dim() == 4 && x.size(1) == C, "mobile: wrong input shape for BatchNorm2d");
+                const bool affine = op.params[1] != 0;
+                const size_t k = affine ? 2 : 0;
+                const float* g  = affine ? weights_[op.weight_ids[0]].data_ptr<float>() : nullptr;
+                const float* be = affine ? weights_[op.weight_ids[1]].data_ptr<float>() : nullptr;
+                const float* m  = weights_[op.weight_ids[k]].data_ptr<float>();
+                const float* v  = weights_[op.weight_ids[k + 1]].data_ptr<float>();
+                const float eps = weights_[op.weight_ids[k + 2]].data_ptr<float>()[0];
 
                 // Inference-mode batchnorm: y = (x - rm) / sqrt(rv + eps) * gamma + beta
-                int64_t N = x.size(0), C = x.size(1), H = x.size(2), Wd = x.size(3);
-                int64_t spatial = H * Wd;
-                Tensor out = at::empty({N, C, H, Wd},
-                                       at::TensorOptions().dtype(c10::ScalarType::Float));
+                const int64_t N = x.size(0), spatial = x.size(2) * x.size(3);
+                Tensor out = at::empty(x.sizes().vec());
                 Tensor xc = x.contiguous();
                 const float* in_d = xc.data_ptr<float>();
                 float* out_d = out.mutable_data_ptr<float>();
-                const float* g = gamma.data_ptr<float>();
-                const float* be = beta.data_ptr<float>();
-                const float* m = rm.data_ptr<float>();
-                const float* v = rv.data_ptr<float>();
                 for (int64_t n = 0; n < N; ++n) {
                     for (int64_t c = 0; c < C; ++c) {
-                        float inv = 1.0f / std::sqrt(v[c] + eps);
-                        float gc = g[c], bc = be[c], mc = m[c];
+                        const float mul = (g ? g[c] : 1.0f) / std::sqrt(v[c] + eps);
+                        const float bc = be ? be[c] : 0.0f, mc = m[c];
                         const float* src = in_d + (n * C + c) * spatial;
                         float*       dst = out_d + (n * C + c) * spatial;
-                        for (int64_t s = 0; s < spatial; ++s) {
-                            dst[s] = (src[s] - mc) * inv * gc + bc;
-                        }
+                        for (int64_t s = 0; s < spatial; ++s) dst[s] = (src[s] - mc) * mul + bc;
                     }
                 }
                 return out;
             }
-            case OP_FLATTEN: {
-                int64_t start = op.params[0];
-                int64_t end   = op.params[1];
-                return x.flatten(start, end);
-            }
-            case OP_SOFTMAX: {
-                int64_t dim = op.params[0];
-                if (dim < 0) dim += x.dim();
-                Tensor mx = std::get<0>(x.max(dim, true));
-                Tensor sh = x.sub(mx.expand(x.sizes()));
-                Tensor ex = sh.exp();
-                Tensor sm = ex.sum(dim, true);
-                return ex.div(sm.expand(x.sizes()));
-            }
+            case OP_FLATTEN: return x.flatten(op.params[0], op.params[1]);
+            case OP_SOFTMAX: return nn::Softmax(op.params[0]).forward(x);
             default:
-                throw std::runtime_error("mobile: unknown op_type " +
-                                         std::to_string(op.op_type));
+                throw std::runtime_error("mobile: unknown op_type " + std::to_string(op.op_type));
         }
     }
 
+    std::vector<nn::ModulePtr> modules_;   // conv/pool executors, null for stateless ops
+    bool                  loaded_ = false;
     std::vector<Tensor>   weights_;
     std::vector<OpRecord> ops_;
 };
@@ -321,6 +332,7 @@ inline void emit(std::vector<Tensor>& W, std::vector<OpRecord>& ops,
                      static_cast<int32_t>(m->out_features()),
                      has_bias ? 1 : 0 };
         ops.push_back(std::move(r));
+        if (m->fused_relu()) ops.push_back({OP_RELU, {}, {}});
         return;
     }
     if (dynamic_cast<nn::ReLU*>(mod))    { ops.push_back({OP_RELU,    {}, {}}); return; }
@@ -365,12 +377,17 @@ inline void emit(std::vector<Tensor>& W, std::vector<OpRecord>& ops,
             static_cast<int32_t>(ks[0]), static_cast<int32_t>(ks[1]),
             static_cast<int32_t>(st[0]), static_cast<int32_t>(st[1]),
             static_cast<int32_t>(pd[0]), static_cast<int32_t>(pd[1]),
-            static_cast<int32_t>(dl[0]), static_cast<int32_t>(dl[1])
+            static_cast<int32_t>(dl[0]), static_cast<int32_t>(dl[1]),
+            m->ceil_mode() ? 1 : 0
         };
         ops.push_back(std::move(r));
         return;
     }
     if (auto* m = dynamic_cast<nn::BatchNorm2d*>(mod)) {
+        if (!m->track_running_stats() || !m->get_buffer("running_mean")) {
+            throw std::runtime_error("mobile::export_model: BatchNorm2d without running statistics "
+                                     "normalises by the batch and has no inference form");
+        }
         OpRecord r;
         r.op_type = OP_BATCHNORM2D;
         bool affine = m->affine();
@@ -402,11 +419,7 @@ inline void emit(std::vector<Tensor>& W, std::vector<OpRecord>& ops,
     if (auto* m = dynamic_cast<nn::Flatten*>(mod)) {
         OpRecord r;
         r.op_type = OP_FLATTEN;
-        // Flatten doesn't expose accessors — fall back to defaults (1, -1).
-        // The C++ Flatten is constructed once, so we stamp those defaults; if the
-        // user used non-default dims they'd need to subclass / extend the export.
-        (void)m;
-        r.params = { 1, -1 };
+        r.params = { static_cast<int32_t>(m->start_dim()), static_cast<int32_t>(m->end_dim()) };
         ops.push_back(std::move(r));
         return;
     }
@@ -415,6 +428,13 @@ inline void emit(std::vector<Tensor>& W, std::vector<OpRecord>& ops,
         r.op_type = OP_SOFTMAX;
         r.params = { static_cast<int32_t>(m->dim()) };
         ops.push_back(std::move(r));
+        return;
+    }
+
+    if (dynamic_cast<nn::Identity*>(mod)) return;
+    if (dynamic_cast<nn::Dropout*>(mod) && !mod->is_training()) return;
+    if (auto* m = dynamic_cast<nn::Sequential*>(mod)) {
+        for (size_t i = 0; i < m->size(); ++i) if ((*m)[i]) emit(W, ops, (*m)[i].get());
         return;
     }
 

@@ -16,8 +16,9 @@
 //
 // Lifecycle:
 //   - Health check ping (`tools/list` без params, lightweight) каждые 60 сек.
-//   - Auto-restart с exp backoff (1s, 2s, 5s, 30s — max).
-//   - shutdown отправляет `notifications/cancelled` и close stdin.
+//   - Не ответил — перезапуск на том же тике; следующая попытка через 60 сек.
+//   - shutdown() прерывает handshake и вызовы в полёте, закрывает stdin, затем
+//     SIGTERM и через 500 мс SIGKILL.
 //
 // Конкурентность:
 //   - Каждый MCPClient имеет:
@@ -64,6 +65,7 @@
 #  include <signal.h>
 #  include <sys/wait.h>
 #  include <poll.h>
+extern char** environ;
 #endif
 
 namespace promeserve {
@@ -419,6 +421,26 @@ public:
             if (err_out) *err_out = "pipe() failed";
             return false;
         }
+        // Ends owned by the parent must not leak into other children: a second
+        // server holding our stdin pipe open would hide its EOF.
+        ::fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
+        ::fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+
+        // argv/env are built before fork(): in a multithreaded process the
+        // child may only call async-signal-safe functions (no malloc/setenv).
+        std::vector<std::string> env_strings;
+        for (char** e = environ; e && *e; ++e) {
+            const std::string entry(*e);
+            if (!spec.env.count(entry.substr(0, entry.find('=')))) env_strings.push_back(entry);
+        }
+        for (auto& [k, v] : spec.env) env_strings.push_back(k + "=" + expand_env_(v));
+        std::vector<char*> envp, argv;
+        for (auto& e : env_strings) envp.push_back(const_cast<char*>(e.c_str()));
+        envp.push_back(nullptr);
+        argv.push_back(const_cast<char*>(spec.command.c_str()));
+        for (auto& a : spec.args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+
         pid_t pid = fork();
         if (pid < 0) {
             if (err_out) *err_out = "fork() failed";
@@ -433,17 +455,8 @@ public:
             ::dup2(out_pipe[1], 2);
             ::close(in_pipe[0]); ::close(in_pipe[1]);
             ::close(out_pipe[0]); ::close(out_pipe[1]);
-            // env override
-            for (auto& [k, v] : spec.env) {
-                std::string val = expand_env_(v);
-                setenv(k.c_str(), val.c_str(), 1);
-            }
-            std::vector<char*> argv;
-            argv.push_back(const_cast<char*>(spec.command.c_str()));
-            for (auto& a : spec.args) argv.push_back(const_cast<char*>(a.c_str()));
-            argv.push_back(nullptr);
-            execvp(spec.command.c_str(), argv.data());
-            // exec failed
+            environ = envp.data();
+            execvp(argv[0], argv.data());
             ::_exit(127);
         }
         // Parent
@@ -478,16 +491,27 @@ public:
         if (pid_ > 0) {
             // SIGTERM, потом SIGKILL после 500ms
             ::kill(pid_, SIGTERM);
-            for (int i = 0; i < 5; i++) {
-                int status = 0;
-                pid_t r = ::waitpid(pid_, &status, WNOHANG);
-                if (r == pid_) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            bool reaped = false;
+            for (int i = 0; i < 50 && !reaped; i++) {
+                reaped = ::waitpid(pid_, nullptr, WNOHANG) == pid_;
+                if (!reaped) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-            ::kill(pid_, SIGKILL);
-            ::waitpid(pid_, nullptr, 0);
+            // a reaped pid may already belong to another process
+            if (!reaped) {
+                ::kill(pid_, SIGKILL);
+                ::waitpid(pid_, nullptr, 0);
+            }
             pid_ = -1;
         }
+#endif
+    }
+
+    // Unblocks a writer stuck on a full pipe; stop() still has to be called.
+    void kill_child() {
+#ifdef _WIN32
+        if (proc_handle_) TerminateProcess(proc_handle_, 1);
+#else
+        if (pid_ > 0) ::kill(pid_, SIGKILL);
 #endif
     }
 
@@ -630,29 +654,29 @@ public:
         // notifications/initialized (no id, fire-and-forget)
         send_notification_("notifications/initialized");
         available_ = true;
-        last_heartbeat_ = std::chrono::steady_clock::now();
         return true;
     }
 
+    // Safe from any thread, also while start() or call() runs in another one:
+    // fails the calls in flight and every later one. Resources stay with stop().
+    void cancel() {
+        std::lock_guard<std::mutex> lock(pending_mu_);
+        cancelled_ = true;
+        fail_pending_locked_();
+    }
+
     void stop() {
-        if (!running_) return;
-        running_ = false;
+        if (!running_.exchange(false)) return;
+        cancel();
         stop_dispatch_ = true;
+        if (dispatcher_.joinable()) dispatcher_.join();   // it reads the pipe closed below
+        std::unique_lock<std::mutex> writer(writer_mu_, std::try_to_lock);
+        if (!writer.owns_lock()) {
+            subproc_.kill_child();
+            writer.lock();
+        }
         // close stdin → MCP server должен exit
         subproc_.stop();
-        if (dispatcher_.joinable()) dispatcher_.join();
-        // Notify любые pending'ы об отмене.
-        std::lock_guard<std::mutex> lock(pending_mu_);
-        for (auto& [id, p] : pending_) {
-            try {
-                mcp_json::Value v;
-                v.type = mcp_json::Value::OBJ;
-                v.obj["error"].type = mcp_json::Value::STR;
-                v.obj["error"].s = "client stopped";
-                p.set_value(v);
-            } catch (...) {}
-        }
-        pending_.clear();
     }
 
     bool is_available() const { return available_; }
@@ -667,18 +691,13 @@ public:
     mcp_json::Value call(const std::string& method,
                          const mcp_json::Value& params,
                          int timeout_ms = 30000) {
-        if (!running_) {
-            mcp_json::Value e;
-            e.type = mcp_json::Value::OBJ;
-            e.obj["error"].type = mcp_json::Value::STR;
-            e.obj["error"].s = "not running";
-            return e;
-        }
+        if (!running_) return error_value_("not running");
         int id = next_id_.fetch_add(1);
         std::promise<mcp_json::Value> prom;
         std::future<mcp_json::Value> fut = prom.get_future();
         {
             std::lock_guard<std::mutex> lock(pending_mu_);
+            if (cancelled_) return error_value_("client stopped");
             pending_[id] = std::move(prom);
         }
 
@@ -753,15 +772,25 @@ public:
             return false;
         }
         available_ = true;
-        last_heartbeat_ = std::chrono::steady_clock::now();
         return true;
     }
 
-    std::chrono::steady_clock::time_point last_heartbeat() const {
-        return last_heartbeat_;
+private:
+    static mcp_json::Value error_value_(const std::string& msg) {
+        mcp_json::Value e;
+        e.type = mcp_json::Value::OBJ;
+        e.obj["error"].type = mcp_json::Value::STR;
+        e.obj["error"].s = msg;
+        return e;
     }
 
-private:
+    void fail_pending_locked_() {
+        for (auto& [id, p] : pending_) {
+            try { p.set_value(error_value_("client stopped")); } catch (...) {}
+        }
+        pending_.clear();
+    }
+
     void mark_unavailable_(const std::string& msg) {
         available_ = false;
         std::lock_guard<std::mutex> lock(err_mu_);
@@ -847,10 +876,10 @@ private:
     std::mutex writer_mu_;
     std::mutex pending_mu_;
     std::unordered_map<int, std::promise<mcp_json::Value>> pending_;
+    bool cancelled_ = false;   // under pending_mu_
 
     mutable std::mutex err_mu_;
     std::string last_error_;
-    std::chrono::steady_clock::time_point last_heartbeat_;
 };
 
 // ============================================================================
@@ -868,11 +897,18 @@ private:
 
 class MCPManager {
 public:
-    explicit MCPManager(ToolRegistry& registry) : registry_(registry) {
-        registry_.set_mcp_dispatcher(
-            [this](const MCPToolRoute& r, const std::string& args) {
-                return this->dispatch_(r, args);
+    // The registry outlives the manager and may still hold the dispatcher after
+    // it is gone, hence the weak reference.
+    static std::shared_ptr<MCPManager> create(std::shared_ptr<ToolRegistry> registry) {
+        std::shared_ptr<MCPManager> mgr(new MCPManager(std::move(registry)));
+        std::weak_ptr<MCPManager> weak = mgr;
+        mgr->registry_->set_mcp_dispatcher(
+            [weak](const MCPToolRoute& r, const std::string& args) -> std::string {
+                auto self = weak.lock();
+                if (!self) return "{\"error\":\"MCP manager stopped\"}";
+                return self->dispatch_(r, args);
             });
+        return mgr;
     }
     ~MCPManager() { shutdown(); }
 
@@ -882,34 +918,52 @@ public:
     // Запустить все из конфига. Не fail'ит на одном плохом сервере.
     void start_all() {
         MCPConfig cfg = load_mcp_config();
-        config_path_ = cfg.source_path;
-        for (auto& spec : cfg.servers) {
-            if (spec.disabled) continue;
-            start_server_(spec);
+        {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            config_path_ = cfg.source_path;
         }
-        start_health_check_();
+        for (auto& spec : cfg.servers) {
+            if (shutting_down_) return;
+            if (!spec.disabled) start_server_(spec);
+        }
+        std::lock_guard<std::mutex> lock(health_mu_);
+        if (!shutting_down_ && !health_thread_.joinable())
+            health_thread_ = std::thread([this]() { health_loop_(); });
     }
 
+    // Final and idempotent. Interrupts a handshake or a tool call in progress
+    // instead of waiting for its 30 s timeout.
     void shutdown() {
-        stop_health_ = true;
-        if (health_thread_.joinable()) health_thread_.join();
-        std::lock_guard<std::mutex> lock(clients_mu_);
-        for (auto& [name, c] : clients_) {
-            if (c) c->stop();
-            registry_.remove_mcp_tools(name);
+        {
+            std::lock_guard<std::mutex> lock(live_mu_);
+            shutting_down_ = true;
+            for (auto& w : live_) if (auto c = w.lock()) c->cancel();
         }
-        clients_.clear();
+        std::thread health;
+        {
+            std::lock_guard<std::mutex> lock(health_mu_);
+            health_cv_.notify_all();
+            health.swap(health_thread_);
+        }
+        if (health.joinable()) health.join();
+        std::lock_guard<std::mutex> start_lock(start_mu_);
+        std::unordered_map<std::string, std::shared_ptr<MCPClient>> clients;
+        {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            clients.swap(clients_);
+        }
+        for (auto& [name, c] : clients) {
+            c->stop();
+            registry_->remove_mcp_tools(name);
+        }
     }
 
     // Принудительный reconnect одного сервера. Возвращает true если ok.
     bool reconnect(const std::string& server_name) {
-        std::lock_guard<std::mutex> lock(clients_mu_);
-        auto it = clients_.find(server_name);
+        std::shared_ptr<MCPClient> old = find_client_(server_name);
         MCPServerSpec spec;
-        if (it != clients_.end()) {
-            spec = it->second->spec();
-            it->second->stop();
-            clients_.erase(it);
+        if (old) {
+            spec = old->spec();
         } else {
             MCPConfig cfg = load_mcp_config();
             bool found = false;
@@ -918,8 +972,7 @@ public:
             }
             if (!found) return false;
         }
-        registry_.remove_mcp_tools(server_name);
-        return start_server_locked_(spec);
+        return start_server_(spec);
     }
 
     struct ServerStatus {
@@ -948,28 +1001,50 @@ public:
 
     int tool_count_(const std::string& server_name) {
         int c = 0;
-        for (auto& t : registry_.list_all()) {
+        for (auto& t : registry_->list_all()) {
             if (t.kind == ToolKind::MCP && t.mcp_route.server_name == server_name) c++;
         }
         return c;
     }
 
-    const std::string& config_path() const { return config_path_; }
-
-private:
-    bool start_server_(const MCPServerSpec& spec) {
+    std::string config_path() {
         std::lock_guard<std::mutex> lock(clients_mu_);
-        return start_server_locked_(spec);
+        return config_path_;
     }
 
-    bool start_server_locked_(const MCPServerSpec& spec) {
-        auto client = std::make_unique<MCPClient>(spec);
-        std::string err;
-        if (!client->start(&err)) {
-            // Сохраняем клиента даже неуспешного — для list_status().
-            clients_[spec.name] = std::move(client);
-            return false;
+private:
+    explicit MCPManager(std::shared_ptr<ToolRegistry> registry) : registry_(std::move(registry)) {}
+
+    std::shared_ptr<MCPClient> find_client_(const std::string& name) {
+        std::lock_guard<std::mutex> lock(clients_mu_);
+        auto it = clients_.find(name);
+        return it == clients_.end() ? nullptr : it->second;
+    }
+
+    // (Re)starts one server. start_mu_ serialises starts; clients_mu_ is held
+    // only to touch the map, so /api/mcp and tool calls never wait for a slow
+    // handshake.
+    bool start_server_(const MCPServerSpec& spec) {
+        std::lock_guard<std::mutex> start_lock(start_mu_);
+        auto client = std::make_shared<MCPClient>(spec);
+        {
+            std::lock_guard<std::mutex> lock(live_mu_);
+            if (shutting_down_) return false;
+            live_.erase(std::remove_if(live_.begin(), live_.end(),
+                                       [](const std::weak_ptr<MCPClient>& w) { return w.expired(); }),
+                        live_.end());
+            live_.push_back(client);
         }
+        std::shared_ptr<MCPClient> old;
+        {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            old.swap(clients_[spec.name]);
+            clients_[spec.name] = client;   // visible in list_status() also when it fails
+        }
+        if (old) old->stop();
+        registry_->remove_mcp_tools(spec.name);
+        if (!client->start()) return false;
+
         // List tools и зарегистрировать
         auto tools = client->list_tools(10000);
         if (tools.is_obj() && tools.has("tools") && tools.get("tools").is_arr()) {
@@ -977,37 +1052,24 @@ private:
                 if (!t.is_obj()) continue;
                 std::string remote_name = t.get("name").str();
                 if (remote_name.empty()) continue;
-                std::string local_name = "mcp__" + spec.name + "__" + remote_name;
-                std::string desc = t.get("description").str();
                 std::string schema;
-                if (t.has("inputSchema")) {
-                    schema = mcp_json::serialize(t.get("inputSchema"));
-                }
-                registry_.add_mcp_tool(local_name, desc, schema, spec.name, remote_name);
+                if (t.has("inputSchema")) schema = mcp_json::serialize(t.get("inputSchema"));
+                registry_->add_mcp_tool("mcp__" + spec.name + "__" + remote_name,
+                                        t.get("description").str(), schema, spec.name, remote_name);
             }
         }
-        clients_[spec.name] = std::move(client);
         return true;
     }
 
     std::string dispatch_(const MCPToolRoute& route, const std::string& args_json) {
-        // Возьмём raw pointer под lock'ом, потом отпустим lock — MCPClient::call
-        // thread-safe (внутри свои мьютексы). Удаление client'а возможно только
-        // из shutdown()/reconnect(), оба берут clients_mu_; пока мы из неё не
-        // вышли через возврат, client жив. Для безопасности после извлечения
-        // указателя — продолжим работать с raw, но проверим doc выше: shutdown
-        // synchronous join'ит health thread, а удаление в reconnect делает
-        // stop() который сначала помечает available_=false, и tools_call()
-        // на нём вернёт ошибку — но race потенциально остаётся. Минимизируем:
-        // держим shared lock на время вызова через scoped guard.
-        std::lock_guard<std::mutex> lock(clients_mu_);
-        auto it = clients_.find(route.server_name);
-        if (it == clients_.end() || !it->second->is_available()) {
+        // shared_ptr: a concurrent reconnect()/shutdown() stops the client (the
+        // call then returns "client stopped") but cannot free it under us.
+        std::shared_ptr<MCPClient> client = find_client_(route.server_name);
+        if (!client || !client->is_available()) {
             return "{\"error\":\"MCP server unavailable: " + route.server_name + "\"}";
         }
-        auto raw = it->second.get();
         try {
-            auto resp = raw->tools_call(route.remote_tool_name, args_json, 30000);
+            auto resp = client->tools_call(route.remote_tool_name, args_json, 30000);
             if (resp.has("error")) {
                 return "{\"error\":" + mcp_json::serialize(resp.get("error")) + "}";
             }
@@ -1023,37 +1085,42 @@ private:
         }
     }
 
-    void start_health_check_() {
-        stop_health_ = false;
-        health_thread_ = std::thread([this]() {
-            while (!stop_health_) {
-                for (int i = 0; i < 60 && !stop_health_; i++)
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                if (stop_health_) break;
-                std::vector<std::string> to_reconnect;
-                {
-                    std::lock_guard<std::mutex> lock(clients_mu_);
-                    for (auto& [name, c] : clients_) {
-                        if (!c->is_running() || !c->ping(5000)) {
-                            to_reconnect.push_back(name);
-                        }
-                    }
-                }
-                for (auto& name : to_reconnect) {
-                    std::cerr << "[MCP] health-check failed for " << name
-                              << ", attempting reconnect" << std::endl;
-                    reconnect(name);
-                }
+    void health_loop_() {
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(health_mu_);
+                health_cv_.wait_for(lock, std::chrono::seconds(60), [this]() { return shutting_down_.load(); });
             }
-        });
+            if (shutting_down_) return;
+            std::vector<std::pair<std::string, std::shared_ptr<MCPClient>>> clients;
+            {
+                std::lock_guard<std::mutex> lock(clients_mu_);
+                clients.assign(clients_.begin(), clients_.end());
+            }
+            for (auto& [name, c] : clients) {
+                if (shutting_down_) return;
+                if (c->is_running() && c->ping(5000)) continue;
+                std::cerr << "[MCP] health-check failed for " << name
+                          << ", attempting reconnect" << std::endl;
+                reconnect(name);
+            }
+        }
     }
 
-    ToolRegistry& registry_;
-    std::mutex clients_mu_;
-    std::unordered_map<std::string, std::unique_ptr<MCPClient>> clients_;
-    std::thread health_thread_;
-    std::atomic<bool> stop_health_{false};
+    std::shared_ptr<ToolRegistry> registry_;
+    std::atomic<bool> shutting_down_{false};
+
+    std::mutex start_mu_;
+    std::mutex clients_mu_;   // clients_, config_path_
+    std::unordered_map<std::string, std::shared_ptr<MCPClient>> clients_;
     std::string config_path_;
+
+    std::mutex live_mu_;      // live_: every client that shutdown() must cancel
+    std::vector<std::weak_ptr<MCPClient>> live_;
+
+    std::mutex health_mu_;
+    std::condition_variable health_cv_;
+    std::thread health_thread_;
 };
 
 }  // namespace promeserve

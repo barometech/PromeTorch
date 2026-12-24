@@ -159,7 +159,7 @@ static inline VecF tanh_vec(VecF x) {
     VecF one = VecF::broadcast(1.0f);
     VecF nine = VecF::broadcast(9.0f);
     VecF neg_nine = VecF::broadcast(-9.0f);
-    x = x.max(neg_nine).min(nine);
+    x = nine.min(neg_nine.max(x));
     VecF e2x = exp_vec(x * two);
     return one - two / (one + e2x);
 #endif
@@ -176,7 +176,7 @@ static inline VecF sigmoid_vec(VecF x) {
     VecF one = VecF::broadcast(1.0f);
     VecF clamp_hi = VecF::broadcast(20.0f);
     VecF clamp_lo = VecF::broadcast(-20.0f);
-    x = x.max(clamp_lo).min(clamp_hi);
+    x = clamp_hi.min(clamp_lo.max(x));
     VecF negx = VecF::zero() - x;
     VecF ex = exp_vec(negx);
     return one / (one + ex);
@@ -193,8 +193,10 @@ static inline VecF sqrt_vec(VecF v) { return v.sqrt(); }
 static inline VecF rsqrt_vec(VecF v) { return v.rsqrt(); }
 static inline VecF reciprocal_vec(VecF v) { return v.reciprocal(); }
 
+// max/min return the second operand when one is NaN: keep the data second, so
+// that NaN reaches the output instead of becoming a bound.
 static inline VecF relu_vec(VecF v) {
-    return v.max(VecF::zero());
+    return VecF::zero().max(v);
 }
 
 static inline VecF silu_vec(VecF v) {
@@ -213,13 +215,13 @@ static inline VecF gelu_vec(VecF v) {
 }
 
 static inline VecF leaky_relu_vec(VecF v, float alpha = 0.01f) {
-    VecF pos = v.max(VecF::zero());
+    VecF pos = VecF::zero().max(v);
     VecF neg_part = v.min(VecF::zero()) * VecF::broadcast(alpha);
     return pos + neg_part;
 }
 
 static inline VecF clamp_vec(VecF v, float lo, float hi) {
-    return v.max(VecF::broadcast(lo)).min(VecF::broadcast(hi));
+    return VecF::broadcast(hi).min(VecF::broadcast(lo).max(v));
 }
 
 static inline VecF square_vec(VecF v) {

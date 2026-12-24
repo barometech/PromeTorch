@@ -204,6 +204,8 @@ public:
         return "approximate='" + approximate_ + "'";
     }
 
+    const std::string& approximate() const { return approximate_; }
+
 private:
     std::string approximate_;
 };

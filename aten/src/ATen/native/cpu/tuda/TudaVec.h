@@ -179,8 +179,8 @@ struct Vec4 {
 
     Vec4 abs() const { return {std::fabs(v[0]), std::fabs(v[1]), std::fabs(v[2]), std::fabs(v[3])}; }
     Vec4 neg() const { return -(*this); }
-    Vec4 max(Vec4 b) const { return {std::fmax(v[0],b.v[0]), std::fmax(v[1],b.v[1]), std::fmax(v[2],b.v[2]), std::fmax(v[3],b.v[3])}; }
-    Vec4 min(Vec4 b) const { return {std::fmin(v[0],b.v[0]), std::fmin(v[1],b.v[1]), std::fmin(v[2],b.v[2]), std::fmin(v[3],b.v[3])}; }
+    Vec4 max(Vec4 b) const { return {v[0] > b.v[0] ? v[0] : b.v[0], v[1] > b.v[1] ? v[1] : b.v[1], v[2] > b.v[2] ? v[2] : b.v[2], v[3] > b.v[3] ? v[3] : b.v[3]}; }   // NaN -> b, as on x86
+    Vec4 min(Vec4 b) const { return {v[0] < b.v[0] ? v[0] : b.v[0], v[1] < b.v[1] ? v[1] : b.v[1], v[2] < b.v[2] ? v[2] : b.v[2], v[3] < b.v[3] ? v[3] : b.v[3]}; }   // NaN -> b, as on x86
     Vec4 sqrt() const { return {std::sqrt(v[0]), std::sqrt(v[1]), std::sqrt(v[2]), std::sqrt(v[3])}; }
     Vec4 rsqrt() const { return {1.0f/std::sqrt(v[0]), 1.0f/std::sqrt(v[1]), 1.0f/std::sqrt(v[2]), 1.0f/std::sqrt(v[3])}; }
     Vec4 reciprocal() const { return {1.0f/v[0], 1.0f/v[1], 1.0f/v[2], 1.0f/v[3]}; }
@@ -233,8 +233,8 @@ struct Vec4 {
 
     Vec4 abs() const { return {std::fabs(v[0]), std::fabs(v[1]), std::fabs(v[2]), std::fabs(v[3])}; }
     Vec4 neg() const { return -(*this); }
-    Vec4 max(Vec4 b) const { return {std::fmax(v[0],b.v[0]), std::fmax(v[1],b.v[1]), std::fmax(v[2],b.v[2]), std::fmax(v[3],b.v[3])}; }
-    Vec4 min(Vec4 b) const { return {std::fmin(v[0],b.v[0]), std::fmin(v[1],b.v[1]), std::fmin(v[2],b.v[2]), std::fmin(v[3],b.v[3])}; }
+    Vec4 max(Vec4 b) const { return {v[0] > b.v[0] ? v[0] : b.v[0], v[1] > b.v[1] ? v[1] : b.v[1], v[2] > b.v[2] ? v[2] : b.v[2], v[3] > b.v[3] ? v[3] : b.v[3]}; }   // NaN -> b, as on x86
+    Vec4 min(Vec4 b) const { return {v[0] < b.v[0] ? v[0] : b.v[0], v[1] < b.v[1] ? v[1] : b.v[1], v[2] < b.v[2] ? v[2] : b.v[2], v[3] < b.v[3] ? v[3] : b.v[3]}; }   // NaN -> b, as on x86
     Vec4 sqrt() const { return {std::sqrt(v[0]), std::sqrt(v[1]), std::sqrt(v[2]), std::sqrt(v[3])}; }
     Vec4 rsqrt() const { return {1.0f/std::sqrt(v[0]), 1.0f/std::sqrt(v[1]), 1.0f/std::sqrt(v[2]), 1.0f/std::sqrt(v[3])}; }
     Vec4 reciprocal() const { return {1.0f/v[0], 1.0f/v[1], 1.0f/v[2], 1.0f/v[3]}; }
@@ -277,8 +277,8 @@ struct Vec1 {
 
     Vec1 abs() const { return Vec1(std::fabs(val)); }
     Vec1 neg() const { return Vec1(-val); }
-    Vec1 max(Vec1 b) const { return Vec1(std::fmax(val, b.val)); }
-    Vec1 min(Vec1 b) const { return Vec1(std::fmin(val, b.val)); }
+    Vec1 max(Vec1 b) const { return Vec1(val > b.val ? val : b.val); }   // NaN -> b, as on x86
+    Vec1 min(Vec1 b) const { return Vec1(val < b.val ? val : b.val); }   // NaN -> b, as on x86
     Vec1 sqrt() const { return Vec1(std::sqrt(val)); }
     Vec1 rsqrt() const { return Vec1(1.0f / std::sqrt(val)); }
     Vec1 reciprocal() const { return Vec1(1.0f / val); }

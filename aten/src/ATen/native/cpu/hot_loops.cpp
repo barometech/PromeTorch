@@ -665,7 +665,7 @@ DEFINE_HOT_UNARY(cos,        tuda::cos_vec(v),        std::cos(x))
 DEFINE_HOT_UNARY(tan,        tuda::tan_vec(v),        std::tan(x))
 DEFINE_HOT_UNARY(tanh,       tuda::tanh_vec(v),       std::tanh(x))
 DEFINE_HOT_UNARY(sigmoid,    tuda::sigmoid_vec(v),    1.0f / (1.0f + std::exp(-x)))
-DEFINE_HOT_UNARY(relu,       tuda::relu_vec(v),       (x > 0.0f ? x : 0.0f))
+DEFINE_HOT_UNARY(relu,       tuda::relu_vec(v),       (x < 0.0f ? 0.0f : x))
 DEFINE_HOT_UNARY(reciprocal, tuda::reciprocal_vec(v), 1.0f / x)
 DEFINE_HOT_UNARY(ceil,       tuda::ceil_vec(v),       std::ceil(x))
 DEFINE_HOT_UNARY(floor,      tuda::floor_vec(v),      std::floor(x))
@@ -1058,18 +1058,18 @@ void bias_relu_fused(float* out, const float* bias, int64_t M, int64_t N) {
             __m256 r1 = _mm256_add_ps(_mm256_loadu_ps(row+j+W),    _mm256_loadu_ps(bias+j+W));
             __m256 r2 = _mm256_add_ps(_mm256_loadu_ps(row+j+2*W),  _mm256_loadu_ps(bias+j+2*W));
             __m256 r3 = _mm256_add_ps(_mm256_loadu_ps(row+j+3*W),  _mm256_loadu_ps(bias+j+3*W));
-            _mm256_storeu_ps(row+j,      _mm256_max_ps(r0, vzero));
-            _mm256_storeu_ps(row+j+W,    _mm256_max_ps(r1, vzero));
-            _mm256_storeu_ps(row+j+2*W,  _mm256_max_ps(r2, vzero));
-            _mm256_storeu_ps(row+j+3*W,  _mm256_max_ps(r3, vzero));
+            _mm256_storeu_ps(row+j,      _mm256_max_ps(vzero, r0));
+            _mm256_storeu_ps(row+j+W,    _mm256_max_ps(vzero, r1));
+            _mm256_storeu_ps(row+j+2*W,  _mm256_max_ps(vzero, r2));
+            _mm256_storeu_ps(row+j+3*W,  _mm256_max_ps(vzero, r3));
         }
         for (; j + W <= N; j += W) {
             __m256 r = _mm256_add_ps(_mm256_loadu_ps(row+j), _mm256_loadu_ps(bias+j));
-            _mm256_storeu_ps(row+j, _mm256_max_ps(r, vzero));
+            _mm256_storeu_ps(row+j, _mm256_max_ps(vzero, r));
         }
         for (; j < N; ++j) {
             float v = row[j] + bias[j];
-            row[j] = v > 0.0f ? v : 0.0f;
+            row[j] = v < 0.0f ? 0.0f : v;
         }
     }
 #else
@@ -1077,7 +1077,7 @@ void bias_relu_fused(float* out, const float* bias, int64_t M, int64_t N) {
         float* row = out + i * N;
         for (int64_t j = 0; j < N; ++j) {
             float v = row[j] + bias[j];
-            row[j] = v > 0.0f ? v : 0.0f;
+            row[j] = v < 0.0f ? 0.0f : v;
         }
     }
 #endif
@@ -1153,18 +1153,18 @@ void fused_bias_relu_scale(const float* x, const float* bias, float scale,
                 __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(xrow+j+W),    _mm256_loadu_ps(bias+j+W));
                 __m256 v2 = _mm256_add_ps(_mm256_loadu_ps(xrow+j+2*W),  _mm256_loadu_ps(bias+j+2*W));
                 __m256 v3 = _mm256_add_ps(_mm256_loadu_ps(xrow+j+3*W),  _mm256_loadu_ps(bias+j+3*W));
-                _mm256_storeu_ps(orow+j,      _mm256_mul_ps(vscale, _mm256_max_ps(v0, vzero)));
-                _mm256_storeu_ps(orow+j+W,    _mm256_mul_ps(vscale, _mm256_max_ps(v1, vzero)));
-                _mm256_storeu_ps(orow+j+2*W,  _mm256_mul_ps(vscale, _mm256_max_ps(v2, vzero)));
-                _mm256_storeu_ps(orow+j+3*W,  _mm256_mul_ps(vscale, _mm256_max_ps(v3, vzero)));
+                _mm256_storeu_ps(orow+j,      _mm256_mul_ps(vscale, _mm256_max_ps(vzero, v0)));
+                _mm256_storeu_ps(orow+j+W,    _mm256_mul_ps(vscale, _mm256_max_ps(vzero, v1)));
+                _mm256_storeu_ps(orow+j+2*W,  _mm256_mul_ps(vscale, _mm256_max_ps(vzero, v2)));
+                _mm256_storeu_ps(orow+j+3*W,  _mm256_mul_ps(vscale, _mm256_max_ps(vzero, v3)));
             }
             for (; j + W <= features; j += W) {
                 __m256 v = _mm256_add_ps(_mm256_loadu_ps(xrow+j), _mm256_loadu_ps(bias+j));
-                _mm256_storeu_ps(orow+j, _mm256_mul_ps(vscale, _mm256_max_ps(v, vzero)));
+                _mm256_storeu_ps(orow+j, _mm256_mul_ps(vscale, _mm256_max_ps(vzero, v)));
             }
             for (; j < features; ++j) {
                 float v = xrow[j] + bias[j];
-                orow[j] = scale * (v > 0.0f ? v : 0.0f);
+                orow[j] = scale * (v < 0.0f ? 0.0f : v);
             }
         }
     }, 16);
@@ -1174,7 +1174,7 @@ void fused_bias_relu_scale(const float* x, const float* bias, float scale,
         float* orow = out + i * features;
         for (int64_t j = 0; j < features; ++j) {
             float v = xrow[j] + bias[j];
-            orow[j] = scale * (v > 0.0f ? v : 0.0f);
+            orow[j] = scale * (v < 0.0f ? 0.0f : v);
         }
     }
 #endif

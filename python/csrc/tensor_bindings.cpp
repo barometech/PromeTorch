@@ -26,6 +26,7 @@
 #include "torch/nn/nn.h"
 #include "torch/nn/utils/rnn.h"
 #include "torch/compile/promepile.h"
+#include <map>
 
 #include "py_ops.h"
 
@@ -1115,9 +1116,12 @@ void init_tensor_bindings(py::module& m) {
     struct PyCompiledModule {
         std::shared_ptr<torch::nn::Module> cpp_module;  // the C++ module (or built from Python)
         py::object py_module;                            // original Python object (fallback)
-        std::unique_ptr<torch::compile::CompiledForward> compiled;
-        std::vector<int64_t> traced_input_shape;
+        // One plan per input shape; further shapes run uncompiled.
+        enum : size_t { kMaxPlans = 8 };
+        std::map<std::vector<int64_t>, std::unique_ptr<torch::compile::CompiledForward>> plans;
+        torch::compile::CompiledForward* compiled = nullptr;   // the plan used last
         bool trace_failed = false;
+        std::string trace_error;
 
         // Try to extract a C++ module from a Python module wrapper.
         // Many Python nn.Module subclasses have a _cpp attribute pointing to
@@ -1196,36 +1200,37 @@ void init_tensor_bindings(py::module& m) {
             // If all extraction fails, we'll use fallback mode
         }
 
+        // PromePile records no graph: a call that needs gradients goes to the model.
+        bool needs_grad(const at::Tensor& input) const {
+            if (!torch::autograd::GradMode::is_enabled()) return false;
+            if (input.requires_grad()) return true;
+            for (auto* p : cpp_module->parameters(/*recurse=*/true))
+                if (p && p->defined() && p->data().requires_grad()) return true;
+            return false;
+        }
+
         at::Tensor call(const at::Tensor& input) {
-            // If we have a compiled graph and input shape matches, use fast path
-            if (compiled && !trace_failed && input.sizes().vec() == traced_input_shape) {
-                return compiled->run(input);
-            }
-
-            // Try to compile on first call (or on shape change)
-            if (cpp_module && !trace_failed) {
-                try {
-                    compiled = std::make_unique<torch::compile::CompiledForward>();
-                    compiled->compile(*cpp_module, input);
-
-                    if (compiled->is_compiled() && compiled->num_ops() > 0) {
-                        traced_input_shape = input.sizes().vec();
-                        // First execution uses compiled path
-                        return compiled->run(input);
-                    } else {
-                        // Tracing produced no ops — fall back
+            if (cpp_module && !trace_failed && !needs_grad(input)) {
+                auto it = plans.find(input.sizes().vec());
+                if (it == plans.end() && plans.size() < kMaxPlans) {
+                    auto plan = std::make_unique<torch::compile::CompiledForward>();
+                    try {
+                        plan->compile(*cpp_module, input);
+                        it = plans.emplace(input.sizes().vec(), std::move(plan)).first;
+                    } catch (const std::exception& e) {
                         trace_failed = true;
-                        compiled.reset();
+                        trace_error = e.what();
+                        if (PyErr_WarnEx(PyExc_UserWarning,
+                                ("prometorch.compile: running the model uncompiled: " + trace_error).c_str(), 1) < 0)
+                            throw py::error_already_set();
                     }
-                } catch (...) {
-                    trace_failed = true;
-                    compiled.reset();
+                }
+                if (it != plans.end()) {
+                    compiled = it->second.get();
+                    return compiled->run(input);
                 }
             }
-
-            // Fallback: call the original Python object
-            py::object result = py_module(input);
-            return result.cast<at::Tensor>();
+            return py_module(input).cast<at::Tensor>();
         }
 
         std::string repr() const {
@@ -1237,7 +1242,7 @@ void init_tensor_bindings(py::module& m) {
                     << ", mem=" << (compiled->total_buffer_bytes() / 1024) << "KB"
                     << ", compile_time=" << compiled->compile_time_us() << "us";
             } else if (trace_failed) {
-                oss << "fallback mode — model not traceable";
+                oss << "fallback mode — " << trace_error;
             } else {
                 oss << "not yet traced — call with input to compile";
             }
@@ -1271,8 +1276,10 @@ void init_tensor_bindings(py::module& m) {
         return std::make_shared<PyCompiledModule>(model, kwargs);
     }, py::arg("model"),
     "Compile a model for fast inference using PromePile JIT.\n"
-    "Returns a CompiledModule that traces on first call and then executes\n"
-    "via pre-allocated buffers with fused ops (no autograd overhead).");
+    "Returns a CompiledModule that builds a plan per input shape on first use and\n"
+    "executes it with pre-allocated buffers and fused ops. Calls that need\n"
+    "gradients run the original model; so do models PromePile has no kernel for\n"
+    "(with a UserWarning).");
 
     // ========================================================================
     // PackedSequence & RNN Utilities

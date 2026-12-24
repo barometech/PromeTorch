@@ -17,16 +17,18 @@
 // Cache:
 //   * Compiled kernels are cached per (chain signature + compiler) in an
 //     in-process map so the same chain shape recompiles at most once.
-//   * Temp files live under ${PROMETORCH_CACHE_DIR} (default: system temp).
+//   * Each build uses its own private directory under ${PROMETORCH_CACHE_DIR}
+//     (default: system temp); on POSIX it is removed once the kernel is loaded.
 //
 // Portability:
-//   * POSIX: dlopen/dlsym, "gcc -O3 -ffast-math -fopenmp -fPIC -shared"
+//   * POSIX: dlopen/dlsym, "g++ -O3 -ffast-math -fopenmp -fPIC -shared"
 //   * Elbrus (LCC): "l++ -O3 -ffast-math -fopenmp -fPIC -shared"
 //   * Windows (MSVC): cl.exe /O2 /LD /openmp /EHsc
 // ============================================================================
 
 #include "torch/jit/compile.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -109,7 +111,11 @@ inline std::string chain_signature(const std::vector<MicroOp>& chain) {
     for (const auto& m : chain) {
         ss << int(m.op) << ':';
         if (is_binary_tensor_ewise(m.op)) ss << 'T';
-        else if (is_scalar_ewise(m.op))   ss << 'S' << m.scalar;
+        else if (is_scalar_ewise(m.op)) {
+            // exact bits: a decimal with 6 digits merged different constants
+            uint32_t bits; std::memcpy(&bits, &m.scalar, sizeof(bits));
+            ss << 'S' << bits;
+        }
         else                              ss << 'U';
         ss << '|';
     }
@@ -123,9 +129,10 @@ inline std::string chain_signature(const std::vector<MicroOp>& chain) {
 inline std::string emit_micro_expr(const MicroOp& m, const std::string& v,
                                    const std::string& rhs_expr) {
     auto scalar = [&](float s) {
+        if (std::isnan(s)) return std::string("NAN");
+        if (std::isinf(s)) return std::string(s > 0 ? "INFINITY" : "(-INFINITY)");
         char buf[64];
-        // use hex float literal-ish: use standard decimal with enough digits.
-        std::snprintf(buf, sizeof(buf), "%.9gf", s);
+        std::snprintf(buf, sizeof(buf), "(%.9ef)", s);   // 9 digits after the point: exact round trip
         return std::string(buf);
     };
     switch (m.op) {
@@ -136,8 +143,8 @@ inline std::string emit_micro_expr(const MicroOp& m, const std::string& v,
         case Op::ADD_S: return "(" + v + " + " + scalar(m.scalar) + ")";
         case Op::SUB_S: return "(" + v + " - " + scalar(m.scalar) + ")";
         case Op::MUL_S: return "(" + v + " * " + scalar(m.scalar) + ")";
-        case Op::DIV_S: return "(" + v + " * (1.0f / " + scalar(m.scalar) + "))";
-        case Op::RELU:    return "((" + v + ") > 0.0f ? (" + v + ") : 0.0f)";
+        case Op::DIV_S: return "(" + v + " / " + scalar(m.scalar) + ")";
+        case Op::RELU:    return "((" + v + ") < 0.0f ? 0.0f : (" + v + "))";
         case Op::SIGMOID: return "(1.0f / (1.0f + std::exp(-(" + v + "))))";
         case Op::TANH:    return "std::tanh(" + v + ")";
         case Op::EXP:     return "std::exp(" + v + ")";
@@ -242,8 +249,8 @@ inline void pick_compiler(std::string& cmd_tmpl, std::string& out_ext) {
         // Elbrus LCC
         cmd_tmpl = "l++ -O3 -ffast-math -fopenmp -fPIC -shared -o {OUT} {SRC}";
     #else
-        cmd_tmpl = "gcc -O3 -ffast-math -fopenmp -fPIC -shared -x c++ "
-                   "-o {OUT} {SRC}";
+        // g++, not gcc: the vectorised exp/log/tanh live in libmvec/libm.
+        cmd_tmpl = "g++ -O3 -ffast-math -fopenmp -fPIC -shared -o {OUT} {SRC}";
     #endif
     out_ext = ".so";
 #endif
@@ -303,14 +310,18 @@ inline FusedKernelFn compile_and_load(const std::string& cpp_src,
         if (it != kernel_cache().end() && it->second.fn) return it->second.fn;
     }
 
+    // A private directory per build: with fixed names two processes overwrote each
+    // other's files, and in a shared /tmp another user could replace the library.
     std::string dir = cache_dir();
     ensure_dir(dir);
-
-    // Write source.
 #ifdef _WIN32
     const char sep = '\\';
+    dir += sep + std::string("k") + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64());
+    ensure_dir(dir);
 #else
     const char sep = '/';
+    dir += "/kXXXXXX";
+    if (!::mkdtemp(&dir[0])) return nullptr;
 #endif
     std::string src_path = dir + sep + kernel_name + ".cc";
     std::string out_path = dir + sep + kernel_name + ext;
@@ -323,15 +334,20 @@ inline FusedKernelFn compile_and_load(const std::string& cpp_src,
     }
 
     // Build compile command.
-    std::string cmd = replace_all(cmd_tmpl, "{SRC}", src_path);
-    cmd = replace_all(cmd, "{OUT}", out_path);
+#ifdef _WIN32
+    auto quote = [](const std::string& p) { return "\"" + p + "\""; };
+#else
+    auto quote = [](const std::string& p) { return "'" + replace_all(p, "'", "'\\''") + "'"; };
+#endif
+    std::string cmd = replace_all(cmd_tmpl, "{SRC}", quote(src_path));
+    cmd = replace_all(cmd, "{OUT}", quote(out_path));
 
     // Redirect diagnostics to a log file so we can inspect on failure.
     std::string log_path = out_path + ".log";
 #ifdef _WIN32
     std::string full = cmd + " > \"" + log_path + "\" 2>&1";
 #else
-    std::string full = cmd + " > '" + log_path + "' 2>&1";
+    std::string full = cmd + " > " + quote(log_path) + " 2>&1";
 #endif
     int rc = std::system(full.c_str());
     if (rc != 0) {
@@ -356,6 +372,10 @@ inline FusedKernelFn compile_and_load(const std::string& cpp_src,
     lk.fn = reinterpret_cast<FusedKernelFn>(p);
 #else
     lk.handle = ::dlopen(out_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    ::unlink(out_path.c_str());   // the mapping stays valid
+    ::unlink(src_path.c_str());
+    ::unlink(log_path.c_str());
+    ::rmdir(dir.c_str());
     if (!lk.handle) {
         std::fprintf(stderr, "[jit.codegen] dlopen failed: %s\n", ::dlerror());
         return nullptr;

@@ -315,6 +315,12 @@ private:
 
 class MaxPool2d : public Module {
 public:
+    MaxPool2d(std::array<int64_t, 2> kernel_size, std::array<int64_t, 2> stride,
+              std::array<int64_t, 2> padding, std::array<int64_t, 2> dilation,
+              bool ceil_mode = false)
+        : Module("MaxPool2d"), kernel_size_(kernel_size), stride_(stride), padding_(padding),
+          dilation_(dilation), ceil_mode_(ceil_mode) {}
+
     MaxPool2d(
         int64_t kernel_size,
         int64_t stride = 0,

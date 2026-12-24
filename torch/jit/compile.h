@@ -13,18 +13,18 @@
 //      mul/div/relu/sigmoid/tanh/exp/log) and merge them into a single
 //      FUSED_EWISE record that carries a list of micro-ops. Fused records
 //      avoid intermediate buffer allocations and execute as one OMP loop.
-//   3. execute: On replay we walk the (post-fusion) trace, re-using
-//      preallocated buffers for non-fused ops and a single output buffer for
-//      fused chains. No autograd hookup, no Tensor wrapping per op, no
-//      dispatch overhead.
+//   3. execute: On replay we walk the (post-fusion) trace. Each call returns
+//      its own output tensor; a CompiledFn may be called from several threads.
 //
 // Supported ops (traced_*): add, sub, mul, div, mm, matmul, relu, sigmoid,
 // tanh, exp, log, softmax, linear (= mm + bias add).
 //
 // Limitations:
 //   * f must be straight-line (single Tensor -> Tensor). No control flow.
-//   * Shapes must be stable across calls (replay assumes example shapes).
-//   * CPU only. Float32 only. Contiguous tensors only.
+//   * Inference only: a call that would need a gradient throws.
+//   * CPU and float32 only, and only the traced input shape: anything else
+//     throws. compile() replays the trace on a second input and throws when f
+//     used untraced ops or its control flow depends on the data.
 //   * mm/matmul/softmax are NOT fused with element-wise neighbours.
 //   * The user must call jit::traced_* helpers; raw Tensor operators are not
 //     hooked. This keeps the prototype small and avoids modifying Tensor.h.
@@ -35,6 +35,9 @@
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 
+#include "torch/csrc/autograd/grad_mode.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -214,6 +217,8 @@ struct TracedTensor {
 
 // Wrap a raw tensor as a "constant" tracer value (for closed-over weights).
 inline TracedTensor traced_const(const at::Tensor& t) {
+    PT_CHECK_MSG(t.defined() && t.is_cpu() && t.dtype() == c10::ScalarType::Float,
+                 "jit: captured tensors must be float32 CPU tensors");
     auto* rec = current_recorder();
     if (!rec) return TracedTensor(t, -1);
     int64_t id = rec->new_id(std::vector<int64_t>(t.sizes().begin(),
@@ -238,7 +243,6 @@ inline TracedTensor traced_input(const at::Tensor& t) {
 namespace detail {
 
 inline int64_t resolve_id(const TracedTensor& t) {
-    auto* rec = current_recorder();
     if (t.id >= 0) return t.id;
     // Tensor came from outside the trace — register as a constant.
     return traced_const(t.value).id;
@@ -366,8 +370,16 @@ inline TracedTensor traced_linear(const TracedTensor& x, const TracedTensor& W,
 // Fusion pass: collapse maximal runs of fusable ops that form a linear chain
 // (output of op[i] is the sole consumer's input on op[i+1]).
 // ============================================================================
+// A chain runs as one flat loop, so every operand must have the output's shape;
+// ops that broadcast stay separate and are replayed by the eager kernels.
 inline std::vector<OpRecord> fuse(const std::vector<OpRecord>& in,
-                                  int64_t output_id) {
+                                  int64_t output_id,
+                                  const std::vector<std::vector<int64_t>>& shape_of) {
+    auto fusable = [&](const OpRecord& r) {
+        if (!is_fusable(r.op)) return false;
+        for (auto id : r.input_ids) if (shape_of[id] != r.out_shape) return false;
+        return true;
+    };
     // Count consumer references for each value-id.
     int64_t max_id = 0;
     for (const auto& r : in) {
@@ -384,7 +396,7 @@ inline std::vector<OpRecord> fuse(const std::vector<OpRecord>& in,
     size_t i = 0;
     while (i < in.size()) {
         const auto& r0 = in[i];
-        if (!is_fusable(r0.op)) { out.push_back(r0); ++i; continue; }
+        if (!fusable(r0)) { out.push_back(r0); ++i; continue; }
 
         // Start a fused chain seeded by r0. base value-id = r0.input_ids[0].
         OpRecord fused;
@@ -403,7 +415,7 @@ inline std::vector<OpRecord> fuse(const std::vector<OpRecord>& in,
         size_t j = i + 1;
         while (j < in.size()) {
             const auto& rj = in[j];
-            if (!is_fusable(rj.op)) break;
+            if (!fusable(rj)) break;
             // The chain-head value (current output) must feed rj as its
             // FIRST input, and must have only one consumer (this op), AND
             // shape must be unchanged.
@@ -461,7 +473,7 @@ inline void run_fused_chain(const std::vector<CompiledMicro>& chain,
                     case Op::SUB_S: v = v - m.scalar; break;
                     case Op::MUL_S: v = v * m.scalar; break;
                     case Op::DIV_S: v = v / m.scalar; break;
-                    case Op::RELU: v = v > 0.0f ? v : 0.0f; break;
+                    case Op::RELU: v = v < 0.0f ? 0.0f : v; break;   // NaN stays NaN
                     case Op::SIGMOID: v = 1.0f / (1.0f + std::exp(-v)); break;
                     case Op::TANH: v = std::tanh(v); break;
                     case Op::EXP: v = std::exp(v); break;
@@ -508,101 +520,71 @@ public:
     int64_t value_count = 0;
     size_t original_trace_len = 0;
 
-    // Per-record output cache: we allocate a Tensor once on the first call
-    // (or when shapes change) and reuse the storage on every subsequent call.
-    // mutable so operator() can be const and still update caches.
-    mutable std::vector<at::Tensor> output_cache;
-
-    // Per-record compiled kernel cache (populated lazily on first replay if
-    // tensor size exceeds threshold and codegen is wired). -1 = not tried,
-    // 0 = tried and failed (use interpreter), 1 = compiled_fn valid.
-    mutable std::vector<int8_t> codegen_state;
-    mutable std::vector<CodegenFusedKernelFn> codegen_kernels;
+    // Per-record native kernel, resolved once by compile(): 1 = kernel loaded,
+    // 0 = the interpreter is used (small tensor, no codegen, compiler failed).
+    std::vector<int8_t> codegen_state;
+    std::vector<CodegenFusedKernelFn> codegen_kernels;
 
     size_t trace_len() const { return program.size(); }
     size_t raw_trace_len() const { return original_trace_len; }
 
     at::Tensor operator()(const at::Tensor& input) const {
-        if (output_cache.size() != program.size())
-            output_cache.assign(program.size(), at::Tensor());
-        if (codegen_state.size() != program.size()) {
-            codegen_state.assign(program.size(), int8_t(-1));
-            codegen_kernels.assign(program.size(), nullptr);
+        PT_CHECK_MSG(input.defined() && input.is_cpu() && input.dtype() == c10::ScalarType::Float,
+                     "jit: input must be a float32 CPU tensor");
+        PT_CHECK_MSG(input.sizes().vec() == shapes[input_id],
+                     "jit: input shape differs from the traced one; compile() again for this shape");
+        if (torch::autograd::GradMode::is_enabled()) {
+            bool tracked = input.requires_grad();
+            for (int64_t i = 0; i < value_count; ++i)
+                tracked = tracked || (is_external[i] && externals[i].requires_grad());
+            PT_CHECK_MSG(!tracked, "jit: compiled functions are inference only and record no gradient; "
+                                   "call under torch::autograd::NoGradGuard");
         }
 
-        // value-id -> Tensor. nullopt-equivalent = undefined Tensor.
-        std::vector<at::Tensor> values(value_count);
+        std::vector<at::Tensor> values(value_count);   // by value-id
         for (int64_t i = 0; i < value_count; ++i) {
             if (is_external[i]) values[i] = externals[i];
         }
-        values[input_id] = input.contiguous();
+        values[input_id] = input;
 
         for (size_t pi = 0; pi < program.size(); ++pi) {
             const auto& r = program[pi];
+            auto in = [&](size_t k) -> const at::Tensor& { return values[r.input_ids[k]]; };
             switch (r.op) {
                 case Op::FUSED_EWISE: {
-                    // Allocate output buffer once and cache it.
-                    auto base = values[r.input_ids[0]].contiguous();
-                    at::Tensor& out = output_cache[pi];
-                    bool need_alloc = !out.defined() ||
-                        out.numel() != int64_t(1) * [&]() {
-                            int64_t n = 1;
-                            for (auto s : r.out_shape) n *= s;
-                            return n;
-                        }();
-                    if (need_alloc) {
-                        out = at::detail::make_tensor(
-                            c10::IntArrayRef(r.out_shape.data(),
-                                             r.out_shape.size()),
-                            at::TensorOptions()
-                                .dtype(c10::ScalarType::Float)
-                                .device(c10::kCPU));
-                    }
-                    int64_t n = out.numel();
-
-                    // Try the codegen path for large tensors.
-                    if (codegen_state[pi] == -1 && codegen_enabled(n)) {
-                        auto fn = codegen_hook()(r.chain);
-                        codegen_kernels[pi] = fn;
-                        codegen_state[pi] = fn ? int8_t(1) : int8_t(0);
-                    }
+                    at::Tensor out = at::empty(r.out_shape);
+                    const int64_t n = out.numel();
+                    // ins[0] = base, then the rhs of each binary micro-op in chain order
+                    std::vector<at::Tensor> hold;
+                    std::vector<const float*> ins;
+                    auto operand = [&](int64_t id) {
+                        hold.push_back(values[id].is_contiguous() ? values[id] : values[id].contiguous());
+                        ins.push_back(hold.back().data_ptr<float>());
+                    };
+                    operand(r.input_ids[0]);
+                    for (const auto& m : r.chain)
+                        if (is_binary_tensor_ewise(m.op)) operand(m.rhs_value_id);
 
                     if (codegen_state[pi] == 1 && codegen_kernels[pi]) {
-                        // Collect rhs buffers in chain order for the codegen
-                        // kernel. Layout matches emit_cpp_fused_kernel().
-                        std::vector<const float*> ins;
-                        ins.reserve(r.chain.size() + 1);
-                        ins.push_back(base.data_ptr<float>());
-                        for (const auto& m : r.chain) {
-                            if (is_binary_tensor_ewise(m.op)) {
-                                auto& rt = values[m.rhs_value_id];
-                                if (!rt.is_contiguous()) rt = rt.contiguous();
-                                ins.push_back(rt.data_ptr<float>());
-                            }
-                        }
-                        codegen_kernels[pi](
-                            ins.data(), static_cast<int>(ins.size()),
-                            out.mutable_data_ptr<float>(), n);
+                        codegen_kernels[pi](ins.data(), static_cast<int>(ins.size()),
+                                            out.mutable_data_ptr<float>(), n);
                     } else {
-                        // Interpreter fallback.
                         std::vector<CompiledMicro> chain(r.chain.size());
+                        size_t next = 1;
                         for (size_t i = 0; i < r.chain.size(); ++i) {
                             const auto& m = r.chain[i];
-                            chain[i].op = static_cast<uint8_t>(m.op);
-                            chain[i].scalar = m.scalar;
-                            chain[i].rhs = nullptr;
-                            if (is_binary_tensor_ewise(m.op)) {
-                                auto& rt = values[m.rhs_value_id];
-                                if (!rt.is_contiguous()) rt = rt.contiguous();
-                                chain[i].rhs = rt.data_ptr<float>();
-                            }
+                            chain[i] = {static_cast<uint8_t>(m.op), m.scalar,
+                                        is_binary_tensor_ewise(m.op) ? ins[next++] : nullptr};
                         }
-                        run_fused_chain(chain, base.data_ptr<float>(),
-                                        out.mutable_data_ptr<float>(), n);
+                        run_fused_chain(chain, ins[0], out.mutable_data_ptr<float>(), n);
                     }
                     values[r.output_id] = out;
                     break;
                 }
+                case Op::ADD_T: values[r.output_id] = in(0).add(in(1)); break;
+                case Op::SUB_T: values[r.output_id] = in(0).sub(in(1)); break;
+                case Op::MUL_T: values[r.output_id] = in(0).mul(in(1)); break;
+                case Op::DIV_T: values[r.output_id] = in(0).div(in(1)); break;
                 case Op::MM: {
                     values[r.output_id] = values[r.input_ids[0]]
                         .mm(values[r.input_ids[1]]);
@@ -629,9 +611,7 @@ public:
                     break;
                 }
                 default:
-                    // All fusable ewise ops are converted to FUSED_EWISE by
-                    // the fusion pass, so any remaining ewise op here is a
-                    // bug — but we fall back gracefully via traced eager.
+                    // unary and scalar ops never broadcast, so they are always fused
                     PT_ERROR("jit: unsupported op in replay");
             }
         }
@@ -642,27 +622,79 @@ public:
 // ============================================================================
 // Top-level compile() entry point.
 // ============================================================================
+namespace detail {
+
+// Restores the previous recorder even when the traced function throws.
+struct RecorderScope {
+    Recorder* prev;
+    explicit RecorderScope(Recorder* rec) : prev(current_recorder()) { current_recorder() = rec; }
+    ~RecorderScope() { current_recorder() = prev; }
+    RecorderScope(const RecorderScope&) = delete;
+    RecorderScope& operator=(const RecorderScope&) = delete;
+};
+
+inline bool same_values(const at::Tensor& a0, const at::Tensor& b0) {
+    if (a0.sizes().vec() != b0.sizes().vec()) return false;
+    at::Tensor a = a0.contiguous(), b = b0.contiguous();
+    const float *x = a.data_ptr<float>(), *y = b.data_ptr<float>();
+    float scale = 1.0f;
+    for (int64_t i = 0; i < a.numel(); ++i)
+        if (std::isfinite(y[i])) scale = std::max(scale, std::fabs(y[i]));
+    for (int64_t i = 0; i < a.numel(); ++i) {
+        if (x[i] == y[i] || (std::isnan(x[i]) && std::isnan(y[i]))) continue;
+        if (!(std::fabs(x[i] - y[i]) <= 1e-4f * scale)) return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
 inline CompiledFn compile(std::function<TracedTensor(TracedTensor)> f,
                           const at::Tensor& example_input) {
+    PT_CHECK_MSG(example_input.defined() && example_input.is_cpu() &&
+                 example_input.dtype() == c10::ScalarType::Float,
+                 "jit: example input must be a float32 CPU tensor");
+    torch::autograd::NoGradGuard no_grad;
     Recorder rec;
-    Recorder* prev = current_recorder();
-    current_recorder() = &rec;
-
-    TracedTensor x_in = traced_input(example_input.contiguous());
-    TracedTensor y = f(x_in);
-    rec.output_id = (y.id >= 0) ? y.id : detail::resolve_id(y);
-
-    current_recorder() = prev;
+    {
+        detail::RecorderScope scope(&rec);
+        TracedTensor y = f(traced_input(example_input.contiguous()));
+        PT_CHECK_MSG(y.id >= 0, "jit: the traced function returned a tensor that no traced_* op produced");
+        rec.output_id = y.id;
+    }
 
     CompiledFn cf;
     cf.original_trace_len = rec.records.size();
-    cf.program = fuse(rec.records, rec.output_id);
+    cf.program = fuse(rec.records, rec.output_id, rec.shape_of);
     cf.externals = std::move(rec.external_tensors);
     cf.is_external = std::move(rec.is_external);
     cf.shapes = std::move(rec.shape_of);
     cf.input_id = rec.input_id;
     cf.output_id = rec.output_id;
     cf.value_count = rec.next_id;
+    cf.codegen_state.assign(cf.program.size(), 0);
+    cf.codegen_kernels.assign(cf.program.size(), nullptr);
+    for (size_t i = 0; i < cf.program.size(); ++i) {
+        const auto& r = cf.program[i];
+        int64_t n = 1;
+        for (auto d : r.out_shape) n *= d;
+        if (r.op == Op::FUSED_EWISE && codegen_enabled(n)) {
+            cf.codegen_kernels[i] = codegen_hook()(r.chain);
+            cf.codegen_state[i] = cf.codegen_kernels[i] ? 1 : 0;
+        }
+    }
+
+    // Check the trace on other data (the example in reverse order, then negated):
+    // an untraced op or a data-dependent branch freezes a value of the example.
+    at::Tensor probe = example_input.contiguous().clone();
+    float* p = probe.mutable_data_ptr<float>();
+    std::reverse(p, p + probe.numel());
+    for (int pass = 0; pass < 2; ++pass) {
+        PT_CHECK_MSG(detail::same_values(cf(probe), f(TracedTensor(probe, -1)).value),
+                     "jit: the compiled trace differs from the function on another input; "
+                     "use only traced_* ops and no data-dependent control flow");
+        for (int64_t i = 0; i < probe.numel(); ++i) p[i] = -p[i];
+    }
     return cf;
 }
 

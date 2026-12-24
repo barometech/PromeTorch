@@ -93,6 +93,7 @@
 #include "torch/nn/modules/pooling.h"
 #include "torch/nn/modules/normalization.h"
 #include "torch/nn/modules/container.h"
+#include "torch/nn/modules/dropout.h"
 #include "aten/src/ATen/core/Tensor.h"
 
 #include <cstdint>
@@ -222,7 +223,12 @@ inline std::string make_attr_string(const std::string& name, const std::string& 
 // ============================================================================
 inline std::string make_tensor_proto(const std::string& name, const Tensor& t) {
     std::string body;
-    Tensor c = t.is_contiguous() ? t : t.contiguous();
+    // The graph is float32: other floating dtypes are converted (their raw bytes
+    // used to be written under data_type = FLOAT).
+    PT_CHECK_MSG(c10::isFloatingType(t.dtype()), "onnx: weight must be floating point");
+    Tensor c = t.is_cpu() ? t : t.cpu();
+    if (c.dtype() != c10::ScalarType::Float) c = c.to(c10::ScalarType::Float);
+    c = c.contiguous();
     std::vector<int64_t> dims;
     for (int64_t d = 0; d < c.dim(); ++d) dims.push_back(c.size(d));
     write_packed_int64(body, 1, dims);              // dims (packed)
@@ -231,6 +237,16 @@ inline std::string make_tensor_proto(const std::string& name, const Tensor& t) {
     const float* data = c.data_ptr<float>();
     write_bytes(body, 9, data,
                 static_cast<size_t>(c.numel()) * sizeof(float));   // raw_data
+    return body;
+}
+
+// TensorProto for an INT64 1-D initializer (Reshape target).
+inline std::string make_int64_tensor_proto(const std::string& name, const std::vector<int64_t>& v) {
+    std::string body;
+    write_packed_int64(body, 1, {static_cast<int64_t>(v.size())});
+    write_int32(body, 2, 7);                         // data_type = INT64
+    write_string(body, 8, name);
+    write_bytes(body, 9, v.data(), v.size() * sizeof(int64_t));
     return body;
 }
 
@@ -302,11 +318,17 @@ inline std::vector<int64_t> pool2d_out_shape(const std::vector<int64_t>& in,
                                               std::array<int64_t, 2> k,
                                               std::array<int64_t, 2> s,
                                               std::array<int64_t, 2> p,
-                                              std::array<int64_t, 2> d = {1,1}) {
-    int64_t H = in[2], W = in[3];
-    int64_t Ho = (H + 2 * p[0] - d[0] * (k[0] - 1) - 1) / s[0] + 1;
-    int64_t Wo = (W + 2 * p[1] - d[1] * (k[1] - 1) - 1) / s[1] + 1;
-    return {in[0], in[1], Ho, Wo};
+                                              std::array<int64_t, 2> d,
+                                              bool ceil_mode) {
+    std::vector<int64_t> out = in;
+    for (int i = 0; i < 2; ++i) {
+        const int64_t span = in[2 + i] + 2 * p[i] - d[i] * (k[i] - 1) - 1;
+        int64_t n = (span + (ceil_mode ? s[i] - 1 : 0)) / s[i] + 1;
+        // the last window must start inside the input or the left padding
+        if (ceil_mode && (n - 1) * s[i] >= in[2 + i] + p[i]) --n;
+        out[2 + i] = n;
+    }
+    return out;
 }
 
 // ============================================================================
@@ -341,6 +363,7 @@ inline std::string add_initializer(ExportContext& ctx,
 // ============================================================================
 inline bool emit_module(ExportContext& ctx, Module* m) {
     // ---------------- Identity ----------------
+    if (as<nn::Dropout>(m) && !m->is_training()) return true;
     if (as<nn::Identity>(m)) {
         std::string out = ctx.fresh("identity");
         ctx.nodes.push_back(make_node({ctx.current_value}, {out}, "Identity",
@@ -354,32 +377,37 @@ inline bool emit_module(ExportContext& ctx, Module* m) {
         // ONNX Gemm: Y = alpha * (A or A^T) * (B or B^T) + beta * C
         // Linear stores W as [out, in]; PromeTorch computes y = x @ W^T + b
         // We pass W with transB=1 so ONNX computes x @ W^T as well.
-        std::string W_name = add_initializer(ctx, "linear_W",
-                                              lin->get_parameter("weight")->data());
-        std::vector<std::string> ins = {ctx.current_value, W_name};
-        std::vector<std::string> attrs = {
-            detail::make_attr_float("alpha", 1.0f),
-            detail::make_attr_float("beta", 1.0f),
-            detail::make_attr_int("transA", 0),
-            detail::make_attr_int("transB", 1),
-        };
-        if (lin->get_parameter("bias")) {
-            std::string B_name = add_initializer(ctx, "linear_b",
-                                                  lin->get_parameter("bias")->data());
-            ins.push_back(B_name);
+        PT_CHECK_MSG(!ctx.current_shape.empty() && ctx.current_shape.back() == lin->in_features(),
+                     "onnx: input size does not match Linear.in_features");
+        const Tensor W = lin->get_parameter("weight")->data();
+        auto* bias = lin->get_parameter("bias");
+        std::string out;
+        if (ctx.current_shape.size() == 2) {
+            std::vector<std::string> ins = {ctx.current_value, add_initializer(ctx, "linear_W", W)};
+            if (bias) ins.push_back(add_initializer(ctx, "linear_b", bias->data()));  // C is optional
+            out = ctx.fresh("gemm");
+            ctx.nodes.push_back(make_node(ins, {out}, "Gemm", ctx.fresh("Gemm"),
+                {detail::make_attr_float("alpha", 1.0f), detail::make_attr_float("beta", 1.0f),
+                 detail::make_attr_int("transA", 0), detail::make_attr_int("transB", 1)}));
         } else {
-            // Gemm requires C; if no bias, omit transA/transB attrs that need it.
-            // Actually Gemm makes C optional in opset 11+. Leave inputs as-is.
+            // Gemm takes 2-D operands only: MatMul(x, W^T) + b for any other rank.
+            out = ctx.fresh("matmul");
+            ctx.nodes.push_back(make_node({ctx.current_value, add_initializer(ctx, "linear_Wt", W.t().contiguous())},
+                                          {out}, "MatMul", ctx.fresh("MatMul")));
+            if (bias) {
+                std::string sum = ctx.fresh("add");
+                ctx.nodes.push_back(make_node({out, add_initializer(ctx, "linear_b", bias->data())},
+                                              {sum}, "Add", ctx.fresh("Add")));
+                out = sum;
+            }
         }
-        std::string out = ctx.fresh("gemm");
-        ctx.nodes.push_back(make_node(ins, {out}, "Gemm",
-                                       ctx.fresh("Gemm"), attrs));
-        // shape: flatten leading dims, then [..., out_features]
-        std::vector<int64_t> outs = ctx.current_shape;
-        if (!outs.empty()) outs.back() = lin->out_features();
-        else outs = {lin->out_features()};
+        if (lin->fused_relu()) {
+            std::string act = ctx.fresh("Relu");
+            ctx.nodes.push_back(make_node({out}, {act}, "Relu", ctx.fresh("Relu")));
+            out = act;
+        }
+        ctx.current_shape.back() = lin->out_features();
         ctx.current_value = out;
-        ctx.current_shape = outs;
         return true;
     }
 
@@ -417,6 +445,9 @@ inline bool emit_module(ExportContext& ctx, Module* m) {
     // ---------------- BatchNorm2d -> BatchNormalization ----------------
     if (auto* bn = as<nn::BatchNorm2d>(m)) {
         // BatchNormalization inputs: X, scale, B, mean, var
+        // Without running statistics the module normalises by the batch: there is
+        // no BatchNormalization inference node for that.
+        if (!bn->track_running_stats() || !bn->get_buffer("running_mean")) return false;
         Tensor scale, bias, mean, var;
         if (bn->affine() && bn->get_parameter("weight")) {
             scale = bn->get_parameter("weight")->data();
@@ -425,13 +456,8 @@ inline bool emit_module(ExportContext& ctx, Module* m) {
             scale = at::ones({bn->num_features()});
             bias  = at::zeros({bn->num_features()});
         }
-        if (bn->track_running_stats() && bn->get_buffer("running_mean")) {
-            mean = bn->get_buffer("running_mean")->data();
-            var  = bn->get_buffer("running_var")->data();
-        } else {
-            mean = at::zeros({bn->num_features()});
-            var  = at::ones({bn->num_features()});
-        }
+        mean = bn->get_buffer("running_mean")->data();
+        var  = bn->get_buffer("running_var")->data();
         std::string s_name = add_initializer(ctx, "bn_scale", scale);
         std::string b_name = add_initializer(ctx, "bn_bias",  bias);
         std::string m_name = add_initializer(ctx, "bn_mean",  mean);
@@ -461,11 +487,12 @@ inline bool emit_module(ExportContext& ctx, Module* m) {
             detail::make_attr_ints("strides",     {s[0], s[1]}),
             detail::make_attr_ints("pads",        {p[0], p[1], p[0], p[1]}),
             detail::make_attr_ints("dilations",   {d[0], d[1]}),
+            detail::make_attr_int("ceil_mode", mp->ceil_mode() ? 1 : 0),
         };
         std::string out = ctx.fresh("maxpool");
         ctx.nodes.push_back(make_node({ctx.current_value}, {out}, "MaxPool",
                                        ctx.fresh("MaxPool"), attrs));
-        ctx.current_shape = pool2d_out_shape(ctx.current_shape, k, s, p, d);
+        ctx.current_shape = pool2d_out_shape(ctx.current_shape, k, s, p, d, mp->ceil_mode());
         ctx.current_value = out;
         return true;
     }
@@ -480,11 +507,12 @@ inline bool emit_module(ExportContext& ctx, Module* m) {
             detail::make_attr_ints("strides",     {s[0], s[1]}),
             detail::make_attr_ints("pads",        {p[0], p[1], p[0], p[1]}),
             detail::make_attr_int("count_include_pad", ap->count_include_pad() ? 1 : 0),
+            detail::make_attr_int("ceil_mode", ap->ceil_mode() ? 1 : 0),
         };
         std::string out = ctx.fresh("avgpool");
         ctx.nodes.push_back(make_node({ctx.current_value}, {out}, "AveragePool",
                                        ctx.fresh("AveragePool"), attrs));
-        ctx.current_shape = pool2d_out_shape(ctx.current_shape, k, s, p);
+        ctx.current_shape = pool2d_out_shape(ctx.current_shape, k, s, p, {1, 1}, ap->ceil_mode());
         ctx.current_value = out;
         return true;
     }
@@ -515,16 +543,27 @@ inline bool emit_module(ExportContext& ctx, Module* m) {
     }
 
     // ---------------- Flatten ----------------
-    if (as<nn::Flatten>(m)) {
-        std::vector<std::string> attrs = { detail::make_attr_int("axis", 1) };
-        std::string out = ctx.fresh("flatten");
-        ctx.nodes.push_back(make_node({ctx.current_value}, {out}, "Flatten",
-                                       ctx.fresh("Flatten"), attrs));
-        // Update shape: flatten dims [1..end]
+    if (auto* fl = as<nn::Flatten>(m)) {
+        const int64_t rank = static_cast<int64_t>(ctx.current_shape.size());
+        const int64_t a = fl->start_dim() < 0 ? fl->start_dim() + rank : fl->start_dim();
+        const int64_t b = fl->end_dim() < 0 ? fl->end_dim() + rank : fl->end_dim();
+        PT_CHECK_MSG(0 <= a && a <= b && b < rank, "onnx: bad Flatten dimensions");
+        std::vector<int64_t> shape(ctx.current_shape.begin(), ctx.current_shape.begin() + a);
         int64_t prod = 1;
-        for (size_t i = 1; i < ctx.current_shape.size(); ++i) prod *= ctx.current_shape[i];
-        std::vector<int64_t> new_shape = {ctx.current_shape.empty() ? 1 : ctx.current_shape[0], prod};
-        ctx.current_shape = new_shape;
+        for (int64_t i = a; i <= b; ++i) prod *= ctx.current_shape[i];
+        shape.push_back(prod);
+        shape.insert(shape.end(), ctx.current_shape.begin() + b + 1, ctx.current_shape.end());
+        std::string out = ctx.fresh("flatten");
+        if (a == 1 && b == rank - 1) {
+            ctx.nodes.push_back(make_node({ctx.current_value}, {out}, "Flatten", ctx.fresh("Flatten"),
+                                          {detail::make_attr_int("axis", 1)}));
+        } else {
+            // ONNX Flatten always yields 2-D: any other range is a Reshape.
+            std::string target = ctx.fresh("flatten_shape");
+            ctx.initializers.push_back(make_int64_tensor_proto(target, shape));
+            ctx.nodes.push_back(make_node({ctx.current_value, target}, {out}, "Reshape", ctx.fresh("Reshape")));
+        }
+        ctx.current_shape = shape;
         ctx.current_value = out;
         return true;
     }
@@ -658,11 +697,8 @@ inline bool onnx_self_test(const std::string& tmp_path = "/tmp/test.onnx") {
 //   * Inference-only (no autograd state in graph).
 //   * Sequential/leaf only — no skip connections, no attention, no
 //     RNN/LSTM/Transformer/PIR.
-//   * float32 dtype only; no INT8/FP16.
+//   * The graph is float32: Double/Half weights are converted; no INT8/FP16.
 //   * No GroupConv beyond what Conv2d's `group` attribute can express.
-//   * Linear with >2D input is exported as Gemm; ONNX Gemm requires 2D
-//     inputs — caller should insert a Flatten before Linear when feeding
-//     non-2D activations.
 //   * Padding is symmetric (top==bottom, left==right) — asymmetric pads
 //     would require splitting into Pad + Conv.
 //   * Custom ops (RMSNorm, RoPE, FlashAttention, fused_linear_relu) are

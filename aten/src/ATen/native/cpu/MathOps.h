@@ -143,7 +143,7 @@ namespace unary_ops {
     template<typename T> static inline T tan_val(T x) { return std::tan(x); }
     template<typename T> static inline T tanh_val(T x) { return std::tanh(x); }
     template<typename T> static inline T sigmoid_val(T x) { return T(1) / (T(1) + std::exp(-x)); }
-    template<typename T> static inline T relu_val(T x) { return x > T(0) ? x : T(0); }
+    template<typename T> static inline T relu_val(T x) { return x < T(0) ? T(0) : x; }
     template<typename T> static inline T ceil_val(T x) { return std::ceil(x); }
     template<typename T> static inline T floor_val(T x) { return std::floor(x); }
     template<typename T> static inline T round_val(T x) { return std::round(x); }

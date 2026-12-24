@@ -557,6 +557,9 @@ public:
         return ss.str();
     }
 
+    int64_t start_dim() const { return start_dim_; }
+    int64_t end_dim() const { return end_dim_; }
+
 private:
     int64_t start_dim_;
     int64_t end_dim_;

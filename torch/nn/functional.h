@@ -927,7 +927,15 @@ inline Tensor cosine_similarity(const Tensor& x1, const Tensor& x2, int64_t dim 
     const int64_t nd = std::max(x1.dim(), x2.dim());
     const int64_t d = nn::detail::wrap_dim(dim, nd) - nd;   // negative: valid for both ranks
     PT_CHECK_MSG(-d <= x1.dim() && -d <= x2.dim(), "cosine_similarity: dim is missing in one of the inputs");
-    Tensor prod = ag::mul_autograd(normalize(x1, 2.0, d, eps), normalize(x2, 2.0, d, eps));
+    // The clamp only changes the value: PyTorch differentiates the norm even where
+    // eps replaced it.
+    auto unit = [&](const Tensor& x) {
+        Tensor n = ag::norm_autograd(x, at::Scalar(2.0), x.dim() + d, /*keepdim=*/true);
+        Tensor raw = n.detach();
+        Tensor lift = raw.clamp_min(at::Scalar(eps)).sub(raw);
+        return ag::div_autograd(x, ag::add_autograd(n, lift));
+    };
+    Tensor prod = ag::mul_autograd(unit(x1), unit(x2));
     return ag::sum_autograd(prod, nd + d, /*keepdim=*/false);
 }
 

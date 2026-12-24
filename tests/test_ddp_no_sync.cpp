@@ -48,6 +48,10 @@ using torch::distributed::BackendType;
 static int passed = 0;
 static int failed = 0;
 
+// One synchronisation = the has-gradient flags (so that ranks agree on which
+// parameters to reduce) + one AllReduce per parameter; TinyModule has one.
+static constexpr int kSyncCalls = 2;
+
 #define CHECK(cond, msg) do {                                              \
     if (cond) { ++passed; std::printf("  PASS: %s\n", msg); }              \
     else      { ++failed; std::printf("  FAIL: %s\n", msg); }              \
@@ -119,14 +123,14 @@ int main() {
         int before = pg->allreduce_calls;
         ddp->finish_gradient_synchronization();
         int after = pg->allreduce_calls;
-        CHECK(after == before + 1,
+        CHECK(after == before + kSyncCalls,
               "finish_gradient_synchronization() runs 1 AllReduce per param "
               "with sync enabled (1 param)");
 
         before = pg->allreduce_calls;
         ddp->sync_gradients();
         after = pg->allreduce_calls;
-        CHECK(after == before + 1,
+        CHECK(after == before + kSyncCalls,
               "sync_gradients() runs 1 AllReduce per param with sync enabled");
     }
 
@@ -156,7 +160,7 @@ int main() {
 
         // After the guard ends, sync should work again.
         ddp->finish_gradient_synchronization();
-        CHECK(pg->allreduce_calls == before + 1,
+        CHECK(pg->allreduce_calls == before + kSyncCalls,
               "post-guard finish_gradient_synchronization() syncs as before");
     }
 
@@ -238,9 +242,9 @@ int main() {
             }
         }
         int after = pg->allreduce_calls;
-        CHECK(after - before == 1,
-              "N=4 micro-batches with no_sync() across first 3 → exactly 1 "
-              "AllReduce instead of 4 (saves N-1)");
+        CHECK(after - before == kSyncCalls,
+              "N=4 micro-batches with no_sync() across first 3 → exactly 1 sync "
+              "instead of 4 (saves N-1)");
     }
 
     std::printf("=== Result: %d passed, %d failed ===\n", passed, failed);

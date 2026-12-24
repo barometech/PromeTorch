@@ -135,6 +135,8 @@ struct CompiledDecodeStep {
                       float* kv_cache,       // flat: [n_layers * 2 * max_seq * kv_dim]
                       int64_t position,
                       float* logits) {
+        if (position < 0 || position >= max_seq_len)
+            throw std::out_of_range("PromePile: position is outside the KV cache");
         // Copy embedding to residual stream
         std::memcpy(buf_residual, embedding, static_cast<size_t>(hidden_dim) * sizeof(float));
 

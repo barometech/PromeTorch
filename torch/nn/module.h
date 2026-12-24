@@ -447,51 +447,30 @@ public:
     }
 
     // Load state dictionary
+    // Copies the values INTO the existing tensors (as PyTorch does), so optimizers,
+    // compiled graphs and tied parameters keep pointing at live storage. Nothing
+    // is modified when a key is missing/unexpected (strict) or a shape differs.
     void load_state_dict(const StateDict& state_dict, bool strict = true) {
-        std::vector<std::string> missing_keys;
-        std::vector<std::string> unexpected_keys;
+        StateDict own = this->state_dict();
 
-        // Load parameters
-        for (auto& [name, param] : parameters_) {
-            auto it = state_dict.find(name);
-            if (it != state_dict.end()) {
-                param.set_data(it->second.clone());
-            } else if (strict) {
-                missing_keys.push_back(name);
-            }
+        std::string missing, unexpected, shapes;
+        for (const auto& kv : own) {
+            auto it = state_dict.find(kv.first);
+            if (it == state_dict.end()) { missing += " " + kv.first; continue; }
+            if (it->second.sizes().vec() != kv.second.sizes().vec()) shapes += " " + kv.first;
         }
+        for (const auto& kv : state_dict)
+            if (!own.count(kv.first)) unexpected += " " + kv.first;
 
-        // Load buffers
-        for (auto& [name, buffer] : buffers_) {
-            if (!buffer.persistent()) continue;
-            auto it = state_dict.find(name);
-            if (it != state_dict.end()) {
-                buffer.set_data(it->second.clone());
-            } else if (strict) {
-                missing_keys.push_back(name);
-            }
-        }
+        std::string msg;
+        if (!shapes.empty()) msg += " size mismatch for:" + shapes + ";";
+        if (strict && !missing.empty()) msg += " Missing keys:" + missing + ";";
+        if (strict && !unexpected.empty()) msg += " Unexpected keys:" + unexpected + ";";
+        if (!msg.empty()) throw std::runtime_error("load_state_dict:" + msg);
 
-        // Load submodules
-        for (auto& [name, submodule] : submodules_) {
-            if (submodule) {
-                StateDict sub_state;
-                std::string sub_prefix = name + ".";
-                for (const auto& [key, value] : state_dict) {
-                    if (key.rfind(sub_prefix, 0) == 0) {
-                        sub_state[key.substr(sub_prefix.size())] = value;
-                    }
-                }
-                submodule->load_state_dict(sub_state, strict);
-            }
-        }
-
-        if (strict && !missing_keys.empty()) {
-            std::string msg = "Missing keys: ";
-            for (const auto& key : missing_keys) {
-                msg += key + ", ";
-            }
-            throw std::runtime_error(msg);
+        for (auto& kv : own) {
+            auto it = state_dict.find(kv.first);
+            if (it != state_dict.end()) kv.second.copy_(it->second);
         }
     }
 
