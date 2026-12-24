@@ -273,8 +273,31 @@ TEST(GgufDequant, F16AndBF16Exhaustive) {
     EXPECT_EQ(bad_b, 0);
 }
 
+// ggml 32-element blocks written out by hand: d = 0.5, m = -1 (fp16 0x3800 / 0xBC00);
+// element j has the code j % 16 (Q4_1) or j (Q5_0, Q5_1: fifth bit in the qh word).
+TEST(GgufDequant, LegacyQ41Q50Q51MatchTheFormatDefinition) {
+    auto check = [](gg::GGMLType t, int nbits, bool has_m) {
+        EXPECT_TRUE(gg::is_type_supported(t));
+        std::vector<uint8_t> blk = {0x00, 0x38};
+        if (has_m) { blk.push_back(0x00); blk.push_back(0xBC); }
+        if (nbits == 5) for (uint8_t b : {0x00, 0x00, 0xFF, 0xFF}) blk.push_back(b);  // codes 16..31
+        for (int j = 0; j < 16; ++j) blk.push_back(static_cast<uint8_t>(j | (j << 4)));
+        ASSERT_EQ(static_cast<int64_t>(blk.size()), gg::ggml_type_block_bytes(t));
+        float y[32];
+        gg::dequantize(t, blk.data(), y, 32);
+        for (int j = 0; j < 32; ++j) {
+            const float code = static_cast<float>(nbits == 5 ? j : j % 16);
+            const float want = has_m ? 0.5f * code - 1.0f : 0.5f * (code - 16.0f);
+            EXPECT_EQ(y[j], want) << "type " << t << " element " << j;
+        }
+    };
+    check(gg::GGML_TYPE_Q4_1, 4, true);
+    check(gg::GGML_TYPE_Q5_0, 5, false);
+    check(gg::GGML_TYPE_Q5_1, 5, true);
+}
+
 TEST(GgufDequant, UndeclaredFormatsRefuseExplicitly) {
-    for (auto t : {gg::GGML_TYPE_Q4_1, gg::GGML_TYPE_Q5_0, gg::GGML_TYPE_Q5_1, gg::GGML_TYPE_IQ2_XXS}) {
+    for (auto t : {gg::GGML_TYPE_Q8_1, gg::GGML_TYPE_IQ2_XXS}) {
         EXPECT_FALSE(gg::is_type_supported(t));
         std::vector<uint8_t> blk(64, 0);
         float y[32];

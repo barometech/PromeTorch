@@ -61,9 +61,13 @@ class ZeROStage3 : public nn::Module {
 public:
     ZeROStage3(std::shared_ptr<nn::Module> module, const ZeROStage3Config& cfg)
         : nn::Module("ZeROStage3"), cfg_(cfg) {
-        // Build two layered FSDPs when hierarchy is configured.
         if (cfg_.inter_world_size > 1 && cfg_.inner_world_size > 1) {
-            build_hierarchical(std::move(module));
+            // Two stacked FSDP wrappers cannot work: the inner one leaves 0-element
+            // placeholders in the parameters, and the outer one then sharded those
+            // (weights and gradients were lost without an error).
+            throw std::runtime_error(
+                "ZeROStage3: hierarchical sharding (inner_world_size > 1 and "
+                "inter_world_size > 1) is not implemented; use the flat mode");
         } else {
             FSDPConfig fc = cfg_.fsdp;
             fsdp_flat_ = std::make_shared<FullyShardedDataParallel>(
@@ -77,25 +81,18 @@ public:
     at::Tensor forward(const at::Tensor& x) override {
         ensure_resident_all();
         at::Tensor out;
-        if (fsdp_flat_) out = fsdp_flat_->forward(x);
-        else            out = fsdp_inner_->forward(x);
+        out = fsdp_flat_->forward(x);
         return out;
     }
 
     void reduce_scatter_grads() {
-        if (fsdp_flat_) fsdp_flat_->reduce_scatter_grads();
-        else {
-            // Two-level reduce: cross-node first (expensive), then node-local.
-            if (fsdp_inter_) fsdp_inter_->reduce_scatter_grads();
-            if (fsdp_inner_) fsdp_inner_->reduce_scatter_grads();
-        }
+        fsdp_flat_->reduce_scatter_grads();
     }
 
     // Prefetch API: kick off the all-gather for the next shard while the
     // current one is still computing.
     void prefetch_next_layer() {
         if (cfg_.prefetch_depth <= 0) return;
-        if (!fsdp_flat_) return;        // prefetch currently only for flat mode
         std::unique_lock<std::mutex> lock(pref_mu_);
         if (in_flight_.size() >= (size_t)cfg_.prefetch_depth) return;
         auto fsdp = fsdp_flat_;
@@ -127,42 +124,8 @@ public:
     std::shared_ptr<FullyShardedDataParallel> flat() const { return fsdp_flat_; }
 
 private:
-    // Construct two FSDP wrappers over the same module:
-    //   inner: node-local group (rank % inner_world_size)
-    //   inter: cross-node group (rank / inner_world_size)
-    // A real DeepSpeed implementation would actually shard parameters twice;
-    // for compile-and-link parity we build the wrappers with distinct sync
-    // dirs so their file-based collectives don't collide.
-    void build_hierarchical(std::shared_ptr<nn::Module> module) {
-        FSDPConfig inner = cfg_.fsdp;
-        inner.world_size = cfg_.inner_world_size;
-        inner.rank       = cfg_.fsdp.rank % cfg_.inner_world_size;
-        inner.sync_dir   = cfg_.inner_sync_dir.empty()
-                               ? cfg_.fsdp.sync_dir + "/inner"
-                               : cfg_.inner_sync_dir;
-        // The inter module is a thin wrapper over the same backing module;
-        // we construct it first so inner can see the sync'd params.
-        fsdp_inner_ = std::make_shared<FullyShardedDataParallel>(module, inner);
-        register_module("fsdp_inner", fsdp_inner_);
-
-        FSDPConfig inter = cfg_.fsdp;
-        inter.world_size = cfg_.inter_world_size;
-        inter.rank       = cfg_.fsdp.rank / cfg_.inner_world_size;
-        inter.sync_dir   = cfg_.inter_sync_dir.empty()
-                               ? cfg_.fsdp.sync_dir + "/inter"
-                               : cfg_.inter_sync_dir;
-        // NOTE: wrapping the already-wrapped module is intentional — every
-        // collective method dispatches to the inner on the same set of
-        // physical parameters. Both wrappers share the same flat_params().
-        fsdp_inter_ = std::make_shared<FullyShardedDataParallel>(
-            fsdp_inner_, inter);
-        register_module("fsdp_inter", fsdp_inter_);
-    }
-
     ZeROStage3Config                           cfg_;
     std::shared_ptr<FullyShardedDataParallel>  fsdp_flat_;
-    std::shared_ptr<FullyShardedDataParallel>  fsdp_inner_;
-    std::shared_ptr<FullyShardedDataParallel>  fsdp_inter_;
 
     std::mutex                                 pref_mu_;
     std::vector<std::future<void>>             in_flight_;

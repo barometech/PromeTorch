@@ -84,11 +84,11 @@ public:
         inner_->zero_grad(set_to_none);
     }
 
-    OptimizerStateDict state_dict() const override {
+    optim::OptimizerStateDict state_dict() const override {
         // Merge offloaded state with whatever the inner has (usually nothing
         // mid-step). We serialize by collecting `offload_` keyed by linear
         // param index.
-        OptimizerStateDict osd = inner_->state_dict();
+        optim::OptimizerStateDict osd = inner_->state_dict();
         auto params = inner_->all_params();
         for (size_t i = 0; i < params.size(); ++i) {
             auto it = offload_.find(params[i]);
@@ -101,7 +101,7 @@ public:
         return osd;
     }
 
-    void load_state_dict(const OptimizerStateDict& osd) override {
+    void load_state_dict(const optim::OptimizerStateDict& osd) override {
         inner_->load_state_dict(osd);
         // Immediately offload what we just loaded.
         offload_all();
@@ -156,7 +156,7 @@ private:
     // Re-materialize offloaded state back into the inner optimizer just
     // before a step.
     void upload_all() {
-        OptimizerStateDict osd;
+        optim::OptimizerStateDict osd;
         auto params = inner_->all_params();
         for (size_t i = 0; i < params.size(); ++i) {
             nn::Parameter* p = params[i];

@@ -309,7 +309,10 @@ private:
             float* dm = drop.mutable_data_ptr<float>();
             const float keep_scale = static_cast<float>(1.0 / (1.0 - dropout_));
             std::bernoulli_distribution keep(1.0 - dropout_);
-            for (int64_t i = 0; i < drop.numel(); ++i) dm[i] = keep(gen_) ? keep_scale : 0.0f;
+            // default generator: reproducible with at::manual_seed
+            auto& rng = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(rng.mutex());
+            for (int64_t i = 0; i < drop.numel(); ++i) dm[i] = keep(rng.engine()) ? keep_scale : 0.0f;
             attn = ag::mul_autograd(attn, drop);
         }
 
@@ -357,7 +360,6 @@ private:
     int64_t kdim_;
     int64_t vdim_;
     int64_t head_dim_;
-    std::mt19937 gen_{std::random_device{}()};
 };
 
 // ============================================================================

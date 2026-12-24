@@ -27,15 +27,18 @@
 // then a marker file
 //   {sync_dir}/p{idx}_r{rank}_g{gen}.ready
 // Readers poll the .ready files (1 ms tick, configurable timeout) before
-// reading the .bin. Cleanup is per-generation per-param; no global barrier
-// needed beyond the file existence checks.
+// reading the .bin. After reading, every rank writes an .ack marker; rank 0
+// removes the files of a generation only when all acks are there (it used to
+// sleep 2 ms and delete, so a slower reader waited for a deleted file until the
+// timeout). `sync_dir` must be private to one run: rank 0 refuses to start when
+// it finds blobs left by a crashed one.
 //
 // Self-test
 // ---------
 // `fsdp_selftest_main()` forks two child processes, builds an identical
 // 4-layer MLP in each, runs ONE training step under FULL_SHARD and compares
 // the post-step parameters of rank 0 against a baseline (no FSDP) in the
-// parent. Difference must be < 1e-4 in L_inf.
+// parent. Difference must be < 1e-6 in L_inf.
 // ============================================================================
 #pragma once
 
@@ -47,6 +50,7 @@
 #include "torch/nn/parameter.h"
 #include "torch/optim/optimizer.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -119,6 +123,12 @@ inline std::string ready_path(const std::string& dir, int pidx, int rank, int ge
     return buf;
 }
 
+inline std::string ack_path(const std::string& dir, int pidx, int rank, int gen) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "%s/p%d_r%d_g%d.ack", dir.c_str(), pidx, rank, gen);
+    return buf;
+}
+
 inline void write_blob(const std::string& path, const float* data, int64_t n) {
     std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
@@ -130,7 +140,10 @@ inline void write_blob(const std::string& path, const float* data, int64_t n) {
         throw std::runtime_error("fsdp: short write " + tmp);
     }
     // atomic rename so readers never see partial files
-    std::rename(tmp.c_str(), path.c_str());
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        throw std::runtime_error("fsdp: cannot publish " + path);
+    }
 }
 
 inline void read_blob(const std::string& path, float* data, int64_t n) {
@@ -143,7 +156,9 @@ inline void read_blob(const std::string& path, float* data, int64_t n) {
 
 inline void touch(const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "w");
-    if (f) { std::fputc('1', f); std::fclose(f); }
+    if (!f) throw std::runtime_error("fsdp: cannot create " + path);
+    std::fputc('1', f);
+    std::fclose(f);
 }
 
 inline void wait_file(const std::string& path, int timeout_ms, int poll_us) {
@@ -154,6 +169,22 @@ inline void wait_file(const std::string& path, int timeout_ms, int poll_us) {
         if (waited >= timeout_ms * 1000) {
             throw std::runtime_error("fsdp: timeout waiting for " + path);
         }
+    }
+}
+
+// End of one collective: all `world` ranks acknowledge that they have read the
+// blobs of generation `gen`, then rank 0 removes the files.
+inline void finish_generation(const std::string& dir, int pidx, int rank, int world, int gen,
+                              int timeout_ms, int poll_us) {
+    if (rank != 0) {
+        touch(ack_path(dir, pidx, rank, gen));
+        return;
+    }
+    for (int r = 1; r < world; ++r) wait_file(ack_path(dir, pidx, r, gen), timeout_ms, poll_us);
+    for (int r = 0; r < world; ++r) {
+        unlink(ready_path(dir, pidx, r, gen).c_str());
+        unlink(shard_path(dir, pidx, r, gen).c_str());
+        unlink(ack_path(dir, pidx, r, gen).c_str());
     }
 }
 
@@ -191,6 +222,11 @@ public:
 
         register_module("module", module_);
         fsdp_detail::mkdir_p(cfg_.sync_dir);
+        if (cfg_.rank == 0 &&
+            access(fsdp_detail::ready_path(cfg_.sync_dir, 0, 0, 1).c_str(), F_OK) == 0) {
+            throw std::runtime_error("FSDP: " + cfg_.sync_dir +
+                " holds files of another (possibly crashed) run; use a fresh sync_dir");
+        }
 
         // Snapshot all flat parameters in deterministic order. This locks the
         // shard mapping so every rank uses the same indexing.
@@ -261,10 +297,13 @@ public:
         params_resident_ = false;
     }
 
-    // Reduce-scatter: each rank ends up with its shard of the SUMMED gradient.
+    // Reduce-scatter: each rank ends up with its shard of the gradient AVERAGED
+    // over the ranks (PyTorch FSDP / DDP semantics; it used to be the sum, i.e. a
+    // world_size times larger step than the same model without FSDP).
     // For SHARD_GRAD_OP / FULL_SHARD the param's grad tensor is then resized to
-    // shard_size and contains only the local slice of (sum of grads).
-    // For NO_SHARD this is a plain all-reduce-sum.
+    // shard_size and contains only the local slice. For NO_SHARD this is a plain
+    // all-reduce-mean. A parameter without a gradient on this rank contributes
+    // zeros, so ranks that did use it do not wait for it forever.
     void reduce_scatter_grads() {
         ++gen_;
         const int W = cfg_.world_size;
@@ -273,8 +312,10 @@ public:
             nn::Parameter* p = params_[i];
             if (!p || !p->defined()) continue;
 
+            if (!p->requires_grad()) continue;
             at::Tensor grad = p->grad();
-            if (!grad.defined() || grad.numel() == 0) continue;
+            if (!grad.defined()) grad = at::zeros(p->data().sizes().vec());
+            if (grad.numel() == 0) continue;
             grad = grad.is_contiguous() ? grad : grad.contiguous();
 
             const int64_t N = grad.numel();
@@ -295,10 +336,14 @@ public:
                 for (int64_t k = 0; k < N; ++k) sum[k] += tmp[k];
             }
 
-            // 3) keep only my shard slice (or full sum for NO_SHARD)
+            const float inv_w = 1.0f / static_cast<float>(W);
+            for (int64_t k = 0; k < N; ++k) sum[k] *= inv_w;
+
+            // 3) keep only my shard slice (or the full mean for NO_SHARD)
             if (cfg_.strategy == FSDPConfig::ShardingStrategy::NO_SHARD) {
                 std::memcpy(grad.mutable_data_ptr<float>(), sum.data(),
                             sizeof(float) * (size_t)N);
+                p->set_grad(grad);
             } else {
                 int64_t b = fsdp_detail::shard_begin(N, R, W);
                 int64_t e = fsdp_detail::shard_end(N, R, W);
@@ -309,15 +354,9 @@ public:
                 p->set_grad(sharded);
             }
 
-            // 4) only rank 0 cleans up to keep ordering simple
-            if (R == 0) {
-                // small pause: ensure all readers finished
-                usleep(2000);
-                for (int r = 0; r < W; ++r) {
-                    unlink(fsdp_detail::shard_path(cfg_.sync_dir, (int)i, r, gen_).c_str());
-                    unlink(fsdp_detail::ready_path(cfg_.sync_dir, (int)i, r, gen_).c_str());
-                }
-            }
+            // 4) release the files of this generation
+            fsdp_detail::finish_generation(cfg_.sync_dir, (int)i, R, W, gen_,
+                                           cfg_.timeout_ms, cfg_.poll_us);
         }
     }
 
@@ -403,13 +442,8 @@ private:
         }
         p->set_data(full);
 
-        if (R == 0) {
-            usleep(2000);
-            for (int r = 0; r < W; ++r) {
-                unlink(fsdp_detail::shard_path(cfg_.sync_dir, (int)i, r, gen_).c_str());
-                unlink(fsdp_detail::ready_path(cfg_.sync_dir, (int)i, r, gen_).c_str());
-            }
-        }
+        fsdp_detail::finish_generation(cfg_.sync_dir, (int)i, R, W, gen_,
+                                       cfg_.timeout_ms, cfg_.poll_us);
     }
 
     // Broadcast: rank 0 writes its params; others read.
@@ -429,8 +463,9 @@ private:
                 fsdp_detail::read_blob(bp, t.mutable_data_ptr<float>(), t.numel());
                 p->set_data(t);
             }
+            fsdp_detail::finish_generation(cfg_.sync_dir, (int)i, cfg_.rank, cfg_.world_size, gen_,
+                                           cfg_.timeout_ms, cfg_.poll_us);
         }
-        // Lazy cleanup left to next-gen overwrites; keeps init code simple.
     }
 
     std::shared_ptr<nn::Module>    module_;
@@ -522,18 +557,28 @@ struct TinyMLP : public nn::Module {
     }
     at::Tensor forward(const at::Tensor& x) override {
         // x: (B, 8). MLP with relu.
-        at::Tensor h1 = x.matmul(*get_parameter("w1")).relu();
-        at::Tensor h2 = h1.matmul(*get_parameter("w2")).relu();
-        at::Tensor h3 = h2.matmul(*get_parameter("w3")).relu();
-        return h3.matmul(*get_parameter("w4"));
+        namespace ag = torch::autograd;
+        at::Tensor h1 = ag::relu_autograd(ag::mm_autograd(x, get_parameter("w1")->data()));
+        at::Tensor h2 = ag::relu_autograd(ag::mm_autograd(h1, get_parameter("w2")->data()));
+        at::Tensor h3 = ag::relu_autograd(ag::mm_autograd(h2, get_parameter("w3")->data()));
+        return ag::mm_autograd(h3, get_parameter("w4")->data());
     }
 };
 
+inline at::Tensor sum_sq_error(const at::Tensor& out, const at::Tensor& y) {
+    namespace ag = torch::autograd;
+    at::Tensor diff = ag::sub_autograd(out, y);
+    return ag::sum_autograd(ag::mul_autograd(diff, diff));
+}
+
 }  // namespace fsdp_detail
 
-inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_test") {
+inline int fsdp_selftest_main(const std::string& base_dir = "/dev/shm/pt_fsdp_test") {
     using namespace fsdp_detail;
+    // private directory: nothing left by an earlier or parallel run can be read
+    const std::string sync_dir = base_dir + "_" + std::to_string((long long)::getpid());
     mkdir_p(sync_dir);
+    const std::string result_path = sync_dir + "/RESULT.bin";
 
     constexpr int W = 2;
     // Deterministic input/target shared via files.
@@ -549,14 +594,15 @@ inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_te
     // Baseline (unsharded) — single process, identical seed.
     auto baseline = std::make_shared<TinyMLP>(42);
     {
-        at::Tensor out  = baseline->forward(x);
-        at::Tensor diff = out - y;
-        at::Tensor loss = (diff * diff).sum();
+        at::Tensor loss = sum_sq_error(baseline->forward(x), y);
         torch::autograd::tensor_backward(loss);
         for (auto* p : baseline->parameters(true)) {
             if (!p->defined()) continue;
             at::Tensor g = p->grad();
-            if (!g.defined()) continue;
+            if (!g.defined()) {
+                std::fprintf(stderr, "fsdp_selftest: baseline parameter without gradient\n");
+                return 4;
+            }
             float* pd = p->data().mutable_data_ptr<float>();
             const float* gd = g.data_ptr<float>();
             for (int64_t k = 0; k < p->numel(); ++k) pd[k] -= 0.01f * gd[k];
@@ -568,25 +614,25 @@ inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_te
     for (int r = 0; r < W; ++r) {
         pid_t pid = fork();
         if (pid == 0) {
+          try {
             FSDPConfig cfg;
             cfg.rank = r;
             cfg.world_size = W;
             cfg.sync_dir = sync_dir;
+            cfg.timeout_ms = 20000;
             cfg.strategy = FSDPConfig::ShardingStrategy::FULL_SHARD;
-            auto m = std::make_shared<TinyMLP>(42);
+            // different initial weights per rank: rank 0 must win the broadcast
+            auto m = std::make_shared<TinyMLP>(42 + r);
             auto fsdp = std::make_shared<FullyShardedDataParallel>(m, cfg);
 
             fsdp->all_gather_params();
-            at::Tensor out = fsdp->forward(x);
-            at::Tensor diff = out - y;
-            at::Tensor loss = (diff * diff).sum();
-            torch::autograd::tensor_backward(loss);
+            torch::autograd::tensor_backward(sum_sq_error(fsdp->forward(x), y));
             fsdp->reduce_scatter_grads();
             // SGD on local shards
             for (size_t i = 0; i < fsdp->flat_params().size(); ++i) {
                 auto* p = fsdp->flat_params()[i];
                 at::Tensor g = p->grad();
-                if (!g.defined()) continue;
+                if (!g.defined()) std::_Exit(5);
                 at::Tensor& shard = fsdp->local_shards()[i];
                 float* sp = shard.mutable_data_ptr<float>();
                 const float* gp = g.data_ptr<float>();
@@ -595,8 +641,7 @@ inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_te
             // Gather updated params, rank 0 writes result for parent to verify.
             fsdp->all_gather_params();
             if (r == 0) {
-                std::string out_path = sync_dir + "/RESULT.bin";
-                std::FILE* f = std::fopen(out_path.c_str(), "wb");
+                std::FILE* f = std::fopen(result_path.c_str(), "wb");
                 if (f) {
                     for (auto* p : fsdp->flat_params()) {
                         if (!p->defined()) continue;
@@ -607,6 +652,10 @@ inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_te
                 }
             }
             std::_Exit(0);
+          } catch (const std::exception& e) {
+            std::fprintf(stderr, "fsdp_selftest: rank %d: %s\n", r, e.what());
+            std::_Exit(6);
+          }
         } else if (pid > 0) {
             pids[r] = pid;
         } else {
@@ -614,10 +663,16 @@ inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_te
             return 2;
         }
     }
+    bool failed = false;
     for (int r = 0; r < W; ++r) {
         int st = 0;
         waitpid(pids[r], &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            std::fprintf(stderr, "fsdp_selftest: rank %d failed (status 0x%x)\n", r, st);
+            failed = true;
+        }
     }
+    if (failed) return 6;
 
     // Compare baseline vs FSDP rank-0 result.
     std::vector<float> base_flat;
@@ -628,13 +683,36 @@ inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_te
     }
     std::vector<float> fsdp_flat(base_flat.size());
     {
-        std::FILE* f = std::fopen((sync_dir + "/RESULT.bin").c_str(), "rb");
+        std::FILE* f = std::fopen(result_path.c_str(), "rb");
         if (!f) {
             std::fprintf(stderr, "fsdp_selftest: missing RESULT.bin\n");
             return 3;
         }
-        std::fread(fsdp_flat.data(), sizeof(float), fsdp_flat.size(), f);
+        const size_t got = std::fread(fsdp_flat.data(), sizeof(float), fsdp_flat.size(), f);
         std::fclose(f);
+        unlink(result_path.c_str());
+        if (got != fsdp_flat.size()) {
+            std::fprintf(stderr, "fsdp_selftest: short RESULT.bin\n");
+            return 3;
+        }
+        if (::rmdir(sync_dir.c_str()) != 0) {
+            std::fprintf(stderr, "fsdp_selftest: files left in %s\n", sync_dir.c_str());
+            return 7;
+        }
+    }
+    // The step must have changed the weights, otherwise the comparison is vacuous.
+    {
+        auto initial = std::make_shared<TinyMLP>(42);
+        float moved = 0.0f;
+        size_t k = 0;
+        for (auto* p : initial->parameters(true)) {
+            const float* d = p->data().data_ptr<float>();
+            for (int64_t j = 0; j < p->numel(); ++j, ++k) moved = std::max(moved, std::fabs(d[j] - base_flat[k]));
+        }
+        if (moved < 1e-4f) {
+            std::fprintf(stderr, "fsdp_selftest: the training step did not change the weights\n");
+            return 8;
+        }
     }
     float max_err = 0.0f;
     for (size_t i = 0; i < base_flat.size(); ++i) {
@@ -642,7 +720,7 @@ inline int fsdp_selftest_main(const std::string& sync_dir = "/dev/shm/pt_fsdp_te
         if (e > max_err) max_err = e;
     }
     std::fprintf(stderr, "fsdp_selftest: max|baseline - FSDP| = %.3e\n", max_err);
-    return (max_err < 1e-4f) ? 0 : 1;
+    return (max_err < 1e-6f) ? 0 : 1;
 }
 #endif  // !_WIN32
 

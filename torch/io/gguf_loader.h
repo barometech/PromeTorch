@@ -763,10 +763,9 @@ public:
 
         for (const auto& info : tensors) {
             if (!is_type_supported(info.type)) {
-                if (verbose) {
-                    std::cout << "[GGUF] Skipping unsupported type: " << info.name
-                              << " (" << ggml_type_name(info.type) << ")" << std::endl;
-                }
+                // Always reported: a skipped weight means a wrong model later.
+                std::cerr << "[GGUF] Skipping unsupported type: " << info.name
+                          << " (" << ggml_type_name(info.type) << ")" << std::endl;
                 continue;
             }
 

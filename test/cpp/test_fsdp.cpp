@@ -3,7 +3,7 @@
 // ============================================================================
 // Forks 2 worker processes that train a 4-layer MLP under FULL_SHARD, then
 // compares the post-step parameters of rank 0 against an unsharded baseline.
-// Pass: max abs error < 1e-4. Skipped on Windows (no fork).
+// Pass: max abs error < 1e-6. Skipped on Windows (no fork).
 // ============================================================================
 #include "torch/distributed/fsdp.h"
 

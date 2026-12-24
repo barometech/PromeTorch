@@ -1758,118 +1758,80 @@ struct MulTensorBackward : public Node {
 // the weight's gradient rather than returning it through the normal flow.
 
 struct EmbeddingBackward : public Node {
-    Tensor indices_;      // The lookup indices
-    Tensor weight_;       // Reference to weight tensor for gradient accumulation
+    Tensor indices_;      // float-encoded lookup indices (exact below 2^24)
     int64_t num_embeddings_;
     int64_t embedding_dim_;
     int64_t padding_idx_;
     bool has_padding_idx_;
+    c10::Device weight_device_;
 
     EmbeddingBackward(
         const Tensor& indices,
-        const Tensor& weight,
         int64_t num_embeddings,
         int64_t embedding_dim,
         int64_t padding_idx,
-        bool has_padding_idx
-    ) : indices_(indices), weight_(weight), num_embeddings_(num_embeddings),
+        bool has_padding_idx,
+        const c10::Device& weight_device
+    ) : indices_(indices), num_embeddings_(num_embeddings),
         embedding_dim_(embedding_dim), padding_idx_(padding_idx),
-        has_padding_idx_(has_padding_idx) {}
+        has_padding_idx_(has_padding_idx), weight_device_(weight_device) {}
 
     void release_saved_tensors() override {
         indices_ = Tensor();
-        weight_ = Tensor();
     }
 
+    // Returns the dense gradient of the weight. It used to be written straight into
+    // weight.grad behind the engine's back: autograd.grad(), tensor hooks and a
+    // non-leaf weight (e.g. tied or scaled embeddings) silently got nothing.
     variable_list apply(variable_list&& grads) override {
-        auto& grad_output = grads[0];
-        if (!grad_output.defined()) return {};
-
-        // Track if weight is on CUDA
-        bool weight_cuda = weight_.is_cuda();
+        const Tensor& grad_output = grads[0];
+        if (!grad_output.defined()) return {Tensor()};
 
 #ifdef PT_USE_CUDA
-        // Device-side fast path: atomicAdd scatter into GPU grad_weight.
-        if (grad_output.is_cuda() && weight_cuda) {
+        // Device-side fast path: atomicAdd scatter into the GPU gradient.
+        if (grad_output.is_cuda() && weight_device_.is_cuda()) {
             Tensor idx_cu = indices_.is_cuda() ? indices_ : at::to_cuda(indices_);
-            int64_t N_cu = idx_cu.numel();
-            auto* meta_cu = ensure_autograd_meta_impl(const_cast<Tensor&>(weight_));
-            Tensor gw_cu;
-            if (meta_cu->grad_) {
-                gw_cu = Tensor(meta_cu->grad_);
-                if (!gw_cu.is_cuda()) gw_cu = at::to_cuda(gw_cu);
-            } else {
-                gw_cu = at::empty_cuda({num_embeddings_, embedding_dim_});
-                at::cuda::launch_fill(gw_cu.mutable_data_ptr<float>(), 0.0f,
-                                      num_embeddings_ * embedding_dim_, nullptr);
-            }
+            Tensor g_cu = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
+            Tensor gw_cu = at::empty_cuda({num_embeddings_, embedding_dim_});
+            at::cuda::launch_fill(gw_cu.mutable_data_ptr<float>(), 0.0f,
+                                  num_embeddings_ * embedding_dim_, nullptr);
             at::cuda::launch_embedding_backward(
-                grad_output.data_ptr<float>(), idx_cu.data_ptr<float>(),
-                gw_cu.mutable_data_ptr<float>(), N_cu, embedding_dim_,
+                g_cu.data_ptr<float>(), idx_cu.data_ptr<float>(),
+                gw_cu.mutable_data_ptr<float>(), idx_cu.numel(), embedding_dim_,
                 num_embeddings_, padding_idx_, has_padding_idx_ ? 1 : 0, nullptr);
-            meta_cu->grad_ = gw_cu.getIntrusivePtr();
-            return {};
+            return {gw_cu};
         }
 #endif
 
-        // Move tensors to CPU for computation
         Tensor grad_out_cpu = grad_output;
         Tensor indices_cpu = indices_;
 #ifdef PT_USE_CUDA
         if (grad_output.is_cuda()) grad_out_cpu = at::to_cpu(grad_output);
         if (indices_.is_cuda()) indices_cpu = at::to_cpu(indices_);
 #endif
+        if (!grad_out_cpu.is_contiguous()) grad_out_cpu = grad_out_cpu.contiguous();
 
         const float* grad_out_data = grad_out_cpu.data_ptr<float>();
         const float* indices_data = indices_cpu.data_ptr<float>();
-        int64_t num_indices = indices_cpu.numel();
+        const int64_t num_indices = indices_cpu.numel();
 
-        // Get or create gradient for weight via autograd metadata
-        auto* meta = ensure_autograd_meta_impl(const_cast<Tensor&>(weight_));
-        Tensor grad_weight;
-        if (meta->grad_) {
-            grad_weight = Tensor(meta->grad_);
-#ifdef PT_USE_CUDA
-            // Move existing grad to CPU for accumulation
-            if (grad_weight.is_cuda()) {
-                grad_weight = at::to_cpu(grad_weight);
-            }
-#endif
-        } else {
-            grad_weight = at::zeros({num_embeddings_, embedding_dim_});
-        }
+        Tensor grad_weight = at::zeros({num_embeddings_, embedding_dim_});
         float* grad_weight_data = grad_weight.mutable_data_ptr<float>();
 
         // Scatter-add: grad_weight[idx] += grad_output[i]
         for (int64_t i = 0; i < num_indices; ++i) {
-            int64_t idx = static_cast<int64_t>(indices_data[i]);
-
-            // Skip padding index
-            if (has_padding_idx_ && idx == padding_idx_) {
-                continue;
-            }
-
-            if (idx >= 0 && idx < num_embeddings_) {
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    grad_weight_data[idx * embedding_dim_ + j] +=
-                        grad_out_data[i * embedding_dim_ + j];
-                }
-            }
+            const int64_t idx = static_cast<int64_t>(indices_data[i]);
+            if (has_padding_idx_ && idx == padding_idx_) continue;
+            if (idx < 0 || idx >= num_embeddings_) continue;
+            float* dst = grad_weight_data + idx * embedding_dim_;
+            const float* src = grad_out_data + i * embedding_dim_;
+            for (int64_t j = 0; j < embedding_dim_; ++j) dst[j] += src[j];
         }
 
-        // Move grad_weight back to CUDA if weight is on CUDA
 #ifdef PT_USE_CUDA
-        if (weight_cuda) {
-            grad_weight = at::to_cuda(grad_weight);
-        }
+        if (weight_device_.is_cuda()) grad_weight = at::to_cuda(grad_weight);
 #endif
-
-        // Set the gradient back to the weight tensor via metadata
-        meta->grad_ = grad_weight.getIntrusivePtr();
-
-
-        // Return empty - we've accumulated directly into weight.grad()
-        return {};
+        return {grad_weight};
     }
     std::string name() const override { return "EmbeddingBackward"; }
 };

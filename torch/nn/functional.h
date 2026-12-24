@@ -5,6 +5,12 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
 #include "aten/src/ATen/native/Attention.h"
 #include "torch/nn/modules/autograd_helpers.h"
+#include "torch/nn/modules/loss.h"
+#include "torch/nn/modules/normalization.h"
+#include "torch/nn/modules/pooling.h"
+#include "torch/nn/modules/sparse.h"
+#include <array>
+#include <cstring>
 #include <cmath>
 #include <algorithm>
 #include <limits>
@@ -13,251 +19,231 @@ namespace torch {
 namespace nn {
 namespace functional {
 
+// ============================================================================
+// Shared machinery of the functional API.
+// The functions below used to carry their own raw-pointer kernels: they ignored
+// strides and dtypes of the inputs and returned tensors without grad_fn, so
+// loss.backward() silently left the parameters frozen. They now share the kernels
+// (and backward nodes) of the corresponding modules.
+// ============================================================================
+
+// Runs f on a host copy of `input` (graph kept) and returns the result on its device.
+template <typename Fn>
+inline Tensor on_host(const Tensor& input, Fn&& f) {
+    if (input.is_cpu()) return f(input);
+    return nn::detail::to_device_autograd(
+        f(nn::detail::to_device_autograd(input, c10::Device(c10::DeviceType::CPU))), input.device());
+}
+
+inline bool same_storage_device(const Tensor& a, const Tensor& b) {
+    return nn::detail::same_device(a.device(), b.device());
+}
+
+inline nn::Reduction parse_reduction(const std::string& r) {
+    if (r == "mean") return nn::Reduction::Mean;
+    if (r == "sum") return nn::Reduction::Sum;
+    if (r == "none") return nn::Reduction::None;
+    throw std::invalid_argument("'" + r + "' is not a valid value for reduction (none, mean, sum)");
+}
+
+// Flat index pairs (column entry, image entry) of im2col over an [N, C, H, W] image.
+inline void im2col_index(int64_t N, int64_t C, int64_t H, int64_t W, int64_t L,
+                         const std::array<int64_t, 2>& k, const std::array<int64_t, 2>& dil,
+                         const std::array<int64_t, 2>& pad, const std::array<int64_t, 2>& str,
+                         std::vector<int64_t>& cols, std::vector<int64_t>& img) {
+    const int64_t LW = (W + 2 * pad[1] - dil[1] * (k[1] - 1) - 1) / str[1] + 1;
+    const int64_t CC = C * k[0] * k[1];
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t c = 0; c < C; ++c)
+            for (int64_t kh = 0; kh < k[0]; ++kh)
+                for (int64_t kw = 0; kw < k[1]; ++kw)
+                    for (int64_t l = 0; l < L; ++l) {
+                        const int64_t ih = (l / LW) * str[0] - pad[0] + kh * dil[0];
+                        const int64_t iw = (l % LW) * str[1] - pad[1] + kw * dil[1];
+                        if (ih < 0 || ih >= H || iw < 0 || iw >= W) continue;
+                        cols.push_back((n * CC + (c * k[0] + kh) * k[1] + kw) * L + l);
+                        img.push_back(((n * C + c) * H + ih) * W + iw);
+                    }
+}
+
+// grid_sample: one sampler for the forward pass and for both gradients.
+struct GridSampleBackward : public torch::autograd::Node {
+    Tensor input_, grid_;      // detached, contiguous, host
+    bool bilinear_ = true;
+    int pad_ = 0;              // 0 zeros, 1 border, 2 reflection
+    bool align_corners_ = false;
+
+    void release_saved_tensors() override { input_ = Tensor(); grid_ = Tensor(); }
+
+    // Normalised coordinate g -> pixel coordinate; d = d(pixel)/d(g).
+    template <typename T>
+    T locate(T g, int64_t size, T& d) const {
+        const T sz = static_cast<T>(size);
+        T x = align_corners_ ? (g + 1) * (sz - 1) / 2 : ((g + 1) * sz - 1) / 2;
+        d = align_corners_ ? (sz - 1) / 2 : sz / 2;
+        if (pad_ == 2) {
+            const T lo = align_corners_ ? T(0) : T(-0.5);
+            const T span = align_corners_ ? sz - 1 : sz;
+            if (span <= 0) { d = 0; return 0; }
+            const T a = std::fabs(x - lo);
+            const T extra = std::fmod(a, span);
+            const bool odd = std::fmod(std::floor(a / span), T(2)) != T(0);
+            if (x < lo) d = -d;
+            if (odd) d = -d;
+            x = (odd ? span - extra : extra) + lo;
+        }
+        if (pad_ != 0) {
+            if (!(x > 0)) { x = 0; d = 0; }
+            else if (!(x < sz - 1)) { x = sz - 1; d = 0; }
+        } else {
+            // keep the later integer conversion defined for NaN / huge coordinates
+            if (!(x > T(-2))) { x = T(-2); }
+            else if (x > sz + 1) { x = sz + 1; }
+        }
+        return x;
+    }
+
+    // out: accumulates samples; gout -> gin / ggrid: accumulates gradients.
+    void run(Tensor* out, const Tensor* gout, Tensor* gin, Tensor* ggrid) const {
+        const int64_t N = input_.size(0), C = input_.size(1), H = input_.size(2), W = input_.size(3);
+        const int64_t OH = grid_.size(1), OW = grid_.size(2);
+        PT_DISPATCH_FLOATING_TYPES(input_.dtype(), "grid_sample", [&] {
+            const scalar_t* in = input_.data_ptr<scalar_t>();
+            const scalar_t* gr = grid_.data_ptr<scalar_t>();
+            scalar_t* od = out ? out->mutable_data_ptr<scalar_t>() : nullptr;
+            const scalar_t* gd = gout ? gout->data_ptr<scalar_t>() : nullptr;
+            scalar_t* gi = gin ? gin->mutable_data_ptr<scalar_t>() : nullptr;
+            scalar_t* gg = ggrid ? ggrid->mutable_data_ptr<scalar_t>() : nullptr;
+            for (int64_t n = 0; n < N; ++n)
+                for (int64_t p = 0; p < OH * OW; ++p) {
+                    const int64_t gp = (n * OH * OW + p) * 2;
+                    scalar_t ddx, ddy;
+                    const scalar_t x = locate<scalar_t>(gr[gp], W, ddx);
+                    const scalar_t y = locate<scalar_t>(gr[gp + 1], H, ddy);
+                    int64_t px[4], py[4];
+                    scalar_t w[4], wx[4], wy[4];   // weight and its x / y derivatives
+                    int cnt;
+                    if (bilinear_) {
+                        const scalar_t fx = std::floor(x), fy = std::floor(y);
+                        const scalar_t dx = x - fx, dy = y - fy;
+                        const int64_t x0 = static_cast<int64_t>(fx), y0 = static_cast<int64_t>(fy);
+                        const scalar_t ax[2] = {1 - dx, dx}, ay[2] = {1 - dy, dy};
+                        cnt = 4;
+                        for (int k = 0; k < 4; ++k) {
+                            const int i = k & 1, j = k >> 1;
+                            px[k] = x0 + i; py[k] = y0 + j;
+                            w[k] = ax[i] * ay[j];
+                            wx[k] = (i ? scalar_t(1) : scalar_t(-1)) * ay[j];
+                            wy[k] = (j ? scalar_t(1) : scalar_t(-1)) * ax[i];
+                        }
+                    } else {
+                        cnt = 1;
+                        px[0] = static_cast<int64_t>(std::nearbyint(x));
+                        py[0] = static_cast<int64_t>(std::nearbyint(y));
+                        w[0] = 1; wx[0] = 0; wy[0] = 0;
+                    }
+                    for (int k = 0; k < cnt; ++k) {
+                        if (px[k] < 0 || px[k] >= W || py[k] < 0 || py[k] >= H) continue;
+                        for (int64_t c = 0; c < C; ++c) {
+                            const int64_t ii = ((n * C + c) * H + py[k]) * W + px[k];
+                            const int64_t oi = (n * C + c) * OH * OW + p;
+                            if (od) od[oi] += w[k] * in[ii];
+                            if (gi) gi[ii] += w[k] * gd[oi];
+                            if (gg) {
+                                gg[gp] += gd[oi] * in[ii] * wx[k] * ddx;
+                                gg[gp + 1] += gd[oi] * in[ii] * wy[k] * ddy;
+                            }
+                        }
+                    }
+                }
+        });
+    }
+
+    torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
+        if (!grads[0].defined()) return {Tensor(), Tensor()};
+        Tensor g = grads[0].is_contiguous() ? grads[0] : grads[0].contiguous();
+        const auto opt = at::TensorOptions().dtype(input_.dtype());
+        Tensor gi = should_compute_output(0) ? at::zeros(input_.sizes().vec(), opt) : Tensor();
+        Tensor gg = should_compute_output(1) ? at::zeros(grid_.sizes().vec(), opt) : Tensor();
+        run(nullptr, &g, gi.defined() ? &gi : nullptr, gg.defined() ? &gg : nullptr);
+        release_saved_tensors();
+        return {gi, gg};
+    }
+    std::string name() const override { return "GridSampleBackward"; }
+};
+
+
 using at::Tensor;
 
 // ============================================================================
 // Activation Functions
 // ============================================================================
 
-inline Tensor relu(const Tensor& input, bool inplace = false) {
-#ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::relu(input);
-    }
-#endif
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
+// All of them build the graph and accept any memory layout (they used to loop
+// over raw pointers and return tensors without grad_fn).
 
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = std::max(0.0f, in_data[i]);
-    }
-    return output;
+// inplace=true writes the result into the input when no graph is recorded;
+// a tracked input is left alone (its values are needed for backward).
+inline Tensor finish_activation(const Tensor& input, Tensor out, bool inplace) {
+    if (!inplace || torch::autograd::compute_requires_grad(input)) return out;
+    Tensor self = input;
+    self.copy_(out);
+    return self;
+}
+
+inline Tensor relu(const Tensor& input, bool inplace = false) {
+    return finish_activation(input, torch::autograd::relu_autograd(input), inplace);
 }
 
 inline Tensor relu6(const Tensor& input, bool inplace = false) {
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = std::min(6.0f, std::max(0.0f, in_data[i]));
-    }
-    return output;
+    return finish_activation(input, torch::autograd::hardtanh_autograd(input, 0.0, 6.0), inplace);
 }
 
 inline Tensor leaky_relu(const Tensor& input, double negative_slope = 0.01, bool inplace = false) {
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-    float slope = static_cast<float>(negative_slope);
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = in_data[i] >= 0 ? in_data[i] : slope * in_data[i];
-    }
-    return output;
+    return finish_activation(input, torch::autograd::leaky_relu_autograd(input, negative_slope), inplace);
 }
 
 inline Tensor elu(const Tensor& input, double alpha = 1.0, bool inplace = false) {
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-    float a = static_cast<float>(alpha);
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = in_data[i] >= 0 ? in_data[i] : a * (std::exp(in_data[i]) - 1.0f);
-    }
-    return output;
+    return finish_activation(input, torch::autograd::elu_autograd(input, alpha), inplace);
 }
 
 inline Tensor selu(const Tensor& input, bool inplace = false) {
-    constexpr float ALPHA = 1.6732632423543772848170429916717f;
-    constexpr float SCALE = 1.0507009873554804934193349852946f;
-
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = SCALE * (in_data[i] >= 0 ? in_data[i] : ALPHA * (std::exp(in_data[i]) - 1.0f));
-    }
-    return output;
+    return finish_activation(input, torch::autograd::selu_autograd(input), inplace);
 }
 
 inline Tensor gelu(const Tensor& input, const std::string& approximate = "none") {
-#ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::gelu(input);
-    }
-#endif
-    Tensor output = at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    if (approximate == "tanh") {
-        constexpr float sqrt_2_over_pi = 0.7978845608028654f;
-        #pragma omp parallel for if(n > 10000)
-        for (int64_t i = 0; i < n; ++i) {
-            float x = in_data[i];
-            float inner = sqrt_2_over_pi * (x + 0.044715f * x * x * x);
-            out_data[i] = 0.5f * x * (1.0f + std::tanh(inner));
-        }
-    } else {
-        #pragma omp parallel for if(n > 10000)
-        for (int64_t i = 0; i < n; ++i) {
-            float x = in_data[i];
-            out_data[i] = 0.5f * x * (1.0f + std::erf(x / std::sqrt(2.0f)));
-        }
-    }
-    return output;
+    PT_CHECK_MSG(approximate == "none" || approximate == "tanh",
+                 "gelu: approximate argument must be either none or tanh");
+    return torch::autograd::gelu_autograd(input, approximate == "tanh");
 }
 
-inline Tensor sigmoid(const Tensor& input) {
-#ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::sigmoid(input);
-    }
-#endif
-    Tensor output = at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
+inline Tensor sigmoid(const Tensor& input) { return torch::autograd::sigmoid_autograd(input); }
 
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = 1.0f / (1.0f + std::exp(-in_data[i]));
-    }
-    return output;
-}
-
-inline Tensor tanh(const Tensor& input) {
-#ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::tanh(input);
-    }
-#endif
-    Tensor output = at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = std::tanh(in_data[i]);
-    }
-    return output;
-}
+inline Tensor tanh(const Tensor& input) { return torch::autograd::tanh_autograd(input); }
 
 inline Tensor silu(const Tensor& input, bool inplace = false) {
-#ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::silu(input);
-    }
-#endif
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = in_data[i] / (1.0f + std::exp(-in_data[i]));
-    }
-    return output;
+    return finish_activation(input, torch::autograd::silu_autograd(input), inplace);
 }
 
 inline Tensor mish(const Tensor& input, bool inplace = false) {
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        float sp = std::log(1.0f + std::exp(in_data[i]));
-        out_data[i] = in_data[i] * std::tanh(sp);
-    }
-    return output;
+    return finish_activation(input, torch::autograd::mish_autograd(input), inplace);
 }
 
 inline Tensor hardswish(const Tensor& input, bool inplace = false) {
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        float x = in_data[i];
-        if (x <= -3.0f) {
-            out_data[i] = 0.0f;
-        } else if (x >= 3.0f) {
-            out_data[i] = x;
-        } else {
-            out_data[i] = x * (x + 3.0f) / 6.0f;
-        }
-    }
-    return output;
+    return finish_activation(input, torch::autograd::hardswish_autograd(input), inplace);
 }
 
 inline Tensor hardsigmoid(const Tensor& input, bool inplace = false) {
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        float x = in_data[i];
-        if (x <= -3.0f) {
-            out_data[i] = 0.0f;
-        } else if (x >= 3.0f) {
-            out_data[i] = 1.0f;
-        } else {
-            out_data[i] = (x + 3.0f) / 6.0f;
-        }
-    }
-    return output;
+    return finish_activation(input, torch::autograd::hardsigmoid_autograd(input), inplace);
 }
 
 inline Tensor softplus(const Tensor& input, double beta = 1.0, double threshold = 20.0) {
-    Tensor output = at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-    float b = static_cast<float>(beta);
-    float th = static_cast<float>(threshold);
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        float bx = b * in_data[i];
-        out_data[i] = bx > th ? in_data[i] : std::log(1.0f + std::exp(bx)) / b;
-    }
-    return output;
+    return torch::autograd::softplus_autograd(input, beta, threshold);
 }
 
 inline Tensor softsign(const Tensor& input) {
-    Tensor output = at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = in_data[i] / (1.0f + std::abs(in_data[i]));
-    }
-    return output;
+    namespace ag = torch::autograd;
+    return ag::div_autograd(input, ag::add_scalar_autograd(ag::abs_autograd(input), at::Scalar(1.0)));
 }
 
 // ============================================================================
@@ -467,29 +453,23 @@ inline Tensor log_softmax_raw(const Tensor& input, int64_t dim) {
 // ============================================================================
 
 inline Tensor dropout(const Tensor& input, double p = 0.5, bool training = true, bool inplace = false) {
+    PT_CHECK_MSG(p >= 0.0 && p <= 1.0, "dropout probability has to be between 0 and 1");
     if (!training || p == 0.0) {
         return input;
     }
 
-    if (p == 1.0) {
-        return at::zeros(input.sizes());
-    }
-
-    std::bernoulli_distribution dist(1.0 - p);
-
-    Tensor output = inplace ? input : at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-    int64_t n = input.numel();
-    float scale = static_cast<float>(1.0 / (1.0 - p));
-
     // default generator: controlled by at::manual_seed / get_rng_state
     auto& gen = at::Generator::getDefault();
     std::lock_guard<std::mutex> rng_lock(gen.mutex());
-    for (int64_t i = 0; i < n; ++i) {
-        out_data[i] = dist(gen.engine()) ? in_data[i] * scale : 0.0f;
-    }
+    Tensor output = nn::detail::dropout_autograd(input, p, gen.engine());
 
+    // In-place write only when no graph is recorded: overwriting a tracked input
+    // would corrupt the values saved for backward.
+    if (inplace && !torch::autograd::compute_requires_grad(input)) {
+        Tensor self = input;
+        self.copy_(output);
+        return self;
+    }
     return output;
 }
 
@@ -498,35 +478,21 @@ inline Tensor dropout(const Tensor& input, double p = 0.5, bool training = true,
 // ============================================================================
 
 inline Tensor linear(const Tensor& input, const Tensor& weight, const Tensor* bias = nullptr) {
-    // input: (*, in_features)
-    // weight: (out_features, in_features)
-    // output: (*, out_features)
-
-    int64_t in_features = weight.size(1);
-    int64_t out_features = weight.size(0);
+    // input: (*, in_features), weight: (out_features, in_features), output: (*, out_features)
+    namespace ag = torch::autograd;
+    PT_CHECK_MSG(weight.dim() == 2, "linear: weight must be 2D [out_features, in_features]");
+    PT_CHECK_MSG(input.dim() >= 1 && input.size(input.dim() - 1) == weight.size(1),
+                 "linear: last dimension of the input must be equal to in_features");
+    const bool has_bias = bias != nullptr && bias->defined();
+    const Tensor b = has_bias ? *bias : Tensor();
+    if (input.dim() == 2) return ag::fused_linear_autograd(input, weight, b, has_bias);
 
     std::vector<int64_t> output_shape = input.sizes().vec();
-    output_shape.back() = out_features;
-
-    int64_t batch_size = input.numel() / in_features;
-
-    // Reshape input to 2D for matmul: [batch_size, in_features]
-    Tensor input_2d = input.view({batch_size, in_features});
-
-    // weight is [out_features, in_features]
-    // y = x @ W^T, so we need mm(input, weight.t())
-    Tensor weight_t = weight.t();
-
-    // Use matmul which has CUDA dispatch
-    Tensor output = at::native::mm(input_2d, weight_t);
-
-    // Add bias if present
-    if (bias) {
-        output = output + *bias;
-    }
-
-    // Reshape output back to original batch dimensions
-    return output.view(output_shape);
+    output_shape.back() = weight.size(0);
+    int64_t rows = 1;
+    for (int64_t d = 0; d + 1 < input.dim(); ++d) rows *= input.size(d);
+    Tensor flat = ag::reshape_autograd(input, {rows, weight.size(1)});
+    return ag::reshape_autograd(ag::fused_linear_autograd(flat, weight, b, has_bias), output_shape);
 }
 
 // ============================================================================
@@ -543,38 +509,24 @@ inline Tensor batch_norm(
     double momentum = 0.1,
     double eps = 1e-5
 ) {
-    // For simplicity, assume input is NCHW format
-    int64_t batch_size = input.size(0);
-    int64_t channels = input.size(1);
-    int64_t spatial_size = input.numel() / (batch_size * channels);
-
-    Tensor output = at::empty(input.sizes());
-
-    const float* in_data = input.data_ptr<float>();
-    const float* mean_data = running_mean.data_ptr<float>();
-    const float* var_data = running_var.data_ptr<float>();
-    const float* weight_data = weight ? weight->data_ptr<float>() : nullptr;
-    const float* bias_data = bias ? bias->data_ptr<float>() : nullptr;
-    float* out_data = output.mutable_data_ptr<float>();
-
-    #pragma omp parallel for if(channels > 16)
-    for (int64_t c = 0; c < channels; ++c) {
-        float mean = mean_data[c];
-        float var = var_data[c];
-        float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps));
-        float gamma = weight_data ? weight_data[c] : 1.0f;
-        float beta = bias_data ? bias_data[c] : 0.0f;
-
-        for (int64_t b = 0; b < batch_size; ++b) {
-            int64_t channel_offset = (b * channels + c) * spatial_size;
-            for (int64_t s = 0; s < spatial_size; ++s) {
-                int64_t idx = channel_offset + s;
-                out_data[idx] = gamma * (in_data[idx] - mean) * inv_std + beta;
-            }
-        }
+    // training=true: batch statistics, running stats (when defined) are updated in place.
+    PT_CHECK_MSG(training || (running_mean.defined() && running_var.defined()),
+                 "batch_norm: running_mean and running_var must be defined in evaluation mode");
+    const c10::Device host(c10::DeviceType::CPU);
+    Tensor w = weight ? nn::detail::to_device_autograd(*weight, host) : Tensor();
+    Tensor b = bias ? nn::detail::to_device_autograd(*bias, host) : Tensor();
+    Tensor rm = nn::detail::copy_to_device(running_mean, host);
+    Tensor rv = nn::detail::copy_to_device(running_var, host);
+    if (training) {
+        PT_CHECK_MSG(!(rm.defined() && !same_storage_device(rm, running_mean)) &&
+                     !(rv.defined() && !same_storage_device(rv, running_var)),
+                     "batch_norm(training=true) with running statistics on an accelerator is not "
+                     "supported by the functional API; use nn::BatchNorm1d / nn::BatchNorm2d");
     }
-
-    return output;
+    Tensor y = nn::detail::batch_norm_cpu(nn::detail::to_device_autograd(input, host), w, b,
+                                          rm.defined() ? &rm : nullptr, rv.defined() ? &rv : nullptr,
+                                          training, momentum, eps);
+    return nn::detail::to_device_autograd(y, input.device());
 }
 
 // ============================================================================
@@ -588,48 +540,12 @@ inline Tensor layer_norm(
     const Tensor* bias = nullptr,
     double eps = 1e-5
 ) {
-    int64_t normalized_size = 1;
-    for (int64_t s : normalized_shape) {
-        normalized_size *= s;
-    }
-
-    int64_t outer_size = input.numel() / normalized_size;
-
-    Tensor output = at::empty(input.sizes());
-    const float* in_data = input.data_ptr<float>();
-    const float* weight_data = weight ? weight->data_ptr<float>() : nullptr;
-    const float* bias_data = bias ? bias->data_ptr<float>() : nullptr;
-    float* out_data = output.mutable_data_ptr<float>();
-
-    #pragma omp parallel for if(outer_size > 100)
-    for (int64_t o = 0; o < outer_size; ++o) {
-        // Compute mean
-        float mean = 0.0f;
-        for (int64_t i = 0; i < normalized_size; ++i) {
-            mean += in_data[o * normalized_size + i];
-        }
-        mean /= normalized_size;
-
-        // Compute variance
-        float var = 0.0f;
-        for (int64_t i = 0; i < normalized_size; ++i) {
-            float diff = in_data[o * normalized_size + i] - mean;
-            var += diff * diff;
-        }
-        var /= normalized_size;
-
-        float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps));
-
-        // Normalize
-        for (int64_t i = 0; i < normalized_size; ++i) {
-            float normalized = (in_data[o * normalized_size + i] - mean) * inv_std;
-            float gamma = weight_data ? weight_data[i] : 1.0f;
-            float beta = bias_data ? bias_data[i] : 0.0f;
-            out_data[o * normalized_size + i] = gamma * normalized + beta;
-        }
-    }
-
-    return output;
+    const c10::Device host(c10::DeviceType::CPU);
+    Tensor w = weight ? nn::detail::to_device_autograd(*weight, host) : Tensor();
+    Tensor b = bias ? nn::detail::to_device_autograd(*bias, host) : Tensor();
+    Tensor y = nn::detail::layer_norm_cpu(nn::detail::to_device_autograd(input, host),
+                                          normalized_shape, w, b, eps);
+    return nn::detail::to_device_autograd(y, input.device());
 }
 
 // ============================================================================
@@ -642,45 +558,9 @@ inline Tensor max_pool2d(
     const std::array<int64_t, 2>& stride,
     const std::array<int64_t, 2>& padding = {0, 0}
 ) {
-    int64_t batch = input.size(0);
-    int64_t channels = input.size(1);
-    int64_t height = input.size(2);
-    int64_t width = input.size(3);
-
-    int64_t out_height = (height + 2 * padding[0] - kernel_size[0]) / stride[0] + 1;
-    int64_t out_width = (width + 2 * padding[1] - kernel_size[1]) / stride[1] + 1;
-
-    Tensor output = at::empty({batch, channels, out_height, out_width});
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-
-    #pragma omp parallel for collapse(4)
-    for (int64_t b = 0; b < batch; ++b) {
-        for (int64_t c = 0; c < channels; ++c) {
-            for (int64_t oh = 0; oh < out_height; ++oh) {
-                for (int64_t ow = 0; ow < out_width; ++ow) {
-                    float max_val = -std::numeric_limits<float>::infinity();
-
-                    for (int64_t kh = 0; kh < kernel_size[0]; ++kh) {
-                        for (int64_t kw = 0; kw < kernel_size[1]; ++kw) {
-                            int64_t ih = oh * stride[0] - padding[0] + kh;
-                            int64_t iw = ow * stride[1] - padding[1] + kw;
-
-                            if (ih >= 0 && ih < height && iw >= 0 && iw < width) {
-                                int64_t idx = ((b * channels + c) * height + ih) * width + iw;
-                                max_val = std::max(max_val, in_data[idx]);
-                            }
-                        }
-                    }
-
-                    int64_t out_idx = ((b * channels + c) * out_height + oh) * out_width + ow;
-                    out_data[out_idx] = max_val;
-                }
-            }
-        }
-    }
-
-    return output;
+    return on_host(input, [&](const Tensor& x) {
+        return nn::detail::max_pool2d_cpu(x, kernel_size, stride, padding, {1, 1}, /*ceil_mode=*/false);
+    });
 }
 
 inline Tensor avg_pool2d(
@@ -690,93 +570,16 @@ inline Tensor avg_pool2d(
     const std::array<int64_t, 2>& padding = {0, 0},
     bool count_include_pad = true
 ) {
-    int64_t batch = input.size(0);
-    int64_t channels = input.size(1);
-    int64_t height = input.size(2);
-    int64_t width = input.size(3);
-
-    int64_t out_height = (height + 2 * padding[0] - kernel_size[0]) / stride[0] + 1;
-    int64_t out_width = (width + 2 * padding[1] - kernel_size[1]) / stride[1] + 1;
-
-    Tensor output = at::empty({batch, channels, out_height, out_width});
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-
-    #pragma omp parallel for collapse(4)
-    for (int64_t b = 0; b < batch; ++b) {
-        for (int64_t c = 0; c < channels; ++c) {
-            for (int64_t oh = 0; oh < out_height; ++oh) {
-                for (int64_t ow = 0; ow < out_width; ++ow) {
-                    float sum = 0.0f;
-                    int64_t count = 0;
-
-                    for (int64_t kh = 0; kh < kernel_size[0]; ++kh) {
-                        for (int64_t kw = 0; kw < kernel_size[1]; ++kw) {
-                            int64_t ih = oh * stride[0] - padding[0] + kh;
-                            int64_t iw = ow * stride[1] - padding[1] + kw;
-
-                            if (ih >= 0 && ih < height && iw >= 0 && iw < width) {
-                                int64_t idx = ((b * channels + c) * height + ih) * width + iw;
-                                sum += in_data[idx];
-                                count++;
-                            } else if (count_include_pad) {
-                                count++;
-                            }
-                        }
-                    }
-
-                    int64_t out_idx = ((b * channels + c) * out_height + oh) * out_width + ow;
-                    out_data[out_idx] = count > 0 ? sum / count : 0.0f;
-                }
-            }
-        }
-    }
-
-    return output;
+    return on_host(input, [&](const Tensor& x) {
+        return nn::detail::avg_pool2d_cpu(x, kernel_size, stride, padding, /*ceil_mode=*/false,
+                                          count_include_pad);
+    });
 }
 
 inline Tensor adaptive_avg_pool2d(const Tensor& input, const std::array<int64_t, 2>& output_size) {
-    int64_t batch = input.size(0);
-    int64_t channels = input.size(1);
-    int64_t in_height = input.size(2);
-    int64_t in_width = input.size(3);
-
-    int64_t out_height = output_size[0];
-    int64_t out_width = output_size[1];
-
-    Tensor output = at::empty({batch, channels, out_height, out_width});
-    const float* in_data = input.data_ptr<float>();
-    float* out_data = output.mutable_data_ptr<float>();
-
-    #pragma omp parallel for collapse(4)
-    for (int64_t b = 0; b < batch; ++b) {
-        for (int64_t c = 0; c < channels; ++c) {
-            for (int64_t oh = 0; oh < out_height; ++oh) {
-                for (int64_t ow = 0; ow < out_width; ++ow) {
-                    int64_t ih_start = oh * in_height / out_height;
-                    int64_t ih_end = (oh + 1) * in_height / out_height;
-                    int64_t iw_start = ow * in_width / out_width;
-                    int64_t iw_end = (ow + 1) * in_width / out_width;
-
-                    float sum = 0.0f;
-                    int64_t count = 0;
-
-                    for (int64_t ih = ih_start; ih < ih_end; ++ih) {
-                        for (int64_t iw = iw_start; iw < iw_end; ++iw) {
-                            int64_t idx = ((b * channels + c) * in_height + ih) * in_width + iw;
-                            sum += in_data[idx];
-                            count++;
-                        }
-                    }
-
-                    int64_t out_idx = ((b * channels + c) * out_height + oh) * out_width + ow;
-                    out_data[out_idx] = count > 0 ? sum / count : 0.0f;
-                }
-            }
-        }
-    }
-
-    return output;
+    return on_host(input, [&](const Tensor& x) {
+        return nn::detail::adaptive_avg_pool2d_cpu(x, output_size[0], output_size[1]);
+    });
 }
 
 // ============================================================================
@@ -790,144 +593,89 @@ inline Tensor pad(
     double value = 0.0
 ) {
     // Padding format: pairs from last dim to first: (left, right, top, bottom, ...)
-    if (input.dim() < 1) {
+    const int64_t ndim = input.dim();
+    if (ndim < 1) {
         throw std::runtime_error("pad requires at least 1D input");
     }
-
-    int64_t ndim = input.dim();
-    size_t num_pad_dims = padding.size() / 2;
-
-    // Compute new shape
-    std::vector<int64_t> new_shape = input.sizes().vec();
-    for (size_t i = 0; i < num_pad_dims; ++i) {
-        int64_t dim_idx = ndim - 1 - static_cast<int64_t>(i);
-        if (dim_idx >= 0) {
-            new_shape[dim_idx] += padding[2 * i] + padding[2 * i + 1];
-        }
+    PT_CHECK_MSG(padding.size() % 2 == 0, "pad: padding length must be divisible by 2");
+    PT_CHECK_MSG(static_cast<int64_t>(padding.size() / 2) <= ndim,
+                 "pad: padding length is too large for the input rank");
+    if (mode != "constant" && mode != "reflect" && mode != "replicate" && mode != "circular") {
+        throw std::runtime_error("pad: unsupported mode '" + mode +
+                                 "'. Use constant, reflect, replicate, or circular.");
     }
 
-    Tensor output = at::full(new_shape, static_cast<float>(value));
-    Tensor inp = input.contiguous();
-
-    // Build pad_before array for each dimension
-    std::vector<int64_t> pad_before(ndim, 0);
-    for (size_t i = 0; i < num_pad_dims; ++i) {
-        int64_t dim_idx = ndim - 1 - static_cast<int64_t>(i);
-        if (dim_idx >= 0) {
-            pad_before[dim_idx] = padding[2 * i];
+    return on_host(input, [&](const Tensor& x) {
+        Tensor inp = x.is_contiguous() ? x : x.contiguous();
+        const std::vector<int64_t> in_sizes = inp.sizes().vec();
+        std::vector<int64_t> new_shape = in_sizes;
+        // src[d][o]: input coordinate feeding output coordinate o of dim d (-1: fill value)
+        std::vector<std::vector<int64_t>> src(static_cast<size_t>(ndim));
+        for (int64_t d = 0; d < ndim; ++d) {
+            const size_t k = static_cast<size_t>(ndim - 1 - d);
+            const int64_t before = 2 * k < padding.size() ? padding[2 * k] : 0;
+            const int64_t after = 2 * k < padding.size() ? padding[2 * k + 1] : 0;
+            const int64_t s = in_sizes[d];
+            const int64_t n = s + before + after;
+            PT_CHECK_MSG(n >= 0, "pad: resulting dimension size is negative");
+            if (mode == "reflect") {
+                PT_CHECK_MSG((before == 0 && after == 0) || (before < s && after < s),
+                    "pad(reflect): padding size should be less than the corresponding input dimension");
+            } else if (mode == "circular") {
+                PT_CHECK_MSG(before <= s && after <= s,
+                    "pad(circular): padding value causes wrapping around more than once");
+            }
+            PT_CHECK_MSG(mode == "constant" || s > 0 || n == 0, "pad: empty input dimension");
+            new_shape[d] = n;
+            src[d].resize(static_cast<size_t>(n));
+            for (int64_t o = 0; o < n; ++o) {
+                int64_t c = o - before;
+                if (c < 0 || c >= s) {
+                    if (mode == "constant") c = -1;
+                    else if (mode == "replicate") c = c < 0 ? 0 : s - 1;
+                    else if (mode == "circular") c = ((c % s) + s) % s;
+                    else c = c < 0 ? -c : 2 * s - 2 - c;
+                }
+                src[d][static_cast<size_t>(o)] = c;
+            }
         }
-    }
 
-    int64_t total = inp.numel();
-    auto in_sizes = inp.sizes();
+        std::vector<int64_t> in_stride(static_cast<size_t>(ndim), 1);
+        for (int64_t d = ndim - 2; d >= 0; --d) in_stride[d] = in_stride[d + 1] * in_sizes[d + 1];
 
-    if (mode == "constant") {
-        // Copy input to padded position
-        const float* in_data = inp.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        for (int64_t idx = 0; idx < total; ++idx) {
-            // Convert flat index to multi-dim coords
-            int64_t remaining = idx;
-            std::vector<int64_t> coords(ndim);
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                coords[d] = remaining % in_sizes[d];
-                remaining /= in_sizes[d];
+        const bool grad = torch::autograd::compute_requires_grad(x);
+        std::vector<int64_t> out_idx, in_idx;
+        Tensor output = at::full(new_shape, at::Scalar(value), at::TensorOptions().dtype(inp.dtype()));
+        const int64_t total = output.numel();
+        const int64_t last = new_shape[ndim - 1];
+        const size_t esz = c10::elementSize(inp.dtype());
+        const char* ip = reinterpret_cast<const char*>(inp.data_ptr<void>());
+        char* op = reinterpret_cast<char*>(output.mutable_data_ptr<void>());
+        std::vector<int64_t> coord(static_cast<size_t>(ndim), 0);
+        for (int64_t base = 0; base < total; base += last) {
+            int64_t row = 0;
+            bool fill = false;
+            for (int64_t d = 0; d + 1 < ndim; ++d) {
+                const int64_t c = src[d][static_cast<size_t>(coord[d])];
+                if (c < 0) { fill = true; break; }
+                row += c * in_stride[d];
             }
-
-            // Shift by padding
-            int64_t out_idx = 0;
-            int64_t stride = 1;
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                out_idx += (coords[d] + pad_before[d]) * stride;
-                stride *= new_shape[d];
+            if (!fill) {
+                for (int64_t o = 0; o < last; ++o) {
+                    const int64_t c = src[ndim - 1][static_cast<size_t>(o)];
+                    if (c < 0) continue;
+                    std::memcpy(op + static_cast<size_t>(base + o) * esz,
+                                ip + static_cast<size_t>(row + c) * esz, esz);
+                    if (grad) { out_idx.push_back(base + o); in_idx.push_back(row + c); }
+                }
             }
-
-            out_data[out_idx] = in_data[idx];
+            for (int64_t d = ndim - 2; d >= 0; --d) {
+                if (++coord[d] < new_shape[d]) break;
+                coord[d] = 0;
+            }
         }
-    } else if (mode == "reflect") {
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = inp.data_ptr<float>();
-        int64_t out_total = output.numel();
-
-        for (int64_t idx = 0; idx < out_total; ++idx) {
-            int64_t remaining = idx;
-            std::vector<int64_t> out_coords(ndim);
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                out_coords[d] = remaining % new_shape[d];
-                remaining /= new_shape[d];
-            }
-
-            // Map output coord to input coord with reflection
-            int64_t in_idx = 0;
-            int64_t stride = 1;
-            bool valid = true;
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                int64_t c = out_coords[d] - pad_before[d];
-                int64_t s = in_sizes[d];
-                // Reflect
-                if (c < 0) c = -c;
-                if (c >= s) c = 2 * s - 2 - c;
-                if (c < 0 || c >= s) { valid = false; break; }
-                in_idx += c * stride;
-                stride *= in_sizes[d];
-            }
-
-            out_data[idx] = valid ? in_data[in_idx] : 0.0f;
-        }
-    } else if (mode == "replicate") {
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = inp.data_ptr<float>();
-        int64_t out_total = output.numel();
-
-        for (int64_t idx = 0; idx < out_total; ++idx) {
-            int64_t remaining = idx;
-            std::vector<int64_t> out_coords(ndim);
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                out_coords[d] = remaining % new_shape[d];
-                remaining /= new_shape[d];
-            }
-
-            int64_t in_idx = 0;
-            int64_t stride = 1;
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                int64_t c = out_coords[d] - pad_before[d];
-                c = std::max((int64_t)0, std::min(c, in_sizes[d] - 1));
-                in_idx += c * stride;
-                stride *= in_sizes[d];
-            }
-
-            out_data[idx] = in_data[in_idx];
-        }
-    } else if (mode == "circular") {
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = inp.data_ptr<float>();
-        int64_t out_total = output.numel();
-
-        for (int64_t idx = 0; idx < out_total; ++idx) {
-            int64_t remaining = idx;
-            std::vector<int64_t> out_coords(ndim);
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                out_coords[d] = remaining % new_shape[d];
-                remaining /= new_shape[d];
-            }
-
-            int64_t in_idx = 0;
-            int64_t stride = 1;
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                int64_t c = out_coords[d] - pad_before[d];
-                c = ((c % in_sizes[d]) + in_sizes[d]) % in_sizes[d];
-                in_idx += c * stride;
-                stride *= in_sizes[d];
-            }
-
-            out_data[idx] = in_data[in_idx];
-        }
-    } else {
-        throw std::runtime_error("pad: unsupported mode '" + mode + "'. Use constant, reflect, replicate, or circular.");
-    }
-
-    return output;
+        return nn::detail::attach_linear_map(output, x, std::move(out_idx), std::move(in_idx));
+    });
 }
 
 // ============================================================================
@@ -939,7 +687,14 @@ inline Tensor unfold(const Tensor& input,
                      std::array<int64_t, 2> dilation = {1, 1},
                      std::array<int64_t, 2> padding = {0, 0},
                      std::array<int64_t, 2> stride = {1, 1}) {
-    return at::native::unfold_im2col(input, kernel_size, dilation, padding, stride);
+    return on_host(input, [&](const Tensor& x) {
+        Tensor out = at::native::unfold_im2col(x, kernel_size, dilation, padding, stride);
+        if (!torch::autograd::compute_requires_grad(x)) return out;
+        std::vector<int64_t> cols, img;
+        im2col_index(x.size(0), x.size(1), x.size(2), x.size(3), out.size(2),
+                     kernel_size, dilation, padding, stride, cols, img);
+        return nn::detail::attach_linear_map(out, x, std::move(cols), std::move(img));
+    });
 }
 
 inline Tensor fold(const Tensor& input,
@@ -948,7 +703,14 @@ inline Tensor fold(const Tensor& input,
                    std::array<int64_t, 2> dilation = {1, 1},
                    std::array<int64_t, 2> padding = {0, 0},
                    std::array<int64_t, 2> stride = {1, 1}) {
-    return at::native::fold_col2im(input, output_size, kernel_size, dilation, padding, stride);
+    return on_host(input, [&](const Tensor& x) {
+        Tensor out = at::native::fold_col2im(x, output_size, kernel_size, dilation, padding, stride);
+        if (!torch::autograd::compute_requires_grad(x)) return out;
+        std::vector<int64_t> cols, img;
+        im2col_index(out.size(0), out.size(1), out.size(2), out.size(3), x.size(2),
+                     kernel_size, dilation, padding, stride, cols, img);
+        return nn::detail::attach_linear_map(out, x, std::move(img), std::move(cols));
+    });
 }
 
 // ============================================================================
@@ -964,33 +726,9 @@ inline Tensor embedding(
     bool scale_grad_by_freq = false,
     bool sparse = false
 ) {
-    int64_t num_embeddings = weight.size(0);
-    int64_t embedding_dim = weight.size(1);
-
-    std::vector<int64_t> output_sizes = input.sizes().vec();
-    output_sizes.push_back(embedding_dim);
-
-    Tensor output = at::empty(output_sizes);
-
-    const float* indices_data = input.data_ptr<float>();
-    const float* weight_data = weight.data_ptr<float>();
-    float* output_data = output.mutable_data_ptr<float>();
-
-    int64_t num_indices = input.numel();
-
-    for (int64_t i = 0; i < num_indices; ++i) {
-        int64_t idx = static_cast<int64_t>(indices_data[i]);
-
-        if (idx < 0 || idx >= num_embeddings) {
-            throw std::out_of_range("Embedding index out of range");
-        }
-
-        for (int64_t j = 0; j < embedding_dim; ++j) {
-            output_data[i * embedding_dim + j] = weight_data[idx * embedding_dim + j];
-        }
-    }
-
-    return output;
+    (void)sparse;  // gradients are always dense
+    PT_CHECK_MSG(!scale_grad_by_freq, "embedding: scale_grad_by_freq=true is not supported");
+    return nn::detail::embedding_lookup(input, weight, padding_idx, max_norm, norm_type);
 }
 
 // ============================================================================
@@ -998,31 +736,7 @@ inline Tensor embedding(
 // ============================================================================
 
 inline Tensor one_hot(const Tensor& input, int64_t num_classes = -1) {
-    const float* data = input.data_ptr<float>();
-    int64_t numel = input.numel();
-
-    if (num_classes < 0) {
-        int64_t max_idx = 0;
-        for (int64_t i = 0; i < numel; ++i) {
-            max_idx = std::max(max_idx, static_cast<int64_t>(data[i]));
-        }
-        num_classes = max_idx + 1;
-    }
-
-    std::vector<int64_t> output_sizes = input.sizes().vec();
-    output_sizes.push_back(num_classes);
-
-    Tensor output = at::zeros(output_sizes);
-    float* out_data = output.mutable_data_ptr<float>();
-
-    for (int64_t i = 0; i < numel; ++i) {
-        int64_t idx = static_cast<int64_t>(data[i]);
-        if (idx >= 0 && idx < num_classes) {
-            out_data[i * num_classes + idx] = 1.0f;
-        }
-    }
-
-    return output;
+    return nn::one_hot(input, num_classes);
 }
 
 // ============================================================================
@@ -1030,75 +744,11 @@ inline Tensor one_hot(const Tensor& input, int64_t num_classes = -1) {
 // ============================================================================
 
 inline Tensor mse_loss(const Tensor& input, const Tensor& target, const std::string& reduction = "mean") {
-    if (input.sizes() != target.sizes()) {
-        throw std::runtime_error("Input and target must have the same shape");
-    }
-
-    const float* in_data = input.data_ptr<float>();
-    const float* tgt_data = target.data_ptr<float>();
-    int64_t numel = input.numel();
-
-    if (reduction == "none") {
-        Tensor output = at::empty(input.sizes());
-        float* out_data = output.mutable_data_ptr<float>();
-
-        #pragma omp parallel for if(numel > 10000)
-        for (int64_t i = 0; i < numel; ++i) {
-            float diff = in_data[i] - tgt_data[i];
-            out_data[i] = diff * diff;
-        }
-        return output;
-    }
-
-    double sum = 0.0;
-    #pragma omp parallel for reduction(+:sum) if(numel > 10000)
-    for (int64_t i = 0; i < numel; ++i) {
-        double diff = in_data[i] - tgt_data[i];
-        sum += diff * diff;
-    }
-
-    if (reduction == "mean") {
-        sum /= numel;
-    }
-
-    Tensor output = at::empty({});
-    output.mutable_data_ptr<float>()[0] = static_cast<float>(sum);
-    return output;
+    return nn::MSELoss(parse_reduction(reduction)).forward(input, target);
 }
 
 inline Tensor l1_loss(const Tensor& input, const Tensor& target, const std::string& reduction = "mean") {
-    if (input.sizes() != target.sizes()) {
-        throw std::runtime_error("Input and target must have the same shape");
-    }
-
-    const float* in_data = input.data_ptr<float>();
-    const float* tgt_data = target.data_ptr<float>();
-    int64_t numel = input.numel();
-
-    if (reduction == "none") {
-        Tensor output = at::empty(input.sizes());
-        float* out_data = output.mutable_data_ptr<float>();
-
-        #pragma omp parallel for if(numel > 10000)
-        for (int64_t i = 0; i < numel; ++i) {
-            out_data[i] = std::abs(in_data[i] - tgt_data[i]);
-        }
-        return output;
-    }
-
-    double sum = 0.0;
-    #pragma omp parallel for reduction(+:sum) if(numel > 10000)
-    for (int64_t i = 0; i < numel; ++i) {
-        sum += std::abs(in_data[i] - tgt_data[i]);
-    }
-
-    if (reduction == "mean") {
-        sum /= numel;
-    }
-
-    Tensor output = at::empty({});
-    output.mutable_data_ptr<float>()[0] = static_cast<float>(sum);
-    return output;
+    return nn::L1Loss(parse_reduction(reduction)).forward(input, target);
 }
 
 inline Tensor cross_entropy(
@@ -1109,75 +759,10 @@ inline Tensor cross_entropy(
     double label_smoothing = 0.0,
     const std::string& reduction = "mean"
 ) {
-    // input: [N, C], target: [N] (float holding int class). Supports mean/sum/none.
-    int64_t batch_size = input.size(0);
-    int64_t num_classes = input.size(1);
-
-    const float* in_data = input.data_ptr<float>();
-    const float* tgt_data = target.data_ptr<float>();
-    const float* w_data = weight ? weight->data_ptr<float>() : nullptr;
-
-    // Per-sample loss buffer (also used for reduction=none output).
-    std::vector<float> per_sample(batch_size, 0.0f);
-    std::vector<bool>  valid(batch_size, false);
-    double total_loss = 0.0;
-    double weight_sum = 0.0;
-    int64_t count = 0;
-
-    for (int64_t b = 0; b < batch_size; ++b) {
-        int64_t class_idx = static_cast<int64_t>(tgt_data[b]);
-
-        if (class_idx == ignore_index) {
-            continue;
-        }
-
-        // Log-softmax
-        float max_val = -std::numeric_limits<float>::infinity();
-        for (int64_t c = 0; c < num_classes; ++c) {
-            max_val = std::max(max_val, in_data[b * num_classes + c]);
-        }
-
-        double sum_exp = 0.0;
-        for (int64_t c = 0; c < num_classes; ++c) {
-            sum_exp += std::exp(in_data[b * num_classes + c] - max_val);
-        }
-        float log_sum_exp = max_val + static_cast<float>(std::log(sum_exp));
-
-        float log_prob = in_data[b * num_classes + class_idx] - log_sum_exp;
-        float loss = -log_prob;
-
-        if (label_smoothing > 0) {
-            float mean_log_prob = 0.0f;
-            for (int64_t c = 0; c < num_classes; ++c) {
-                mean_log_prob += in_data[b * num_classes + c] - log_sum_exp;
-            }
-            mean_log_prob /= num_classes;
-            loss = (1.0f - static_cast<float>(label_smoothing)) * loss +
-                   static_cast<float>(label_smoothing) * (-mean_log_prob);
-        }
-
-        float w = w_data ? w_data[class_idx] : 1.0f;
-        per_sample[b] = loss * w;
-        valid[b] = true;
-        total_loss += loss * w;
-        weight_sum += w;
-        count++;
-    }
-
-    if (reduction == "none") {
-        Tensor out = at::empty({batch_size}, at::TensorOptions().dtype(c10::ScalarType::Float));
-        float* od = out.mutable_data_ptr<float>();
-        for (int64_t b = 0; b < batch_size; ++b) od[b] = valid[b] ? per_sample[b] : 0.0f;
-        return out;
-    }
-
-    if (reduction == "mean") {
-        total_loss = w_data ? total_loss / weight_sum : total_loss / count;
-    }
-
-    Tensor output = at::empty({});
-    output.mutable_data_ptr<float>()[0] = static_cast<float>(total_loss);
-    return output;
+    // input: [N, C, *]; target: class indices [N, *] (int64/int32, legacy float) or
+    // probabilities [N, C, *].
+    return nn::CrossEntropyLoss(parse_reduction(reduction), ignore_index, label_smoothing, weight)
+        .forward(input, target);
 }
 
 inline Tensor binary_cross_entropy(
@@ -1186,44 +771,7 @@ inline Tensor binary_cross_entropy(
     const Tensor* weight = nullptr,
     const std::string& reduction = "mean"
 ) {
-    const float* in_data = input.data_ptr<float>();
-    const float* tgt_data = target.data_ptr<float>();
-    const float* w_data = weight ? weight->data_ptr<float>() : nullptr;
-    int64_t numel = input.numel();
-
-    constexpr float eps = 1e-7f;
-
-    if (reduction == "none") {
-        Tensor output = at::empty(input.sizes());
-        float* out_data = output.mutable_data_ptr<float>();
-
-        for (int64_t i = 0; i < numel; ++i) {
-            float p = std::max(eps, std::min(1.0f - eps, in_data[i]));
-            float loss = -(tgt_data[i] * std::log(p) + (1.0f - tgt_data[i]) * std::log(1.0f - p));
-            if (w_data) loss *= w_data[i];
-            out_data[i] = loss;
-        }
-        return output;
-    }
-
-    double sum = 0.0;
-    double weight_sum = 0.0;
-
-    for (int64_t i = 0; i < numel; ++i) {
-        float p = std::max(eps, std::min(1.0f - eps, in_data[i]));
-        float loss = -(tgt_data[i] * std::log(p) + (1.0f - tgt_data[i]) * std::log(1.0f - p));
-        float w = w_data ? w_data[i] : 1.0f;
-        sum += loss * w;
-        weight_sum += w;
-    }
-
-    if (reduction == "mean") {
-        sum = w_data ? sum / weight_sum : sum / numel;
-    }
-
-    Tensor output = at::empty({});
-    output.mutable_data_ptr<float>()[0] = static_cast<float>(sum);
-    return output;
+    return nn::BCELoss(parse_reduction(reduction), weight).forward(input, target);
 }
 
 inline Tensor nll_loss(
@@ -1233,37 +781,7 @@ inline Tensor nll_loss(
     int64_t ignore_index = -100,
     const std::string& reduction = "mean"
 ) {
-    int64_t batch_size = input.size(0);
-    int64_t num_classes = input.size(1);
-
-    const float* in_data = input.data_ptr<float>();
-    const float* tgt_data = target.data_ptr<float>();
-    const float* w_data = weight ? weight->data_ptr<float>() : nullptr;
-
-    double sum = 0.0;
-    double weight_sum = 0.0;
-    int64_t count = 0;
-
-    for (int64_t b = 0; b < batch_size; ++b) {
-        int64_t class_idx = static_cast<int64_t>(tgt_data[b]);
-
-        if (class_idx == ignore_index) continue;
-
-        float loss = -in_data[b * num_classes + class_idx];
-        float w = w_data ? w_data[class_idx] : 1.0f;
-
-        sum += loss * w;
-        weight_sum += w;
-        count++;
-    }
-
-    if (reduction == "mean") {
-        sum = w_data ? sum / weight_sum : sum / count;
-    }
-
-    Tensor output = at::empty({});
-    output.mutable_data_ptr<float>()[0] = static_cast<float>(sum);
-    return output;
+    return nn::NLLLoss(parse_reduction(reduction), ignore_index, weight).forward(input, target);
 }
 
 // ============================================================================
@@ -1277,121 +795,112 @@ inline Tensor interpolate(const Tensor& input,
                            std::vector<double> scale_factor = {},
                            const std::string& mode = "nearest",
                            bool align_corners = false) {
-    int64_t ndim = input.dim();
+    const int64_t ndim = input.dim();
     PT_CHECK_MSG(ndim >= 2, "interpolate: input must have at least 2 dimensions");
+    PT_CHECK_MSG(mode == "nearest" || mode == "bilinear",
+                 "interpolate: unsupported mode. Use 'nearest' or 'bilinear'");
+    PT_CHECK_MSG(!(align_corners && mode == "nearest"),
+                 "interpolate: align_corners can only be set with mode='bilinear'");
 
-    // Determine spatial dimensions (last 2)
-    int64_t in_h = input.size(ndim - 2);
-    int64_t in_w = input.size(ndim - 1);
-
+    const int64_t in_h = input.size(ndim - 2), in_w = input.size(ndim - 1);
     int64_t out_h, out_w;
-
+    double sf_h = 0.0, sf_w = 0.0;   // user-given scale factors (0: derive from the sizes)
     if (!size.empty()) {
         PT_CHECK(size.size() == 2);
         out_h = size[0];
         out_w = size[1];
-    } else if (!scale_factor.empty()) {
-        if (scale_factor.size() == 1) {
-            out_h = static_cast<int64_t>(in_h * scale_factor[0]);
-            out_w = static_cast<int64_t>(in_w * scale_factor[0]);
-        } else {
-            PT_CHECK(scale_factor.size() == 2);
-            out_h = static_cast<int64_t>(in_h * scale_factor[0]);
-            out_w = static_cast<int64_t>(in_w * scale_factor[1]);
+    } else {
+        PT_CHECK_MSG(!scale_factor.empty(), "interpolate: either size or scale_factor must be provided");
+        PT_CHECK(scale_factor.size() == 1 || scale_factor.size() == 2);
+        sf_h = scale_factor[0];
+        sf_w = scale_factor.back();
+        PT_CHECK_MSG(sf_h > 0.0 && sf_w > 0.0, "interpolate: scale_factor must be positive");
+        out_h = static_cast<int64_t>(std::floor(in_h * sf_h));
+        out_w = static_cast<int64_t>(std::floor(in_w * sf_w));
+    }
+    PT_CHECK_MSG(in_h > 0 && in_w > 0 && out_h > 0 && out_w > 0,
+                 "interpolate: input and output spatial sizes must be positive");
+
+    // Two source positions and the weight of the second one per output position.
+    struct Axis { std::vector<int64_t> i0, i1; std::vector<double> w1; };
+    auto make_axis = [&](int64_t in, int64_t out, double sf) {
+        Axis a;
+        a.i0.resize(out); a.i1.resize(out); a.w1.assign(out, 0.0);
+        for (int64_t o = 0; o < out; ++o) {
+            if (mode == "nearest") {
+                const float sc = sf > 0.0 ? static_cast<float>(1.0 / sf)
+                                          : static_cast<float>(in) / static_cast<float>(out);
+                int64_t i = in == out ? o : (out == 2 * in ? o / 2
+                                : static_cast<int64_t>(std::floor(static_cast<float>(o) * sc)));
+                a.i0[o] = a.i1[o] = std::min(i, in - 1);
+                continue;
+            }
+            double s;
+            if (align_corners) {
+                s = out > 1 ? static_cast<double>(o) * (in - 1) / (out - 1) : 0.0;
+            } else {
+                const double sc = sf > 0.0 ? 1.0 / sf : static_cast<double>(in) / out;
+                s = (o + 0.5) * sc - 0.5;
+            }
+            if (s < 0.0) s = 0.0;
+            a.i0[o] = std::min(static_cast<int64_t>(std::floor(s)), in - 1);
+            a.i1[o] = std::min(a.i0[o] + 1, in - 1);
+            a.w1[o] = std::min(std::max(s - static_cast<double>(a.i0[o]), 0.0), 1.0);
         }
-    } else {
-        PT_CHECK_MSG(false, "interpolate: either size or scale_factor must be provided");
-        out_h = out_w = 0;
-    }
+        return a;
+    };
+    const Axis ah = make_axis(in_h, out_h, sf_h);
+    const Axis aw = make_axis(in_w, out_w, sf_w);
 
-    // Build output shape
-    std::vector<int64_t> out_shape = input.sizes().vec();
-    out_shape[ndim - 2] = out_h;
-    out_shape[ndim - 1] = out_w;
+    return on_host(input, [&](const Tensor& x) {
+        Tensor inp = x.is_contiguous() ? x : x.contiguous();
+        std::vector<int64_t> out_shape = x.sizes().vec();
+        out_shape[ndim - 2] = out_h;
+        out_shape[ndim - 1] = out_w;
+        int64_t outer = 1;
+        for (int64_t d = 0; d < ndim - 2; ++d) outer *= x.size(d);
+        Tensor result = at::empty(out_shape, at::TensorOptions().dtype(x.dtype()));
+        const bool grad = torch::autograd::compute_requires_grad(x);
+        const bool bilinear = mode == "bilinear";
+        std::vector<int64_t> out_idx, in_idx;
+        std::vector<float> w;
 
-    Tensor result = at::empty(out_shape, at::TensorOptions().dtype(input.dtype()).device(input.device()));
-    Tensor in_contig = input.contiguous();
-
-    // Number of outer elements (batch * channels or just channels)
-    int64_t outer = 1;
-    for (int64_t d = 0; d < ndim - 2; ++d) {
-        outer *= input.size(d);
-    }
-
-    if (mode == "nearest") {
-        PT_DISPATCH_FLOATING_TYPES(input.dtype(), "interpolate_nearest", [&] {
-            const scalar_t* src = in_contig.data_ptr<scalar_t>();
+        PT_DISPATCH_FLOATING_TYPES(x.dtype(), "interpolate", [&] {
+            const scalar_t* src = inp.data_ptr<scalar_t>();
             scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
             for (int64_t o = 0; o < outer; ++o) {
+                const int64_t ib = o * in_h * in_w, ob = o * out_h * out_w;
                 for (int64_t oh = 0; oh < out_h; ++oh) {
-                    int64_t ih = static_cast<int64_t>(std::floor(
-                        static_cast<double>(oh) * in_h / out_h));
-                    ih = std::min(ih, in_h - 1);
-
+                    const int64_t r0 = ib + ah.i0[oh] * in_w, r1 = ib + ah.i1[oh] * in_w;
+                    const double dh = ah.w1[oh];
                     for (int64_t ow = 0; ow < out_w; ++ow) {
-                        int64_t iw = static_cast<int64_t>(std::floor(
-                            static_cast<double>(ow) * in_w / out_w));
-                        iw = std::min(iw, in_w - 1);
-
-                        dst[o * out_h * out_w + oh * out_w + ow] =
-                            src[o * in_h * in_w + ih * in_w + iw];
-                    }
-                }
-            }
-        });
-    } else if (mode == "bilinear") {
-        PT_DISPATCH_FLOATING_TYPES(input.dtype(), "interpolate_bilinear", [&] {
-            const scalar_t* src = in_contig.data_ptr<scalar_t>();
-            scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
-            for (int64_t o = 0; o < outer; ++o) {
-                for (int64_t oh = 0; oh < out_h; ++oh) {
-                    double src_h;
-                    if (align_corners && out_h > 1) {
-                        src_h = static_cast<double>(oh) * (in_h - 1) / (out_h - 1);
-                    } else {
-                        src_h = (static_cast<double>(oh) + 0.5) * in_h / out_h - 0.5;
-                    }
-
-                    int64_t h0 = std::max(static_cast<int64_t>(std::floor(src_h)), (int64_t)0);
-                    int64_t h1 = std::min(h0 + 1, in_h - 1);
-                    double dh = src_h - h0;
-                    if (dh < 0) dh = 0;
-
-                    for (int64_t ow = 0; ow < out_w; ++ow) {
-                        double src_w;
-                        if (align_corners && out_w > 1) {
-                            src_w = static_cast<double>(ow) * (in_w - 1) / (out_w - 1);
-                        } else {
-                            src_w = (static_cast<double>(ow) + 0.5) * in_w / out_w - 0.5;
+                        const int64_t oi = ob + oh * out_w + ow;
+                        const int64_t c0 = aw.i0[ow], c1 = aw.i1[ow];
+                        if (!bilinear) {
+                            dst[oi] = src[r0 + c0];
+                            if (grad) { out_idx.push_back(oi); in_idx.push_back(r0 + c0); }
+                            continue;
                         }
-
-                        int64_t w0 = std::max(static_cast<int64_t>(std::floor(src_w)), (int64_t)0);
-                        int64_t w1 = std::min(w0 + 1, in_w - 1);
-                        double dw = src_w - w0;
-                        if (dw < 0) dw = 0;
-
-                        scalar_t v00 = src[o * in_h * in_w + h0 * in_w + w0];
-                        scalar_t v01 = src[o * in_h * in_w + h0 * in_w + w1];
-                        scalar_t v10 = src[o * in_h * in_w + h1 * in_w + w0];
-                        scalar_t v11 = src[o * in_h * in_w + h1 * in_w + w1];
-
-                        dst[o * out_h * out_w + oh * out_w + ow] = static_cast<scalar_t>(
-                            (1.0 - dh) * (1.0 - dw) * v00 +
-                            (1.0 - dh) * dw * v01 +
-                            dh * (1.0 - dw) * v10 +
-                            dh * dw * v11
-                        );
+                        const double dw = aw.w1[ow];
+                        const int64_t ii[4] = {r0 + c0, r0 + c1, r1 + c0, r1 + c1};
+                        const double ww[4] = {(1.0 - dh) * (1.0 - dw), (1.0 - dh) * dw,
+                                              dh * (1.0 - dw), dh * dw};
+                        double v = 0.0;
+                        for (int k = 0; k < 4; ++k) {
+                            v += ww[k] * static_cast<double>(src[ii[k]]);
+                            if (grad) {
+                                out_idx.push_back(oi);
+                                in_idx.push_back(ii[k]);
+                                w.push_back(static_cast<float>(ww[k]));
+                            }
+                        }
+                        dst[oi] = static_cast<scalar_t>(v);
                     }
                 }
             }
         });
-    } else {
-        PT_CHECK_MSG(false, "interpolate: unsupported mode. Use 'nearest' or 'bilinear'");
-    }
-
-    return result;
+        return nn::detail::attach_linear_map(result, x, std::move(out_idx), std::move(in_idx), std::move(w));
+    });
 }
 
 // ============================================================================
@@ -1399,10 +908,13 @@ inline Tensor interpolate(const Tensor& input,
 // ============================================================================
 
 inline Tensor normalize(const Tensor& input, double p = 2.0, int64_t dim = 1, double eps = 1e-12) {
-    Tensor norm_val = input.norm(at::Scalar(p), dim, /*keepdim=*/true);
+    namespace ag = torch::autograd;
+    Tensor norm_val = ag::norm_autograd(input, at::Scalar(p), nn::detail::wrap_dim(dim, input.dim()),
+                                        /*keepdim=*/true);
     // Clamp to avoid division by zero
-    Tensor denom = at::native::clamp_min(norm_val, at::Scalar(eps));
-    return input / denom;
+    Tensor denom = ag::clamp_autograd(norm_val, at::Scalar(eps),
+                                      at::Scalar(std::numeric_limits<double>::infinity()));
+    return ag::div_autograd(input, denom);
 }
 
 // ============================================================================
@@ -1410,11 +922,13 @@ inline Tensor normalize(const Tensor& input, double p = 2.0, int64_t dim = 1, do
 // ============================================================================
 
 inline Tensor cosine_similarity(const Tensor& x1, const Tensor& x2, int64_t dim = 1, double eps = 1e-8) {
-    Tensor dot = (x1 * x2).sum(dim);
-    Tensor norm1 = x1.norm(at::Scalar(2.0), dim);
-    Tensor norm2 = x2.norm(at::Scalar(2.0), dim);
-    Tensor denom = at::native::clamp_min(norm1 * norm2, at::Scalar(eps));
-    return dot / denom;
+    // Each norm is clamped on its own (PyTorch semantics), not the product of the norms.
+    namespace ag = torch::autograd;
+    const int64_t nd = std::max(x1.dim(), x2.dim());
+    const int64_t d = nn::detail::wrap_dim(dim, nd) - nd;   // negative: valid for both ranks
+    PT_CHECK_MSG(-d <= x1.dim() && -d <= x2.dim(), "cosine_similarity: dim is missing in one of the inputs");
+    Tensor prod = ag::mul_autograd(normalize(x1, 2.0, d, eps), normalize(x2, 2.0, d, eps));
+    return ag::sum_autograd(prod, nd + d, /*keepdim=*/false);
 }
 
 // ============================================================================
@@ -1422,8 +936,10 @@ inline Tensor cosine_similarity(const Tensor& x1, const Tensor& x2, int64_t dim 
 // ============================================================================
 
 inline Tensor pairwise_distance(const Tensor& x1, const Tensor& x2, double p = 2.0, double eps = 1e-6, bool keepdim = false) {
-    Tensor diff = x1 - x2;
-    return diff.norm(at::Scalar(p), /*dim=*/1, keepdim);
+    // ||x1 - x2 + eps||_p over the last dimension (eps used to be ignored)
+    namespace ag = torch::autograd;
+    Tensor diff = ag::add_scalar_autograd(ag::sub_autograd(x1, x2), at::Scalar(eps));
+    return ag::norm_autograd(diff, at::Scalar(p), diff.dim() - 1, keepdim);
 }
 
 // ============================================================================
@@ -1438,84 +954,33 @@ inline Tensor grid_sample(const Tensor& input, const Tensor& grid,
     PT_CHECK_MSG(grid.dim() == 4, "grid_sample: grid must be 4D (N,H_out,W_out,2)");
     PT_CHECK_MSG(grid.size(3) == 2, "grid_sample: last dim of grid must be 2");
     PT_CHECK_MSG(input.size(0) == grid.size(0), "grid_sample: batch size must match");
+    PT_CHECK_MSG(input.dtype() == grid.dtype(), "grid_sample: input and grid must have the same dtype");
+    PT_CHECK_MSG(input.size(2) > 0 && input.size(3) > 0, "grid_sample: input spatial size must be positive");
+    PT_CHECK_MSG(mode == "bilinear" || mode == "nearest",
+                 "grid_sample: unsupported mode. Use 'bilinear' or 'nearest'");
+    PT_CHECK_MSG(padding_mode == "zeros" || padding_mode == "border" || padding_mode == "reflection",
+                 "grid_sample: unsupported padding_mode. Use 'zeros', 'border' or 'reflection'");
 
-    int64_t N = input.size(0);
-    int64_t C = input.size(1);
-    int64_t in_H = input.size(2);
-    int64_t in_W = input.size(3);
-    int64_t out_H = grid.size(1);
-    int64_t out_W = grid.size(2);
+    const c10::Device host(c10::DeviceType::CPU);
+    Tensor x = nn::detail::to_device_autograd(input, host);
+    Tensor g = nn::detail::to_device_autograd(grid, host);
+    auto fn = std::make_shared<GridSampleBackward>();
+    fn->input_ = x.detach().contiguous();
+    fn->grid_ = g.detach().contiguous();
+    fn->bilinear_ = mode == "bilinear";
+    fn->pad_ = padding_mode == "zeros" ? 0 : (padding_mode == "border" ? 1 : 2);
+    fn->align_corners_ = align_corners;
 
-    Tensor output = at::zeros({N, C, out_H, out_W}, at::TensorOptions().dtype(input.dtype()));
-
-    Tensor inp = input.contiguous();
-    Tensor grd = grid.contiguous();
-
-    PT_DISPATCH_FLOATING_TYPES(input.dtype(), "grid_sample", [&] {
-        const scalar_t* in_data = inp.data_ptr<scalar_t>();
-        const scalar_t* g_data = grd.data_ptr<scalar_t>();
-        scalar_t* out_data = output.mutable_data_ptr<scalar_t>();
-
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t oh = 0; oh < out_H; ++oh) {
-                for (int64_t ow = 0; ow < out_W; ++ow) {
-                    // Grid values in [-1, 1]
-                    scalar_t gx = g_data[n * out_H * out_W * 2 + oh * out_W * 2 + ow * 2 + 0];
-                    scalar_t gy = g_data[n * out_H * out_W * 2 + oh * out_W * 2 + ow * 2 + 1];
-
-                    // Convert to pixel coordinates
-                    scalar_t ix, iy;
-                    if (align_corners) {
-                        ix = (gx + 1) * (in_W - 1) / 2;
-                        iy = (gy + 1) * (in_H - 1) / 2;
-                    } else {
-                        ix = ((gx + 1) * in_W - 1) / 2;
-                        iy = ((gy + 1) * in_H - 1) / 2;
-                    }
-
-                    if (mode == "bilinear") {
-                        int64_t ix0 = static_cast<int64_t>(std::floor(ix));
-                        int64_t iy0 = static_cast<int64_t>(std::floor(iy));
-                        int64_t ix1 = ix0 + 1;
-                        int64_t iy1 = iy0 + 1;
-
-                        scalar_t dx = ix - ix0;
-                        scalar_t dy = iy - iy0;
-
-                        auto get_val = [&](int64_t c, int64_t h, int64_t w) -> scalar_t {
-                            if (padding_mode == "zeros") {
-                                if (h < 0 || h >= in_H || w < 0 || w >= in_W) return 0;
-                            } else if (padding_mode == "border") {
-                                h = std::max(int64_t(0), std::min(h, in_H - 1));
-                                w = std::max(int64_t(0), std::min(w, in_W - 1));
-                            }
-                            return in_data[n * C * in_H * in_W + c * in_H * in_W + h * in_W + w];
-                        };
-
-                        for (int64_t c = 0; c < C; ++c) {
-                            scalar_t val = (1 - dy) * (1 - dx) * get_val(c, iy0, ix0) +
-                                           (1 - dy) * dx       * get_val(c, iy0, ix1) +
-                                           dy       * (1 - dx) * get_val(c, iy1, ix0) +
-                                           dy       * dx       * get_val(c, iy1, ix1);
-                            out_data[n * C * out_H * out_W + c * out_H * out_W + oh * out_W + ow] = val;
-                        }
-                    } else { // nearest
-                        int64_t nix = static_cast<int64_t>(std::round(ix));
-                        int64_t niy = static_cast<int64_t>(std::round(iy));
-                        for (int64_t c = 0; c < C; ++c) {
-                            scalar_t val = 0;
-                            if (niy >= 0 && niy < in_H && nix >= 0 && nix < in_W) {
-                                val = in_data[n * C * in_H * in_W + c * in_H * in_W + niy * in_W + nix];
-                            }
-                            out_data[n * C * out_H * out_W + c * out_H * out_W + oh * out_W + ow] = val;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    return output;
+    Tensor output = at::zeros({x.size(0), x.size(1), g.size(1), g.size(2)},
+                              at::TensorOptions().dtype(x.dtype()));
+    fn->run(&output, nullptr, nullptr, nullptr);
+    if (torch::autograd::compute_requires_grad(x) || torch::autograd::compute_requires_grad(g)) {
+        fn->add_input_metadata(x);
+        fn->add_input_metadata(g);
+        torch::autograd::set_grad_fn(output, fn);
+        output.set_requires_grad(true);
+    }
+    return nn::detail::to_device_autograd(output, input.device());
 }
 
 // ============================================================================
@@ -1523,48 +988,35 @@ inline Tensor grid_sample(const Tensor& input, const Tensor& grid,
 // ============================================================================
 
 inline Tensor affine_grid(const Tensor& theta, const std::vector<int64_t>& size, bool align_corners = false) {
+    namespace ag = torch::autograd;
     PT_CHECK_MSG(theta.dim() == 3 && theta.size(1) == 2 && theta.size(2) == 3,
         "affine_grid: theta must be Nx2x3");
     PT_CHECK_MSG(size.size() == 4, "affine_grid: size must be (N,C,H,W)");
-
-    int64_t N = size[0];
-    int64_t H = size[2];
-    int64_t W = size[3];
-
+    const int64_t N = size[0], H = size[2], W = size[3];
     PT_CHECK_MSG(theta.size(0) == N, "affine_grid: theta batch must match size[0]");
+    PT_CHECK_MSG(H > 0 && W > 0, "affine_grid: H and W must be positive");
 
-    // Create base grid with normalized coordinates [-1, 1]
-    Tensor grid = at::empty({N, H, W, 2}, at::TensorOptions().dtype(theta.dtype()));
-    Tensor th = theta.contiguous();
-
-    PT_DISPATCH_FLOATING_TYPES(theta.dtype(), "affine_grid", [&] {
-        const scalar_t* t_data = th.data_ptr<scalar_t>();
-        scalar_t* g_data = grid.mutable_data_ptr<scalar_t>();
-
-        for (int64_t n = 0; n < N; ++n) {
-            const scalar_t* t = t_data + n * 6; // 2x3 matrix
-            for (int64_t h = 0; h < H; ++h) {
-                for (int64_t w = 0; w < W; ++w) {
-                    scalar_t y, x;
-                    if (align_corners) {
-                        y = (H > 1) ? (2.0 * h / (H - 1) - 1.0) : 0;
-                        x = (W > 1) ? (2.0 * w / (W - 1) - 1.0) : 0;
-                    } else {
-                        y = (2.0 * (h + 0.5) / H - 1.0);
-                        x = (2.0 * (w + 0.5) / W - 1.0);
+    return on_host(theta, [&](const Tensor& th) {
+        // grid = base [N, H*W, 3] @ theta^T [N, 3, 2]; base rows are (x, y, 1)
+        Tensor base = at::empty({N, H * W, 3}, at::TensorOptions().dtype(th.dtype()));
+        PT_DISPATCH_FLOATING_TYPES(th.dtype(), "affine_grid", [&] {
+            scalar_t* b = base.mutable_data_ptr<scalar_t>();
+            auto coord = [&](int64_t i, int64_t n) -> scalar_t {
+                if (align_corners) return n > 1 ? static_cast<scalar_t>(2.0 * i / (n - 1) - 1.0) : scalar_t(0);
+                return static_cast<scalar_t>((2.0 * i + 1.0) / n - 1.0);
+            };
+            for (int64_t n = 0; n < N; ++n)
+                for (int64_t h = 0; h < H; ++h)
+                    for (int64_t w = 0; w < W; ++w) {
+                        *b++ = coord(w, W);
+                        *b++ = coord(h, H);
+                        *b++ = scalar_t(1);
                     }
-                    // [x', y'] = theta @ [x, y, 1]^T
-                    scalar_t gx = t[0] * x + t[1] * y + t[2];
-                    scalar_t gy = t[3] * x + t[4] * y + t[5];
-                    int64_t idx = n * H * W * 2 + h * W * 2 + w * 2;
-                    g_data[idx + 0] = gx;
-                    g_data[idx + 1] = gy;
-                }
-            }
-        }
+        });
+        Tensor tt = ag::transpose_autograd(th, 1, 2);
+        tt = ag::reshape_autograd(tt, tt.sizes().vec());
+        return ag::reshape_autograd(ag::bmm_autograd(base, tt), {N, H, W, 2});
     });
-
-    return grid;
 }
 
 // ============================================================================
@@ -1582,8 +1034,19 @@ inline at::Tensor scaled_dot_product_attention(
     bool is_causal = false,
     float scale = -1.0f)
 {
-    return at::scaled_dot_product_attention(
-        query, key, value, attn_mask, dropout_p, is_causal, scale);
+    namespace ag = torch::autograd;
+    const bool grad = ag::compute_requires_grad(query) || ag::compute_requires_grad(key) ||
+                      ag::compute_requires_grad(value);
+    if (!grad) {
+        return at::scaled_dot_product_attention(query, key, value, attn_mask, dropout_p, is_causal, scale);
+    }
+    // The differentiable path runs on the host (graph-preserving device copies).
+    const c10::Device host(c10::DeviceType::CPU);
+    Tensor y = ag::scaled_dot_product_attention_autograd(
+        nn::detail::to_device_autograd(query, host), nn::detail::to_device_autograd(key, host),
+        nn::detail::to_device_autograd(value, host), nn::detail::copy_to_device(attn_mask, host),
+        dropout_p, is_causal, scale);
+    return nn::detail::to_device_autograd(y, query.device());
 }
 
 } // namespace functional

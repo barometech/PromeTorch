@@ -6,6 +6,7 @@
 #include "torch/csrc/autograd/functions/MathBackward.h"
 #include "torch/nn/modules/autograd_helpers.h"
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 
 namespace torch {
@@ -61,6 +62,80 @@ struct EmbeddingBagBackward : public torch::autograd::Node {
 
 namespace torch {
 namespace nn {
+
+namespace detail {
+
+// Rows of `weight` selected by `input` (PyTorch semantics): output input.shape + [D].
+// The gradient of `weight` goes through the graph (leaf or not).
+inline Tensor embedding_lookup(const Tensor& input, const Tensor& weight, int64_t padding_idx,
+                               double max_norm, double norm_type) {
+    PT_CHECK_MSG(weight.dim() == 2, "embedding: 'weight' must be 2-D");
+    PT_CHECK_MSG(weight.dtype() == c10::ScalarType::Float, "embedding: float32 weight expected");
+    const int64_t V = weight.size(0), D = weight.size(1);
+    const c10::Device host(c10::DeviceType::CPU);
+
+    // Indices: int64 (PyTorch convention), int32, or the framework's legacy float32
+    // encoding (index_tensor_cpu); checked before anything is written.
+    Tensor idx_t = index_tensor_cpu(input);
+    const int64_t n = idx_t.numel();
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t idx = index_at(idx_t, i);
+        if (idx < 0 || idx >= V) {
+            throw std::out_of_range("index out of range: got " + std::to_string(idx) +
+                                    " but num_embeddings is " + std::to_string(V));
+        }
+    }
+
+    Tensor wh = copy_to_device(weight, host);
+    if (!wh.is_contiguous()) {
+        PT_CHECK_MSG(max_norm <= 0, "embedding: max_norm requires a contiguous weight");
+        wh = wh.contiguous();
+    }
+    if (max_norm > 0) {
+        // PyTorch renormalises the looked-up rows of the weight itself, in place
+        // (the module used to scale only its output). A CUDA weight keeps its values:
+        // the host copy is renormalised, the output is the same.
+        float* wd = wh.mutable_data_ptr<float>();
+        std::vector<char> seen(static_cast<size_t>(V), 0);
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t idx = index_at(idx_t, i);
+            if (seen[static_cast<size_t>(idx)]) continue;
+            seen[static_cast<size_t>(idx)] = 1;
+            float* row = wd + idx * D;
+            double norm = 0.0;
+            for (int64_t j = 0; j < D; ++j) {
+                const double v = std::fabs(static_cast<double>(row[j]));
+                norm += norm_type == 2.0 ? v * v : std::pow(v, norm_type);
+            }
+            norm = std::pow(norm, 1.0 / norm_type);
+            if (norm > max_norm) {
+                const float s = static_cast<float>(max_norm / (norm + 1e-7));
+                for (int64_t j = 0; j < D; ++j) row[j] *= s;
+            }
+        }
+    }
+
+    std::vector<int64_t> out_sizes = input.sizes().vec();
+    out_sizes.push_back(D);
+    Tensor output = at::empty(out_sizes);
+    const float* wd = wh.data_ptr<float>();
+    float* od = output.mutable_data_ptr<float>();
+    for (int64_t i = 0; i < n; ++i) {
+        std::memcpy(od + i * D, wd + index_at(idx_t, i) * D, static_cast<size_t>(D) * sizeof(float));
+    }
+    output = copy_to_device(output, weight.device());
+
+    if (torch::autograd::compute_requires_grad(weight)) {
+        auto fn = std::make_shared<torch::autograd::EmbeddingBackward>(
+            to_index_float(input), V, D, padding_idx, padding_idx >= 0, weight.device());
+        fn->add_input_metadata(weight);
+        torch::autograd::set_grad_fn(output, fn);
+        output.set_requires_grad(true);
+    }
+    return output;
+}
+
+} // namespace detail
 
 // ============================================================================
 // Embedding - A simple lookup table that stores embeddings of a fixed dictionary
@@ -171,113 +246,11 @@ public:
         return embedding;
     }
 
+    // Input (*) of indices -> output (*, embedding_dim)
     Tensor forward(const Tensor& input) override {
-        // Input contains indices, output is embeddings
-        // Input shape: (*)
-        // Output shape: (*, embedding_dim)
-
-        Parameter* weight_param = get_parameter("weight");
-        const Tensor& weight = weight_param->data();
-
-        // Get input dimensions
-        std::vector<int64_t> input_sizes = input.sizes().vec();
-        int64_t num_indices = input.numel();
-
-        // Create output shape: input_shape + [embedding_dim]
-        std::vector<int64_t> output_sizes = input_sizes;
-        output_sizes.push_back(embedding_dim_);
-
-        // Check if we need to handle CUDA tensors
-        bool is_cuda = weight.is_cuda() || input.is_cuda();
-
-        // Move to CPU for lookup if needed (until CUDA embedding kernel)
-        Tensor input_cpu = input;
-        Tensor weight_cpu = weight;
-#ifdef PT_USE_CUDA
-        if (input.is_cuda()) {
-            input_cpu = at::to_cpu(input);
-        }
-        if (weight.is_cuda()) {
-            weight_cpu = at::to_cpu(weight);
-        }
-#endif
-
-        Tensor output = at::empty(output_sizes);
-
-        // Indices: int64 (PyTorch convention), int32, or the framework's legacy
-        // float32 encoding. Before audit A04 Long indices were reinterpreted as
-        // float bits (data_ptr<float> has no dtype check) -> wrong rows.
-        Tensor idx_t = detail::index_tensor_cpu(input_cpu);
-        Tensor wcont = weight_cpu.is_contiguous() ? weight_cpu : weight_cpu.contiguous();
-        const float* weight_data = wcont.data_ptr<float>();
-        float* output_data = output.mutable_data_ptr<float>();
-
-        // Look up embeddings (no OpenMP — throw inside parallel is illegal on LCC)
-        for (int64_t i = 0; i < num_indices; ++i) {
-            int64_t idx = detail::index_at(idx_t, i);
-
-            if (idx < 0 || idx >= num_embeddings_) {
-                throw std::out_of_range(
-                    "index out of range: got " + std::to_string(idx) +
-                    " but num_embeddings is " + std::to_string(num_embeddings_)
-                );
-            }
-
-            // Handle max_norm if specified
-            if (has_max_norm_) {
-                // Compute norm of the embedding
-                double norm = 0.0;
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    double val = weight_data[idx * embedding_dim_ + j];
-                    if (norm_type_ == 2.0) {
-                        norm += val * val;
-                    } else {
-                        norm += std::pow(std::abs(val), norm_type_);
-                    }
-                }
-                norm = std::pow(norm, 1.0 / norm_type_);
-
-                // Scale if exceeds max_norm
-                double scale = (norm > max_norm_) ? (max_norm_ / norm) : 1.0;
-
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    output_data[i * embedding_dim_ + j] =
-                        static_cast<float>(weight_data[idx * embedding_dim_ + j] * scale);
-                }
-            } else {
-                // Simple copy
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    output_data[i * embedding_dim_ + j] = weight_data[idx * embedding_dim_ + j];
-                }
-            }
-        }
-
-        // Move output to GPU if weight is on GPU
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            output = at::to_cuda(output);
-        }
-#endif
-
-        // Set up autograd if weight requires gradients (and grad mode is on: the
-        // graph used to be built even under NoGradGuard)
-        if (torch::autograd::GradMode::is_enabled() && weight_param->requires_grad()) {
-            auto backward_fn = std::make_shared<torch::autograd::EmbeddingBackward>(
-                detail::to_index_float(input),  // indices for backward (float, exact < 2^24)
-                weight_param->data(),  // Reference to weight for gradient accumulation
-                num_embeddings_,
-                embedding_dim_,
-                padding_idx_,
-                has_padding_idx_
-            );
-            auto* meta = torch::autograd::ensure_autograd_meta_impl(output);
-            meta->grad_fn = backward_fn;
-            meta->output_nr_ = 0;
-            meta->is_leaf_ = false;
-            meta->requires_grad_ = true;
-        }
-
-        return output;
+        return detail::embedding_lookup(input, get_parameter("weight")->data(),
+                                        has_padding_idx_ ? padding_idx_ : -1,
+                                        has_max_norm_ ? max_norm_ : -1.0, norm_type_);
     }
 
     std::string name() const override { return "Embedding"; }
@@ -538,9 +511,9 @@ inline Tensor one_hot(const Tensor& indices, int64_t num_classes = -1) {
 
     for (int64_t i = 0; i < num_indices; ++i) {
         int64_t k = detail::index_at(idx, i);
-        if (k >= 0 && k < num_classes) {
-            output_data[i * num_classes + k] = 1.0f;
-        }
+        PT_CHECK_MSG(k >= 0 && k < num_classes,
+                     "one_hot: class values must be non-negative and smaller than num_classes");
+        output_data[i * num_classes + k] = 1.0f;
     }
 
     return output;

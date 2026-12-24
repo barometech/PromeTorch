@@ -155,7 +155,7 @@ template <typename StepFn>
 inline std::pair<Tensor, std::vector<std::vector<Tensor>>> run_recurrence(
         const Tensor& x, std::vector<std::vector<Tensor>> init,
         int64_t num_layers, int64_t num_dirs, double dropout, bool training,
-        std::mt19937& gen, StepFn step) {
+        StepFn step) {
     namespace ag = torch::autograd;
     Tensor layer_input = x;
     std::vector<std::vector<Tensor>> final_states(static_cast<size_t>(num_layers * num_dirs));
@@ -188,7 +188,10 @@ inline std::pair<Tensor, std::vector<std::vector<Tensor>>> run_recurrence(
         // Dropout on the outputs of every layer except the last (PyTorch semantics;
         // the option used to be stored and ignored).
         if (training && dropout > 0.0 && layer + 1 < num_layers) {
-            layer_input = dropout_autograd(layer_input, dropout, gen);
+            // default generator: reproducible with at::manual_seed
+            auto& gen = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(gen.mutex());
+            layer_input = dropout_autograd(layer_input, dropout, gen.engine());
         }
     }
     return {layer_input, final_states};
@@ -572,7 +575,7 @@ public:
         std::vector<Tensor> hx_cells = detail::unbind_autograd(hx, 0);
         std::vector<std::vector<Tensor>> init;
         for (auto& h : hx_cells) init.push_back({h});
-        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(), gen_,
+        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(),
             [&](int64_t idx, const Tensor& xt, const std::vector<Tensor>& st) {
                 auto cell = std::dynamic_pointer_cast<RNNCellImpl>(cells_[idx]);
                 return std::vector<Tensor>{cell->forward(xt, st[0])};
@@ -596,7 +599,6 @@ private:
     bool batch_first_, bidirectional_;
     double dropout_;
     std::vector<ModulePtr> cells_;
-    std::mt19937 gen_{std::random_device{}()};
 };
 
 // ============================================================================
@@ -754,7 +756,7 @@ public:
         std::vector<Tensor> c_cells = detail::unbind_autograd(cx, 0);
         std::vector<std::vector<Tensor>> init;
         for (size_t i = 0; i < h_cells.size(); ++i) init.push_back({h_cells[i], c_cells[i]});
-        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(), gen_,
+        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(),
             [&](int64_t idx, const Tensor& xt, const std::vector<Tensor>& st) {
                 auto cell = std::dynamic_pointer_cast<LSTMCellImpl>(cells_[idx]);
                 auto hc = cell->forward_lstm(xt, st[0], st[1]);
@@ -780,7 +782,6 @@ private:
     bool batch_first_, bidirectional_;
     double dropout_;
     std::vector<ModulePtr> cells_;
-    std::mt19937 gen_{std::random_device{}()};
 };
 
 // ============================================================================
@@ -866,7 +867,7 @@ public:
         std::vector<Tensor> hx_cells = detail::unbind_autograd(hx, 0);
         std::vector<std::vector<Tensor>> init;
         for (auto& h : hx_cells) init.push_back({h});
-        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(), gen_,
+        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(),
             [&](int64_t idx, const Tensor& xt, const std::vector<Tensor>& st) {
                 auto cell = std::dynamic_pointer_cast<GRUCellImpl>(cells_[idx]);
                 return std::vector<Tensor>{cell->forward(xt, st[0])};
@@ -890,7 +891,6 @@ private:
     bool batch_first_, bidirectional_;
     double dropout_;
     std::vector<ModulePtr> cells_;
-    std::mt19937 gen_{std::random_device{}()};
 };
 
 } // namespace nn
