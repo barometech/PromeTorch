@@ -2,6 +2,7 @@
 
 #include "torch/nn/module.h"
 #include "torch/nn/modules/linear.h"
+#include "torch/nn/modules/autograd_helpers.h"
 #include "torch/csrc/autograd/autograd.h"
 #include "torch/csrc/autograd/grad_mode.h"
 #include "aten/src/ATen/native/cpu/PromeBLAS.h"
@@ -9,6 +10,7 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <vector>
 
 // Этот include обязан оставаться под старым условием: именно CuDNNRNN.h
@@ -127,6 +129,81 @@ inline Tensor _pack_cudnn_rnn_params(
 } // namespace detail
 #endif // PT_USE_CUDA && PT_USE_CUDNN
 
+namespace detail {
+
+// [N, T, F] (batch_first) or [T, N, F] -> contiguous time-major [T, N, F], graph kept.
+inline Tensor rnn_time_major(const Tensor& input, bool batch_first) {
+    PT_CHECK_MSG(input.dim() == 3, "RNN: expected a 3D input");
+    if (!batch_first) return input;
+    Tensor t = torch::autograd::transpose_autograd(input, 0, 1);
+    return torch::autograd::reshape_autograd(t, t.sizes().vec());
+}
+
+inline Tensor rnn_batch_major(const Tensor& out, bool batch_first) {
+    if (!batch_first) return out;
+    Tensor t = torch::autograd::transpose_autograd(out, 0, 1);
+    return torch::autograd::reshape_autograd(t, t.sizes().vec());
+}
+
+// Multi-layer, optionally bidirectional recurrence built from autograd ops.
+// init[idx] is the initial state (h) or (h, c) of cell idx = layer*dirs + dir;
+// step(idx, x_t, state) returns the new state; state[0] is the emitted h.
+// Returns (top-layer output [T, N, dirs*H], final states per cell).
+// (Before audit A04 the sequence was split/stacked with at::native::select /
+//  Tensor::unsqueeze / at::native::cat — no graph: output and h_n were detached.)
+template <typename StepFn>
+inline std::pair<Tensor, std::vector<std::vector<Tensor>>> run_recurrence(
+        const Tensor& x, std::vector<std::vector<Tensor>> init,
+        int64_t num_layers, int64_t num_dirs, double dropout, bool training,
+        std::mt19937& gen, StepFn step) {
+    namespace ag = torch::autograd;
+    Tensor layer_input = x;
+    std::vector<std::vector<Tensor>> final_states(static_cast<size_t>(num_layers * num_dirs));
+    for (int64_t layer = 0; layer < num_layers; ++layer) {
+        std::vector<Tensor> steps = unbind_autograd(layer_input, 0);
+        const int64_t T = static_cast<int64_t>(steps.size());
+        PT_CHECK_MSG(T > 0, "RNN: empty sequence");
+        std::vector<Tensor> outs_f(T), outs_b(T);
+        for (int64_t dir = 0; dir < num_dirs; ++dir) {
+            const int64_t idx = layer * num_dirs + dir;
+            std::vector<Tensor> state = init[static_cast<size_t>(idx)];
+            if (dir == 0) {
+                for (int64_t t = 0; t < T; ++t) {
+                    state = step(idx, steps[t], state);
+                    outs_f[t] = ag::unsqueeze_autograd(state[0], 0);
+                }
+            } else {
+                for (int64_t t = T - 1; t >= 0; --t) {
+                    state = step(idx, steps[t], state);
+                    outs_b[t] = ag::unsqueeze_autograd(state[0], 0);
+                }
+            }
+            final_states[static_cast<size_t>(idx)] = state;
+        }
+        std::vector<Tensor> per_t(T);
+        for (int64_t t = 0; t < T; ++t) {
+            per_t[t] = num_dirs == 2 ? ag::cat_autograd({outs_f[t], outs_b[t]}, 2) : outs_f[t];
+        }
+        layer_input = ag::cat_autograd(per_t, 0);
+        // Dropout on the outputs of every layer except the last (PyTorch semantics;
+        // the option used to be stored and ignored).
+        if (training && dropout > 0.0 && layer + 1 < num_layers) {
+            layer_input = dropout_autograd(layer_input, dropout, gen);
+        }
+    }
+    return {layer_input, final_states};
+}
+
+// Stack component k of the final states into [num_layers*dirs, N, H].
+inline Tensor rnn_stack_states(const std::vector<std::vector<Tensor>>& st, size_t k) {
+    std::vector<Tensor> v;
+    v.reserve(st.size());
+    for (const auto& s : st) v.push_back(torch::autograd::unsqueeze_autograd(s[k], 0));
+    return torch::autograd::cat_autograd(v, 0);
+}
+
+} // namespace detail
+
 // ============================================================================
 // RNNCellImpl — h' = tanh(W_ih @ x + b_ih + W_hh @ h + b_hh)
 // ============================================================================
@@ -188,9 +265,14 @@ public:
         // Fast path: no autograd needed (inference / NoGradGuard)
         // Direct sgemm_nt + fused AVX2 gate activations
         // ================================================================
+        // Parameters count too: with data inputs and a zero initial state (the
+        // usual training setup) the fast path used to be taken and the cell
+        // weights never received gradients (audit A04).
         bool need_grad = torch::autograd::GradMode::is_enabled() &&
-                         (input.requires_grad() || hx.requires_grad() || cx.requires_grad());
-        if (!need_grad && input.dtype() == c10::ScalarType::Float) {
+                         (input.requires_grad() || hx.requires_grad() || cx.requires_grad() ||
+                          params_require_grad());
+        if (!need_grad && input.dtype() == c10::ScalarType::Float &&
+            input.is_cpu() && ih_->get_parameter("weight")->data().is_cpu()) {
             return forward_lstm_fast(input, hx, cx);
         }
 
@@ -220,6 +302,13 @@ public:
     }
 
 private:
+    bool params_require_grad() {
+        for (auto* p : parameters()) {
+            if (p && p->defined() && p->data().requires_grad()) return true;
+        }
+        return false;
+    }
+
     // Fast LSTM cell: direct GEMM + fused AVX2 gate activations
     std::pair<Tensor, Tensor> forward_lstm_fast(const Tensor& input, const Tensor& hx, const Tensor& cx) {
         int64_t H = hidden_size_;
@@ -425,10 +514,9 @@ public:
     std::pair<Tensor, Tensor> forward_rnn(const Tensor& input, const Tensor& h0 = Tensor()) {
         int64_t num_directions = bidirectional_ ? 2 : 1;
 
-        // Handle batch_first
-        Tensor x = batch_first_ ? input.transpose(0, 1).contiguous() : input;
+        // Handle batch_first (graph-preserving: the gradient reaches `input`)
+        Tensor x = detail::rnn_time_major(input, batch_first_);
         // x: [seq_len, batch, features]
-        int64_t seq_len = x.size(0);
         int64_t batch = x.size(1);
 
         // Initialize hidden states
@@ -438,6 +526,8 @@ public:
         } else {
             hx = at::zeros({num_layers_ * num_directions, batch, hidden_size_});
         }
+        PT_CHECK_MSG(hx.dim() == 3 && hx.size(0) == num_layers_ * num_directions,
+                     "RNN: h0 must be [num_layers*num_directions, batch, hidden_size]");
 
 #if defined(PT_USE_CUDA) && defined(PT_USE_CUDNN) && !defined(PT_CUDNN_RNN_UNAVAILABLE)
         if (x.is_cuda() && !torch::autograd::GradMode::is_enabled()
@@ -479,54 +569,16 @@ public:
         }
 #endif
 
-        // Collect final hidden states
-        std::vector<Tensor> h_n_list;
-
-        // Current input for each layer
-        Tensor layer_input = x;
-
-        for (int64_t layer = 0; layer < num_layers_; ++layer) {
-            std::vector<Tensor> layer_outputs;
-
-            // Forward direction
-            int64_t cell_idx = layer * num_directions;
-            auto& fwd_cell = cells_[cell_idx];
-            Tensor h_fwd = at::native::select(hx, 0, layer * num_directions);
-
-            for (int64_t t = 0; t < seq_len; ++t) {
-                Tensor xt = at::native::select(layer_input, 0, t);
-                h_fwd = std::dynamic_pointer_cast<RNNCellImpl>(fwd_cell)->forward(xt, h_fwd);
-                layer_outputs.push_back(h_fwd.unsqueeze(0));
-            }
-            h_n_list.push_back(h_fwd.unsqueeze(0));
-
-            if (bidirectional_) {
-                // Backward direction
-                auto& bwd_cell = cells_[cell_idx + 1];
-                Tensor h_bwd = at::native::select(hx, 0, layer * num_directions + 1);
-                std::vector<Tensor> bwd_outputs(seq_len);
-
-                for (int64_t t = seq_len - 1; t >= 0; --t) {
-                    Tensor xt = at::native::select(layer_input, 0, t);
-                    h_bwd = std::dynamic_pointer_cast<RNNCellImpl>(bwd_cell)->forward(xt, h_bwd);
-                    bwd_outputs[t] = h_bwd.unsqueeze(0);
-                }
-                h_n_list.push_back(h_bwd.unsqueeze(0));
-
-                // Concatenate forward and backward outputs
-                for (int64_t t = 0; t < seq_len; ++t) {
-                    layer_outputs[t] = at::native::cat({layer_outputs[t], bwd_outputs[t]}, 2);
-                }
-            }
-
-            // Stack outputs: [seq_len, batch, hidden * num_directions]
-            layer_input = at::native::cat(layer_outputs, 0);
-        }
-
-        // Stack h_n: [num_layers * num_directions, batch, hidden]
-        Tensor h_n = at::native::cat(h_n_list, 0);
-
-        Tensor output = batch_first_ ? layer_input.transpose(0, 1).contiguous() : layer_input;
+        std::vector<Tensor> hx_cells = detail::unbind_autograd(hx, 0);
+        std::vector<std::vector<Tensor>> init;
+        for (auto& h : hx_cells) init.push_back({h});
+        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(), gen_,
+            [&](int64_t idx, const Tensor& xt, const std::vector<Tensor>& st) {
+                auto cell = std::dynamic_pointer_cast<RNNCellImpl>(cells_[idx]);
+                return std::vector<Tensor>{cell->forward(xt, st[0])};
+            });
+        Tensor h_n = detail::rnn_stack_states(res.second, 0);
+        Tensor output = detail::rnn_batch_major(res.first, batch_first_);
         return {output, h_n};
     }
 
@@ -544,6 +596,7 @@ private:
     bool batch_first_, bidirectional_;
     double dropout_;
     std::vector<ModulePtr> cells_;
+    std::mt19937 gen_{std::random_device{}()};
 };
 
 // ============================================================================
@@ -589,12 +642,15 @@ public:
                             const Tensor& c0 = Tensor()) {
         int64_t num_directions = bidirectional_ ? 2 : 1;
 
-        Tensor x = batch_first_ ? input.transpose(0, 1).contiguous() : input;
+        Tensor x = detail::rnn_time_major(input, batch_first_);
         int64_t seq_len = x.size(0);
         int64_t batch = x.size(1);
 
         Tensor hx = h0.defined() ? h0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_});
         Tensor cx = c0.defined() ? c0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_});
+        PT_CHECK_MSG(hx.dim() == 3 && hx.size(0) == num_layers_ * num_directions &&
+                     cx.dim() == 3 && cx.size(0) == num_layers_ * num_directions,
+                     "LSTM: h0/c0 must be [num_layers*num_directions, batch, hidden_size]");
 
 #if defined(PT_USE_CUDA) && defined(PT_USE_CUDNN) && !defined(PT_CUDNN_RNN_UNAVAILABLE)
         // ================================================================
@@ -646,7 +702,7 @@ public:
         // Fast path: non-bidirectional, no autograd — pre-allocate output
         // ================================================================
         bool need_grad = torch::autograd::GradMode::is_enabled();
-        if (!bidirectional_ && !need_grad && x.dtype() == c10::ScalarType::Float) {
+        if (!bidirectional_ && !need_grad && x.dtype() == c10::ScalarType::Float && x.is_cpu()) {
             int64_t out_size = hidden_size_;
             // Pre-allocate output: [seq_len, batch, hidden_size]
             Tensor output = at::empty({seq_len, batch, out_size});
@@ -658,9 +714,12 @@ public:
 
             auto fwd_cell = std::dynamic_pointer_cast<LSTMCellImpl>(cells_[0]);
             Tensor layer_input_t = x;
+            std::vector<Tensor> h_last, c_last;   // final state of EVERY layer
 
             for (int64_t layer = 0; layer < num_layers_; ++layer) {
                 if (layer > 0) {
+                    h_last.push_back(h_fwd.unsqueeze(0));
+                    c_last.push_back(c_fwd.unsqueeze(0));
                     fwd_cell = std::dynamic_pointer_cast<LSTMCellImpl>(cells_[layer]);
                     h_fwd = at::native::select(hx, 0, layer).contiguous();
                     c_fwd = at::native::select(cx, 0, layer).contiguous();
@@ -678,8 +737,10 @@ public:
                 }
             }
 
-            Tensor h_n = h_fwd.unsqueeze(0);
-            Tensor c_n = c_fwd.unsqueeze(0);
+            h_last.push_back(h_fwd.unsqueeze(0));
+            c_last.push_back(c_fwd.unsqueeze(0));
+            Tensor h_n = at::native::cat(h_last, 0);
+            Tensor c_n = at::native::cat(c_last, 0);
             if (batch_first_) {
                 output = output.transpose(0, 1).contiguous();
             }
@@ -689,56 +750,19 @@ public:
         // ================================================================
         // General path: supports bidirectional, autograd
         // ================================================================
-        std::vector<Tensor> h_n_list, c_n_list;
-        Tensor layer_input = x;
-
-        for (int64_t layer = 0; layer < num_layers_; ++layer) {
-            std::vector<Tensor> layer_outputs;
-            int64_t cell_idx = layer * num_directions;
-
-            // Forward direction
-            auto fwd_cell = std::dynamic_pointer_cast<LSTMCellImpl>(cells_[cell_idx]);
-            Tensor h_fwd = at::native::select(hx, 0, layer * num_directions);
-            Tensor c_fwd = at::native::select(cx, 0, layer * num_directions);
-
-            for (int64_t t = 0; t < seq_len; ++t) {
-                Tensor xt = at::native::select(layer_input, 0, t);
-                auto [h_new, c_new] = fwd_cell->forward_lstm(xt, h_fwd, c_fwd);
-                h_fwd = h_new;
-                c_fwd = c_new;
-                layer_outputs.push_back(h_fwd.unsqueeze(0));
-            }
-            h_n_list.push_back(h_fwd.unsqueeze(0));
-            c_n_list.push_back(c_fwd.unsqueeze(0));
-
-            if (bidirectional_) {
-                auto bwd_cell = std::dynamic_pointer_cast<LSTMCellImpl>(cells_[cell_idx + 1]);
-                Tensor h_bwd = at::native::select(hx, 0, layer * num_directions + 1);
-                Tensor c_bwd = at::native::select(cx, 0, layer * num_directions + 1);
-                std::vector<Tensor> bwd_outputs(seq_len);
-
-                for (int64_t t = seq_len - 1; t >= 0; --t) {
-                    Tensor xt = at::native::select(layer_input, 0, t);
-                    auto [h_new, c_new] = bwd_cell->forward_lstm(xt, h_bwd, c_bwd);
-                    h_bwd = h_new;
-                    c_bwd = c_new;
-                    bwd_outputs[t] = h_bwd.unsqueeze(0);
-                }
-                h_n_list.push_back(h_bwd.unsqueeze(0));
-                c_n_list.push_back(c_bwd.unsqueeze(0));
-
-                for (int64_t t = 0; t < seq_len; ++t) {
-                    layer_outputs[t] = at::native::cat({layer_outputs[t], bwd_outputs[t]}, 2);
-                }
-            }
-
-            layer_input = at::native::cat(layer_outputs, 0);
-        }
-
-        Tensor h_n = at::native::cat(h_n_list, 0);
-        Tensor c_n = at::native::cat(c_n_list, 0);
-        Tensor output = batch_first_ ? layer_input.transpose(0, 1).contiguous() : layer_input;
-
+        std::vector<Tensor> h_cells = detail::unbind_autograd(hx, 0);
+        std::vector<Tensor> c_cells = detail::unbind_autograd(cx, 0);
+        std::vector<std::vector<Tensor>> init;
+        for (size_t i = 0; i < h_cells.size(); ++i) init.push_back({h_cells[i], c_cells[i]});
+        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(), gen_,
+            [&](int64_t idx, const Tensor& xt, const std::vector<Tensor>& st) {
+                auto cell = std::dynamic_pointer_cast<LSTMCellImpl>(cells_[idx]);
+                auto hc = cell->forward_lstm(xt, st[0], st[1]);
+                return std::vector<Tensor>{hc.first, hc.second};
+            });
+        Tensor h_n = detail::rnn_stack_states(res.second, 0);
+        Tensor c_n = detail::rnn_stack_states(res.second, 1);
+        Tensor output = detail::rnn_batch_major(res.first, batch_first_);
         return {output, h_n, c_n};
     }
 
@@ -756,6 +780,7 @@ private:
     bool batch_first_, bidirectional_;
     double dropout_;
     std::vector<ModulePtr> cells_;
+    std::mt19937 gen_{std::random_device{}()};
 };
 
 // ============================================================================
@@ -791,11 +816,12 @@ public:
     std::pair<Tensor, Tensor> forward_gru(const Tensor& input, const Tensor& h0 = Tensor()) {
         int64_t num_directions = bidirectional_ ? 2 : 1;
 
-        Tensor x = batch_first_ ? input.transpose(0, 1).contiguous() : input;
-        int64_t seq_len = x.size(0);
+        Tensor x = detail::rnn_time_major(input, batch_first_);
         int64_t batch = x.size(1);
 
         Tensor hx = h0.defined() ? h0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_});
+        PT_CHECK_MSG(hx.dim() == 3 && hx.size(0) == num_layers_ * num_directions,
+                     "GRU: h0 must be [num_layers*num_directions, batch, hidden_size]");
 
 #if defined(PT_USE_CUDA) && defined(PT_USE_CUDNN) && !defined(PT_CUDNN_RNN_UNAVAILABLE)
         if (x.is_cuda() && !torch::autograd::GradMode::is_enabled()
@@ -837,47 +863,16 @@ public:
         }
 #endif
 
-        std::vector<Tensor> h_n_list;
-        Tensor layer_input = x;
-
-        for (int64_t layer = 0; layer < num_layers_; ++layer) {
-            std::vector<Tensor> layer_outputs;
-            int64_t cell_idx = layer * num_directions;
-
-            // Forward direction
-            auto fwd_cell = std::dynamic_pointer_cast<GRUCellImpl>(cells_[cell_idx]);
-            Tensor h_fwd = at::native::select(hx, 0, layer * num_directions);
-
-            for (int64_t t = 0; t < seq_len; ++t) {
-                Tensor xt = at::native::select(layer_input, 0, t);
-                h_fwd = fwd_cell->forward(xt, h_fwd);
-                layer_outputs.push_back(h_fwd.unsqueeze(0));
-            }
-            h_n_list.push_back(h_fwd.unsqueeze(0));
-
-            if (bidirectional_) {
-                auto bwd_cell = std::dynamic_pointer_cast<GRUCellImpl>(cells_[cell_idx + 1]);
-                Tensor h_bwd = at::native::select(hx, 0, layer * num_directions + 1);
-                std::vector<Tensor> bwd_outputs(seq_len);
-
-                for (int64_t t = seq_len - 1; t >= 0; --t) {
-                    Tensor xt = at::native::select(layer_input, 0, t);
-                    h_bwd = bwd_cell->forward(xt, h_bwd);
-                    bwd_outputs[t] = h_bwd.unsqueeze(0);
-                }
-                h_n_list.push_back(h_bwd.unsqueeze(0));
-
-                for (int64_t t = 0; t < seq_len; ++t) {
-                    layer_outputs[t] = at::native::cat({layer_outputs[t], bwd_outputs[t]}, 2);
-                }
-            }
-
-            layer_input = at::native::cat(layer_outputs, 0);
-        }
-
-        Tensor h_n = at::native::cat(h_n_list, 0);
-        Tensor output = batch_first_ ? layer_input.transpose(0, 1).contiguous() : layer_input;
-
+        std::vector<Tensor> hx_cells = detail::unbind_autograd(hx, 0);
+        std::vector<std::vector<Tensor>> init;
+        for (auto& h : hx_cells) init.push_back({h});
+        auto res = detail::run_recurrence(x, init, num_layers_, num_directions, dropout_, is_training(), gen_,
+            [&](int64_t idx, const Tensor& xt, const std::vector<Tensor>& st) {
+                auto cell = std::dynamic_pointer_cast<GRUCellImpl>(cells_[idx]);
+                return std::vector<Tensor>{cell->forward(xt, st[0])};
+            });
+        Tensor h_n = detail::rnn_stack_states(res.second, 0);
+        Tensor output = detail::rnn_batch_major(res.first, batch_first_);
         return {output, h_n};
     }
 
@@ -895,6 +890,7 @@ private:
     bool batch_first_, bidirectional_;
     double dropout_;
     std::vector<ModulePtr> cells_;
+    std::mt19937 gen_{std::random_device{}()};
 };
 
 } // namespace nn

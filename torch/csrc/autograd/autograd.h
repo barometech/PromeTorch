@@ -1303,8 +1303,11 @@ inline Tensor fused_linear_autograd(const Tensor& input, const Tensor& weight,
     // Output is float32, contiguous, CPU — mark trusted for downstream ops
     output.set_trusted(true);
 
-    // Set up autograd graph: single backward node for input, weight, bias
-    if (compute_requires_grad(input, weight)) {
+    // Set up autograd graph: single backward node for input, weight, bias.
+    // bias counts too (frozen weight + trainable bias received no gradient
+    // before audit A04).
+    if (compute_requires_grad(input, weight) ||
+        (has_bias && bias.defined() && compute_requires_grad(bias))) {
         auto grad_fn = NodePool<FusedLinearBackward>::make_shared(
             input_contig, weight, has_bias);
         grad_fn->add_input_metadata(input);
@@ -1361,7 +1364,8 @@ inline Tensor fused_linear_relu_autograd(const Tensor& input, const Tensor& weig
     output.set_trusted(true);
 
     // Set up autograd graph: single backward node
-    if (compute_requires_grad(input, weight)) {
+    if (compute_requires_grad(input, weight) ||
+        (has_bias && bias.defined() && compute_requires_grad(bias))) {
         auto grad_fn = NodePool<FusedLinearReluBackward>::make_shared(
             input_contig, weight, detail::saved_output_alias(output), has_bias);
         grad_fn->add_input_metadata(input);
@@ -1423,7 +1427,8 @@ inline Tensor low_rank_linear_autograd(const Tensor& input, const Tensor& A,
     }
 
     // Set up autograd graph
-    if (compute_requires_grad(input, A) || compute_requires_grad(B)) {
+    if (compute_requires_grad(input, A) || compute_requires_grad(B) ||
+        (has_bias && bias.defined() && compute_requires_grad(bias))) {
         auto grad_fn = NodePool<LowRankLinearBackward>::make_shared(
             input_contig, A, B, temp, has_bias);
         grad_fn->add_input_metadata(input);

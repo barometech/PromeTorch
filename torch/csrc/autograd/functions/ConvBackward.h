@@ -709,18 +709,23 @@ struct AvgPool2dBackward : public Node {
                                                  c * out_H * out_W +
                                                  oh * out_W + ow];
 
-                        // Count valid positions
-                        int64_t count = 0;
-                        for (int64_t kh = 0; kh < kernel_size_[0]; ++kh) {
-                            for (int64_t kw = 0; kw < kernel_size_[1]; ++kw) {
-                                int64_t ih = oh * stride_[0] - padding_[0] + kh;
-                                int64_t iw = ow * stride_[1] - padding_[1] + kw;
-                                if (ih >= 0 && ih < in_height_ && iw >= 0 && iw < in_width_) {
-                                    count++;
-                                }
-                            }
-                        }
-                        int64_t divisor = count_include_pad_ ? pool_size : std::max(count, int64_t(1));
+                        // PyTorch divisor rule (avg_pool2d): the window is clipped
+                        // to the padded input [.., H + pad) for count_include_pad and to
+                        // the input for the exclusive count. Identical to the plain
+                        // kernel size unless the window runs past the padding
+                        // (ceil_mode=true, supported since audit A04).
+                        int64_t hs = oh * stride_[0] - padding_[0];
+                        int64_t ws = ow * stride_[1] - padding_[1];
+                        int64_t he = std::min(hs + kernel_size_[0], in_height_ + padding_[0]);
+                        int64_t we = std::min(ws + kernel_size_[1], in_width_ + padding_[1]);
+                        const int64_t padded_count = (he - hs) * (we - ws);
+                        hs = std::max<int64_t>(hs, 0);
+                        ws = std::max<int64_t>(ws, 0);
+                        he = std::min(he, in_height_);
+                        we = std::min(we, in_width_);
+                        const int64_t count = std::max<int64_t>((he - hs) * (we - ws), 0);
+                        int64_t divisor = count_include_pad_ ? padded_count : std::max(count, int64_t(1));
+                        (void)pool_size;
                         float distributed = grad_val / static_cast<float>(divisor);
 
                         // Distribute gradient
@@ -758,12 +763,18 @@ struct LayerNormBackward : public Node {
     int64_t norm_size_;
     double eps_;
     bool elementwise_affine_;
+    // Shape of weight/bias (= normalized_shape). Gradients are returned with this
+    // shape; before audit A04 they were flat [norm_size] even for a
+    // multi-dimensional normalized_shape (param.grad had the wrong shape).
+    std::vector<int64_t> weight_shape_;
 
     LayerNormBackward(const Tensor& input, const Tensor& weight,
-                      int64_t norm_size, double eps, bool elementwise_affine)
+                      int64_t norm_size, double eps, bool elementwise_affine,
+                      std::vector<int64_t> weight_shape = {})
         : saved_input_(input), saved_weight_(weight)
         , norm_size_(norm_size), eps_(eps)
         , elementwise_affine_(elementwise_affine)
+        , weight_shape_(std::move(weight_shape))
     {}
 
     void release_saved_tensors() override {
@@ -797,8 +808,10 @@ struct LayerNormBackward : public Node {
         float* gw_data = nullptr;
         float* gb_data = nullptr;
         if (elementwise_affine_) {
-            grad_weight = at::zeros({norm_size_});
-            grad_bias = at::zeros({norm_size_});
+            std::vector<int64_t> wshape = weight_shape_.empty()
+                ? std::vector<int64_t>{norm_size_} : weight_shape_;
+            grad_weight = at::zeros(wshape);
+            grad_bias = at::zeros(wshape);
             gw_data = grad_weight.mutable_data_ptr<float>();
             gb_data = grad_bias.mutable_data_ptr<float>();
         }

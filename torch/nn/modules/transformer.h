@@ -51,63 +51,39 @@ public:
         register_module("dropout", dropout_);
     }
 
-    // Input: [seq_len, batch, d_model] or [batch, seq_len, d_model] with batch_first
+    // Input: [seq_len, batch, d_model]
+    // (Before audit A04 the encoding was added with raw loops on input.clone():
+    //  the result carried a copied requires_grad flag but no grad_fn, so nothing
+    //  upstream of the positional encoding — e.g. token embeddings — got gradients.)
     Tensor forward(const Tensor& input) override {
-        int64_t seq_len = input.size(0);  // Assuming not batch_first
-
-        Buffer* pe_buf = get_buffer("pe");
-        Tensor pe = pe_buf->data();
-
-        // Get positional encoding for this sequence length
-        // pe: [max_len, d_model] -> [seq_len, d_model]
-        Tensor pos_enc = pe.slice(0, 0, seq_len);
-
-        // Add to input (broadcasting across batch dimension)
-        Tensor result = input.clone();
-        float* out_data = result.mutable_data_ptr<float>();
-        const float* pe_data = pos_enc.data_ptr<float>();
-
-        int64_t batch_size = input.size(1);
-
-        for (int64_t s = 0; s < seq_len; ++s) {
-            for (int64_t b = 0; b < batch_size; ++b) {
-                for (int64_t d = 0; d < d_model_; ++d) {
-                    int64_t idx = (s * batch_size + b) * d_model_ + d;
-                    out_data[idx] += pe_data[s * d_model_ + d];
-                }
-            }
-        }
-
-        return dropout_->forward(result);
+        PT_CHECK_MSG(input.dim() == 3 && input.size(2) == d_model_,
+                     "PositionalEncoding: expected [seq_len, batch, d_model]");
+        const int64_t seq_len = input.size(0);
+        PT_CHECK_MSG(seq_len <= max_len_, "PositionalEncoding: seq_len exceeds max_len");
+        Tensor pos_enc = encoding(seq_len).reshape({seq_len, 1, d_model_});   // broadcast over batch
+        return dropout_->forward(torch::autograd::add_autograd(input, match_device(pos_enc, input)));
     }
 
-    // Batch-first version
+    // Batch-first version: input [batch, seq_len, d_model]
     Tensor forward_batch_first(const Tensor& input) {
-        // Input: [batch, seq_len, d_model]
-        int64_t batch_size = input.size(0);
-        int64_t seq_len = input.size(1);
-
-        Buffer* pe_buf = get_buffer("pe");
-        Tensor pe = pe_buf->data();
-        Tensor pos_enc = pe.slice(0, 0, seq_len);
-
-        Tensor result = input.clone();
-        float* out_data = result.mutable_data_ptr<float>();
-        const float* pe_data = pos_enc.data_ptr<float>();
-
-        for (int64_t b = 0; b < batch_size; ++b) {
-            for (int64_t s = 0; s < seq_len; ++s) {
-                for (int64_t d = 0; d < d_model_; ++d) {
-                    int64_t idx = (b * seq_len + s) * d_model_ + d;
-                    out_data[idx] += pe_data[s * d_model_ + d];
-                }
-            }
-        }
-
-        return dropout_->forward(result);
+        PT_CHECK_MSG(input.dim() == 3 && input.size(2) == d_model_,
+                     "PositionalEncoding: expected [batch, seq_len, d_model]");
+        const int64_t seq_len = input.size(1);
+        PT_CHECK_MSG(seq_len <= max_len_, "PositionalEncoding: seq_len exceeds max_len");
+        Tensor pos_enc = encoding(seq_len).reshape({1, seq_len, d_model_});
+        return dropout_->forward(torch::autograd::add_autograd(input, match_device(pos_enc, input)));
     }
 
 private:
+    // Contiguous [seq_len, d_model] slice of the (non-trainable) table.
+    Tensor encoding(int64_t seq_len) {
+        Tensor pe = get_buffer("pe")->data();
+        return pe.slice(0, 0, seq_len).contiguous();
+    }
+    static Tensor match_device(const Tensor& t, const Tensor& like) {
+        return detail::copy_to_device(t, like.device());
+    }
+
     int64_t d_model_;
     double dropout_prob_;
     int64_t max_len_;
@@ -137,6 +113,8 @@ public:
         , nhead_(nhead)
         , dim_feedforward_(dim_feedforward)
         , dropout_prob_(dropout)
+        , activation_name_(activation)
+        , layer_norm_eps_(layer_norm_eps)
         , batch_first_(batch_first)
         , norm_first_(norm_first)
     {
@@ -165,6 +143,8 @@ public:
         register_module("dropout2", dropout2_);
 
         // Activation
+        PT_CHECK_MSG(activation == "relu" || activation == "gelu",
+                     "Transformer layer: activation must be 'relu' or 'gelu', got '", activation, "'");
         if (activation == "gelu") {
             activation_ = std::make_shared<GELU>();
         } else {
@@ -225,6 +205,8 @@ private:
     int64_t nhead_;
     int64_t dim_feedforward_;
     double dropout_prob_;
+    std::string activation_name_;
+    double layer_norm_eps_;
     bool batch_first_;
     bool norm_first_;
 
@@ -254,14 +236,16 @@ public:
     {
         // Create separate layers with the same config as encoder_layer
         // (pushing the same shared_ptr would share weights across all layers!)
+        // activation / layer_norm_eps are taken from the template layer (they
+        // used to be silently reset to "relu" / 1e-5).
         for (int64_t i = 0; i < num_layers; ++i) {
             auto layer = std::make_shared<TransformerEncoderLayer>(
                 encoder_layer->d_model_,
                 encoder_layer->nhead_,
                 encoder_layer->dim_feedforward_,
                 encoder_layer->dropout_prob_,
-                "relu",  // default activation
-                1e-5,    // default layer_norm_eps
+                encoder_layer->activation_name_,
+                encoder_layer->layer_norm_eps_,
                 encoder_layer->batch_first_,
                 encoder_layer->norm_first_
             );
@@ -384,6 +368,8 @@ public:
         register_module("dropout3", dropout3_);
 
         // Activation
+        PT_CHECK_MSG(activation == "relu" || activation == "gelu",
+                     "Transformer layer: activation must be 'relu' or 'gelu', got '", activation, "'");
         if (activation == "gelu") {
             activation_ = std::make_shared<GELU>();
         } else {
