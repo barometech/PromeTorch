@@ -78,12 +78,15 @@ public:
         std::string manifests_dir = ollama_home + "/manifests/registry.ollama.ai/library";
 #endif
 
-        if (!fs::exists(manifests_dir)) {
+        std::error_code dir_ec;
+        if (!fs::is_directory(fs::path(manifests_dir), dir_ec) || dir_ec) {
             std::cerr << "[ModelManager] Ollama manifests directory not found: " << manifests_dir << std::endl;
             return;
         }
 
-        // Iterate model families (directories under library/)
+        // Iterate model families (directories under library/). A filesystem
+        // error (permissions, races with `ollama rm`) must not abort startup.
+        try {
         for (auto& family_entry : fs::directory_iterator(manifests_dir)) {
             if (!family_entry.is_directory()) continue;
             std::string family_name = family_entry.path().filename().string();
@@ -129,6 +132,9 @@ public:
                     models_[family_name].name = family_name;
                 }
             }
+        }
+        } catch (const std::exception& e) {
+            std::cerr << "[ModelManager] scan error (partial list): " << e.what() << std::endl;
         }
 
         std::cout << "[ModelManager] Found " << list_models_locked().size() << " models" << std::endl;
@@ -201,54 +207,74 @@ public:
         return loaded_model_name_;
     }
 
-    bool load_model(const std::string& name) {
+    // True if `name` (registry name or the exact path/alias it was requested
+    // with) is the currently loaded model.
+    bool is_loaded(const std::string& name) const {
         std::lock_guard<std::mutex> lock(mutex_);
+        return loaded_model_ && (loaded_model_name_ == name || loaded_alias_ == name);
+    }
 
-        // Already loaded?
-        if (loaded_model_ && loaded_model_name_ == name) {
-            return true;
+    // Result of ensure_loaded(): NotFound → client error (404), Failed → the
+    // model exists but could not be loaded (500). Never throws.
+    enum class LoadStatus { Ok, NotFound, Failed };
+    struct LoadResult {
+        LoadStatus status = LoadStatus::Failed;
+        std::string error;
+        bool loaded_now = false;   // a (re)load happened in this call
+        double load_ms = 0.0;      // wall time of that load
+    };
+
+    bool load_model(const std::string& name) {
+        return ensure_loaded(name).status == LoadStatus::Ok;
+    }
+
+    // Load `name` unless it is already loaded.
+    //
+    // * No exception escapes: filesystem probes use error_code overloads (a
+    //   path like "/root/x.gguf" or a 5000-char name used to throw
+    //   filesystem_error out of the handler and std::terminate the server).
+    // * The metadata mutex is NOT held while the (possibly minutes-long) load
+    //   runs, so /api/tags, /api/show and loaded-model queries stay responsive;
+    //   loads themselves are serialized by load_mutex_.
+    LoadResult ensure_loaded(const std::string& name) {
+        LoadResult res;
+        std::lock_guard<std::mutex> load_lock(load_mutex_);
+        if (is_loaded(name)) {
+            res.status = LoadStatus::Ok;
+            return res;
         }
 
         // Resolve path. [коллега] попросил поддержку direct GGUF путей:
         //   ./promeserve --model ~/gguf_models/qwen3-4b-Q4_K_M.gguf
-        // Раньше fallback на fs::exists был, но ~/... не расширялось.
-        // Теперь: если строка похожа на путь (содержит '/' '\' или '.gguf')
-        // → расширяем '~' и проверяем fs::exists ПЕРВЫМ. Иначе → ollama.
+        // Если строка похожа на путь (содержит '/' '\' или '.gguf') →
+        // расширяем '~' и проверяем существование ПЕРВЫМ. Иначе → ollama.
         std::string gguf_path;
-        auto looks_like_path = [](const std::string& s) {
-            return s.find('/') != std::string::npos
-                || s.find('\\') != std::string::npos
-                || s.find(".gguf") != std::string::npos;
-        };
-        auto expand_tilde = [](const std::string& p) -> std::string {
-            if (!p.empty() && p[0] == '~') {
-                const char* home = std::getenv("HOME");
-#ifdef _WIN32
-                if (!home) home = std::getenv("USERPROFILE");
-#endif
-                if (home) return std::string(home) + p.substr(1);
-            }
-            return p;
-        };
-
-        if (looks_like_path(name)) {
-            std::string expanded = expand_tilde(name);
-            if (fs::exists(expanded)) {
-                gguf_path = expanded;
-            } else {
+        const bool path_like = looks_like_path_(name);
+        if (path_like) {
+            std::string expanded = expand_tilde_(name);
+            std::error_code ec;
+            bool is_file = fs::is_regular_file(fs::path(expanded), ec);
+            if (ec || !is_file) {
                 std::cerr << "[ModelManager] GGUF file not found: " << expanded << std::endl;
-                return false;
+                res.status = LoadStatus::NotFound;
+                res.error = "model file not found";
+                return res;
             }
+            gguf_path = expanded;
         } else {
-            auto it = models_.find(name);
-            if (it != models_.end()) {
-                gguf_path = it->second.gguf_path;
-            } else {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto it = models_.find(name);
+                if (it != models_.end()) gguf_path = it->second.gguf_path;
+            }
+            if (gguf_path.empty()) {
                 try {
                     gguf_path = torch::io::ollama::resolve_model(name);
                 } catch (...) {
                     std::cerr << "[ModelManager] Model not found: " << name << std::endl;
-                    return false;
+                    res.status = LoadStatus::NotFound;
+                    res.error = "model not found";
+                    return res;
                 }
             }
         }
@@ -256,12 +282,18 @@ public:
         std::cout << "[ModelManager] Loading model: " << name << std::endl;
         auto t_start = std::chrono::high_resolution_clock::now();
 
-        // Unload previous model
-        loaded_model_.reset();
-        loaded_model_name_.clear();
+        // Unload previous model first (memory for the new one). Requests that
+        // still hold the old shared_ptr keep it alive until they finish.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loaded_model_.reset();
+            loaded_model_name_.clear();
+            loaded_alias_.clear();
+        }
 
+        std::shared_ptr<torch::io::GGUFModel> model;
         try {
-            auto model = std::make_shared<torch::io::GGUFModel>();
+            model = std::make_shared<torch::io::GGUFModel>();
 #ifdef PT_DEBUG_HTTP
             std::cerr << "[ModelManager] Loading GGUF: " << gguf_path << std::endl;
 #endif
@@ -288,15 +320,29 @@ public:
                 }
             }
 #endif
+        } catch (const std::exception& e) {
+            std::cerr << "[ModelManager] Failed to load model: " << e.what() << std::endl;
+            res.status = LoadStatus::Failed;
+            res.error = std::string("failed to load model: ") + e.what();
+            return res;
+        } catch (...) {
+            std::cerr << "[ModelManager] Failed to load model: unknown exception" << std::endl;
+            res.status = LoadStatus::Failed;
+            res.error = "failed to load model: unknown exception";
+            return res;
+        }
 
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             loaded_model_name_ = name;
             loaded_model_ = std::move(model);
 
             // Если модель пришла как файловый путь — регистрируем её в models_
             // под basename'ом без .gguf, чтобы /api/tags и UI её видели. [коллега]
             // попросил: --model ~/gguf_models/qwen3-4b-Q4_K_M.gguf должен
-            // делать модель доступной в списке.
-            if (looks_like_path(name)) {
+            // делать модель доступной в списке. Сам путь остаётся alias'ом —
+            // повторный запрос по тому же пути не перезагружает модель.
+            if (path_like) {
                 ModelInfo info;
                 std::string base = gguf_path;
                 auto slash = base.find_last_of("/\\");
@@ -308,36 +354,57 @@ public:
                 info.family = base;
                 info.tag = "local";
                 info.gguf_path = gguf_path;
-                try {
-                    info.size_bytes = static_cast<int64_t>(fs::file_size(gguf_path));
-                } catch (...) {}
+                std::error_code ec;
+                auto sz = fs::file_size(fs::path(gguf_path), ec);
+                if (!ec) info.size_bytes = static_cast<int64_t>(sz);
                 models_[base] = info;
                 loaded_model_name_ = base;  // показываем basename, не путь
+                loaded_alias_ = name;
             }
-
-            auto t_end = std::chrono::high_resolution_clock::now();
-            double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-            std::cout << "[ModelManager] Model loaded in " << (ms / 1000.0) << "s" << std::endl;
-            return true;
-        } catch (const std::exception& e) {
-            std::cerr << "[ModelManager] Failed to load model: " << e.what() << std::endl;
-            return false;
         }
+
+        auto t_end = std::chrono::high_resolution_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        std::cout << "[ModelManager] Model loaded in " << (ms / 1000.0) << "s" << std::endl;
+        res.status = LoadStatus::Ok;
+        res.loaded_now = true;
+        res.load_ms = ms;
+        return res;
     }
 
     void unload_model() {
         std::lock_guard<std::mutex> lock(mutex_);
         loaded_model_.reset();
         loaded_model_name_.clear();
+        loaded_alias_.clear();
     }
 
 private:
+    static bool looks_like_path_(const std::string& s) {
+        return s.find('/') != std::string::npos
+            || s.find('\\') != std::string::npos
+            || s.find(".gguf") != std::string::npos;
+    }
+
+    static std::string expand_tilde_(const std::string& p) {
+        if (!p.empty() && p[0] == '~') {
+            const char* home = std::getenv("HOME");
+#ifdef _WIN32
+            if (!home) home = std::getenv("USERPROFILE");
+#endif
+            if (home) return std::string(home) + p.substr(1);
+        }
+        return p;
+    }
+
     std::map<std::string, ModelInfo> models_;
     std::shared_ptr<torch::io::GGUFModel> loaded_model_;
     std::string loaded_model_name_;
+    std::string loaded_alias_;   // exact request string for path-loaded models
     bool use_cuda_;
     bool use_fp16_weights_;
-    mutable std::mutex mutex_;
+    mutable std::mutex mutex_;   // metadata: models_, loaded_* (short sections)
+    std::mutex load_mutex_;      // serializes loads; never held by readers
 };
 
 }  // namespace promeserve

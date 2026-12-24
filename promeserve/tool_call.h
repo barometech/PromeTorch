@@ -46,6 +46,7 @@
 #include <atomic>
 #include <future>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <cstdio>
 
@@ -344,31 +345,48 @@ class ToolRegistry {
 public:
     ToolRegistry() { register_builtins(); }
 
+    // Thread-safety (audit A15): the registry is shared by HTTP workers
+    // (/api/mcp/tools, /api/mcp/call, tool-loop) and by the MCP threads that
+    // add/remove mcp__* tools on start/reconnect. Every access to tools_ /
+    // mcp_dispatch_ holds mu_; executors run WITHOUT the lock on a copy of the
+    // std::function, so a slow tool never blocks the registry and an entry
+    // erased by reconnect cannot be destroyed under a running call.
     void add(const ToolDefinition& tool) {
+        std::lock_guard<std::mutex> lk(mu_);
         tools_[tool.name] = tool;
     }
 
     bool has(const std::string& name) const {
+        std::lock_guard<std::mutex> lk(mu_);
         return tools_.count(name) > 0;
     }
 
-    const ToolDefinition* get(const std::string& name) const {
+    // Returns a copy — a pointer into the map would dangle after a
+    // concurrent remove_mcp_tools().
+    std::optional<ToolDefinition> get(const std::string& name) const {
+        std::lock_guard<std::mutex> lk(mu_);
         auto it = tools_.find(name);
-        return it == tools_.end() ? nullptr : &it->second;
+        if (it == tools_.end()) return std::nullopt;
+        return it->second;
     }
 
     bool is_external(const std::string& name) const {
+        std::lock_guard<std::mutex> lk(mu_);
         auto it = tools_.find(name);
         return it != tools_.end() &&
                (it->second.kind == ToolKind::EXTERNAL || it->second.external);
     }
 
     bool is_mcp(const std::string& name) const {
+        std::lock_guard<std::mutex> lk(mu_);
         auto it = tools_.find(name);
         return it != tools_.end() && it->second.kind == ToolKind::MCP;
     }
 
-    void set_mcp_dispatcher(MCPDispatcher d) { mcp_dispatch_ = std::move(d); }
+    void set_mcp_dispatcher(MCPDispatcher d) {
+        std::lock_guard<std::mutex> lk(mu_);
+        mcp_dispatch_ = std::move(d);
+    }
 
     // Зарегистрировать MCP-tool. name обычно вида `mcp__<server>__<tool>`.
     void add_mcp_tool(const std::string& name,
@@ -383,16 +401,22 @@ public:
         def.mcp_route = {server, remote_name};
         def.input_schema_json = input_schema_json;
         def.executor = [this, server, remote_name](const std::string& args_json) {
-            if (!mcp_dispatch_) {
+            MCPDispatcher dispatch;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                dispatch = mcp_dispatch_;
+            }
+            if (!dispatch) {
                 return std::string("{\"error\":\"no MCP dispatcher registered\"}");
             }
-            return mcp_dispatch_({server, remote_name}, args_json);
+            return dispatch({server, remote_name}, args_json);
         };
         add(def);
     }
 
     // Удалить tools соответствующего MCP-сервера (для disconnect/reconnect).
     void remove_mcp_tools(const std::string& server) {
+        std::lock_guard<std::mutex> lk(mu_);
         for (auto it = tools_.begin(); it != tools_.end(); ) {
             if (it->second.kind == ToolKind::MCP &&
                 it->second.mcp_route.server_name == server) {
@@ -409,17 +433,30 @@ public:
         auto t0 = std::chrono::steady_clock::now();
         std::string result;
         bool ok = false;
-        auto it = tools_.find(name);
-        if (it == tools_.end()) {
-            result = "{\"error\":\"tool not found: " + name + "\"}";
+        std::function<std::string(const std::string&)> executor;
+        std::string schema;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = tools_.find(name);
+            if (it != tools_.end()) {
+                found = true;
+                executor = it->second.executor;
+                schema = it->second.input_schema_json;
+            }
+        }
+        if (!found) {
+            result = "{\"error\":\"tool not found: " + tc_json::escape_json(name) + "\"}";
         } else {
             // Schema validation
-            std::string err = validate_args_schema(it->second.input_schema_json, args_json);
+            std::string err = validate_args_schema(schema, args_json);
             if (!err.empty()) {
                 result = "{\"error\":\"schema validation: " + tc_json::escape_json(err) + "\"}";
+            } else if (!executor) {
+                result = "{\"error\":\"tool has no executor\"}";
             } else {
                 try {
-                    result = it->second.executor(args_json);
+                    result = executor(args_json);
                     ok = (result.find("\"error\"") == std::string::npos);
                 } catch (const std::exception& e) {
                     result = std::string("{\"error\":\"") + tc_json::escape_json(e.what()) + "\"}";
@@ -436,6 +473,7 @@ public:
 
     // Описание для prompt'а (OpenAI-style array).
     std::string format_for_prompt() const {
+        std::lock_guard<std::mutex> lk(mu_);
         std::string out = "[";
         bool first = true;
         for (const auto& [name, tool] : tools_) {
@@ -468,12 +506,14 @@ public:
     }
 
     std::vector<std::string> list_names() const {
+        std::lock_guard<std::mutex> lk(mu_);
         std::vector<std::string> names;
         for (const auto& [n, _] : tools_) names.push_back(n);
         return names;
     }
 
     std::vector<ToolDefinition> list_all() const {
+        std::lock_guard<std::mutex> lk(mu_);
         std::vector<ToolDefinition> out;
         for (const auto& [_, t] : tools_) out.push_back(t);
         return out;
@@ -675,6 +715,7 @@ public:
     }
 
 private:
+    mutable std::mutex mu_;  // guards tools_ and mcp_dispatch_
     std::map<std::string, ToolDefinition> tools_;
     MCPDispatcher mcp_dispatch_;
 
