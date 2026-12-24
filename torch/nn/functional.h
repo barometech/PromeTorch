@@ -4,6 +4,7 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
 #include "aten/src/ATen/native/Attention.h"
+#include "torch/nn/modules/autograd_helpers.h"
 #include <cmath>
 #include <algorithm>
 #include <limits>
@@ -263,7 +264,23 @@ inline Tensor softsign(const Tensor& input) {
 // Softmax and LogSoftmax
 // ============================================================================
 
+// softmax / log_softmax are differentiable: the forward below is computed
+// without autograd and SoftmaxBackward / LogSoftmaxDimBackward is attached when
+// the input requires grad (before audit A04 both returned a detached tensor).
+inline Tensor softmax_raw(const Tensor& input, int64_t dim);
+inline Tensor log_softmax_raw(const Tensor& input, int64_t dim);
+
 inline Tensor softmax(const Tensor& input, int64_t dim = -1) {
+    if (dim < 0) dim = input.dim() + dim;
+    return torch::nn::detail::attach_softmax_backward(softmax_raw(input, dim), input, dim);
+}
+
+inline Tensor log_softmax(const Tensor& input, int64_t dim = -1) {
+    if (dim < 0) dim = input.dim() + dim;
+    return torch::nn::detail::attach_log_softmax_backward(log_softmax_raw(input, dim), input, dim);
+}
+
+inline Tensor softmax_raw(const Tensor& input, int64_t dim) {
     if (dim < 0) dim = input.dim() + dim;
 
 #ifdef PT_USE_CUDA
@@ -356,8 +373,17 @@ inline Tensor softmax(const Tensor& input, int64_t dim = -1) {
     return output;
 }
 
-inline Tensor log_softmax(const Tensor& input, int64_t dim = -1) {
+inline Tensor log_softmax_raw(const Tensor& input, int64_t dim) {
     if (dim < 0) dim = input.dim() + dim;
+
+#ifdef PT_USE_CUDA
+    if (input.is_cuda()) {
+        // No native CUDA log_softmax kernel: compute on the host (plain copies;
+        // the caller attaches the backward to the CUDA input).
+        Tensor h = torch::nn::detail::copy_to_device(input, c10::Device(c10::DeviceType::CPU));
+        return torch::nn::detail::copy_to_device(log_softmax_raw(h, dim), input.device());
+    }
+#endif
 
     Tensor inp = input.is_contiguous() ? input : input.contiguous();
     std::vector<int64_t> sizes = inp.sizes().vec();

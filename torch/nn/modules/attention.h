@@ -2,8 +2,12 @@
 
 #include "torch/nn/module.h"
 #include "torch/nn/modules/linear.h"
+#include "torch/nn/modules/autograd_helpers.h"
+#include "torch/nn/functional.h"
+#include "torch/csrc/autograd/autograd.h"
 #include <cmath>
 #include <limits>
+#include <random>
 
 #ifdef PT_USE_CUDA
 #include "aten/src/ATen/cuda/CUDADispatch.h"
@@ -22,6 +26,24 @@ namespace nn {
 // where head_i = Attention(QW_i^Q, KW_i^K, VW_i^V)
 //
 // Attention(Q, K, V) = softmax(QK^T / sqrt(d_k))V
+//
+// Autograd: the whole forward is composed of autograd-aware ops (mm / bmm /
+// narrow / reshape / transpose / softmax / masked_fill / dropout-mul), so
+// in_proj_weight, in_proj_bias, out_proj.weight, out_proj.bias, query, key and
+// value all receive gradients. (Before audit A04 the forward used raw loops and
+// plain Tensor::mm/reshape: no parameter of the module was trainable.)
+//
+// CUDA: there is no native attention kernel on this path; CUDA inputs are
+// computed on the host. The device copies go through to_device_autograd, so the
+// graph (including CUDA parameters) is preserved across the bounce (R04).
+//
+// Masks (PyTorch conventions):
+//   attn_mask        [L, S] or [N*num_heads, L, S]; float = additive,
+//                    bool = True means "not allowed to attend".
+//   key_padding_mask [N, S]; bool True / float > 0.5 means "padding".
+//   Masked (bool / padding) positions are filled with -1e9 rather than -inf:
+//   a row whose keys are ALL masked yields a uniform distribution instead of
+//   PyTorch's NaN (framework convention, kept from the previous implementation).
 
 class MultiheadAttention : public Module {
 public:
@@ -45,13 +67,23 @@ public:
         , batch_first_(batch_first)
         , kdim_(kdim == 0 ? embed_dim : kdim)
         , vdim_(vdim == 0 ? embed_dim : vdim)
-        , head_dim_(embed_dim / num_heads)
+        , head_dim_(num_heads > 0 ? embed_dim / num_heads : 0)
     {
-        if (embed_dim % num_heads != 0) {
+        if (num_heads <= 0 || embed_dim % num_heads != 0) {
             throw std::runtime_error(
                 "embed_dim must be divisible by num_heads"
             );
         }
+        // These options were previously accepted and silently ignored (the module
+        // computed plain attention). Refuse explicitly instead of computing
+        // something other than what was requested.
+        PT_CHECK_MSG(!add_bias_kv, "MultiheadAttention: add_bias_kv=true is not supported");
+        PT_CHECK_MSG(!add_zero_attn, "MultiheadAttention: add_zero_attn=true is not supported");
+        PT_CHECK_MSG(kdim_ == embed_dim && vdim_ == embed_dim,
+                     "MultiheadAttention: kdim/vdim different from embed_dim are not supported "
+                     "(no separate q/k/v projection weights)");
+        PT_CHECK_MSG(dropout >= 0.0 && dropout < 1.0,
+                     "MultiheadAttention: dropout must be in [0, 1)");
 
         // In-projection weights (combined for efficiency)
         // W_q, W_k, W_v each of size [embed_dim, *dim]
@@ -116,7 +148,8 @@ public:
     //   query: [L, N, E], key: [S, N, E], value: [S, N, E]
     // Input shapes (when batch_first=True):
     //   query: [N, L, E], key: [N, S, E], value: [N, S, E]
-    // Returns: [L, N, E] or [N, L, E] depending on batch_first
+    // Returns: ([L, N, E] or [N, L, E], weights [N, L, S] (averaged) or
+    //           [N, num_heads, L, S]; undefined when need_weights=false)
     std::pair<Tensor, Tensor> forward_attention(
         const Tensor& query,
         const Tensor& key,
@@ -126,210 +159,177 @@ public:
         bool need_weights = true,
         bool average_attn_weights = true
     ) {
+        const Tensor& W  = get_parameter("in_proj_weight")->data();
+        const Tensor& Wo = get_parameter("out_proj.weight")->data();
+        Tensor b, bo;
+        if (bias_) {
+            b  = get_parameter("in_proj_bias")->data();
+            bo = get_parameter("out_proj.bias")->data();
+        }
 #ifdef PT_USE_CUDA
-        // CPU-fallback bounce: attention has no native CUDA path (softmax,
-        // batch_matmul, mask application are all raw data_ptr<float>() host
-        // code). When inputs are on CUDA, temporarily move inputs+weights to
-        // CPU, run the full attention, then move the output back to CUDA.
-        // Autograd graph is intentionally detached across the bounce (forward
-        // correctness only — see TEST_PLAN §5.9).
-        if (query.is_cuda()) {
-            // Snapshot CUDA weights, swap in CPU copies for the duration of
-            // this call, then restore (exception-safe).
-            auto* in_w  = get_parameter("in_proj_weight");
-            auto* in_b  = bias_ ? get_parameter("in_proj_bias") : nullptr;
-            auto* out_w = get_parameter("out_proj.weight");
-            auto* out_b = bias_ ? get_parameter("out_proj.bias") : nullptr;
-
-            Tensor saved_in_w  = in_w->data();
-            Tensor saved_in_b  = in_b ? in_b->data() : Tensor();
-            Tensor saved_out_w = out_w->data();
-            Tensor saved_out_b = out_b ? out_b->data() : Tensor();
-
-            auto restore = [&]() {
-                in_w->set_data(saved_in_w);
-                if (in_b)  in_b->set_data(saved_in_b);
-                out_w->set_data(saved_out_w);
-                if (out_b) out_b->set_data(saved_out_b);
-            };
-
-            in_w->set_data(at::to_cpu(saved_in_w));
-            if (in_b)  in_b->set_data(at::to_cpu(saved_in_b));
-            out_w->set_data(at::to_cpu(saved_out_w));
-            if (out_b) out_b->set_data(at::to_cpu(saved_out_b));
-
-            Tensor q_cpu = at::to_cpu(query);
-            Tensor k_cpu = at::to_cpu(key);
-            Tensor v_cpu = at::to_cpu(value);
-            Tensor am_cpu = attn_mask.defined() && attn_mask.is_cuda()
-                                ? at::to_cpu(attn_mask) : attn_mask;
-            Tensor kpm_cpu = key_padding_mask.defined() && key_padding_mask.is_cuda()
-                                ? at::to_cpu(key_padding_mask) : key_padding_mask;
-
-            std::pair<Tensor, Tensor> result;
-            try {
-                result = forward_attention_impl(
-                    q_cpu, k_cpu, v_cpu, am_cpu, kpm_cpu,
-                    need_weights, average_attn_weights);
-            } catch (...) {
-                restore();
-                throw;
-            }
-            restore();
-
-            Tensor out_cuda = at::to_cuda(result.first);
-            Tensor w_cuda = result.second.defined() ? at::to_cuda(result.second) : Tensor();
-            return {out_cuda, w_cuda};
+        if (query.is_cuda() || key.is_cuda() || value.is_cuda() || W.is_cuda()) {
+            // R04: attention has no native CUDA path here. Compute on the host,
+            // but move inputs AND parameters through differentiable copies so
+            // gradients reach the CUDA leaves (previously: parameter data was
+            // swapped for detached CPU copies and the result re-uploaded with
+            // at::to_cuda -> the graph ended at the CUDA output).
+            const c10::Device host(c10::DeviceType::CPU);
+            const c10::Device dev = query.is_cuda() ? query.device() : W.device();
+            auto h = [&](const Tensor& t) { return detail::to_device_autograd(t, host); };
+            auto r = forward_attention_impl(
+                h(query), h(key), h(value),
+                detail::copy_to_device(attn_mask, host),
+                detail::copy_to_device(key_padding_mask, host),
+                h(W), h(b), h(Wo), h(bo),
+                need_weights, average_attn_weights);
+            Tensor out = detail::to_device_autograd(r.first, dev);
+            Tensor w = r.second.defined() ? detail::to_device_autograd(r.second, dev) : Tensor();
+            return {out, w};
         }
 #endif
         return forward_attention_impl(
             query, key, value, attn_mask, key_padding_mask,
-            need_weights, average_attn_weights);
+            W, b, Wo, bo, need_weights, average_attn_weights);
     }
 
 private:
+    // Build a [N*H, L, S] bool "masked" tensor from a bool attn_mask and/or a
+    // key padding mask; returns undefined when neither is present.
+    Tensor build_bool_mask(const Tensor& attn_mask_bool, const Tensor& key_padding_mask,
+                           int64_t N, int64_t H, int64_t L, int64_t S) const {
+        if (!attn_mask_bool.defined() && !key_padding_mask.defined()) return Tensor();
+        Tensor m = at::zeros({N * H, L, S}, at::TensorOptions().dtype(c10::ScalarType::Bool));
+        bool* md = m.mutable_data_ptr<bool>();
+        if (attn_mask_bool.defined()) {
+            Tensor am = attn_mask_bool.is_contiguous() ? attn_mask_bool : attn_mask_bool.contiguous();
+            const bool* a = am.data_ptr<bool>();
+            if (am.dim() == 2) {
+                for (int64_t bh = 0; bh < N * H; ++bh)
+                    for (int64_t i = 0; i < L * S; ++i)
+                        md[bh * L * S + i] = md[bh * L * S + i] || a[i];
+            } else {
+                for (int64_t i = 0; i < N * H * L * S; ++i) md[i] = md[i] || a[i];
+            }
+        }
+        if (key_padding_mask.defined()) {
+            Tensor kpm = key_padding_mask.is_contiguous() ? key_padding_mask : key_padding_mask.contiguous();
+            const auto kd = kpm.dtype();
+            auto is_pad = [&](int64_t i) -> bool {
+                if (kd == c10::ScalarType::Bool) return kpm.data_ptr<bool>()[i];
+                if (kd == c10::ScalarType::Float) return kpm.data_ptr<float>()[i] > 0.5f;  // legacy float mask
+                return detail::index_at(kpm, i) != 0;                                       // Long / Int
+            };
+            for (int64_t n = 0; n < N; ++n) {
+                for (int64_t s = 0; s < S; ++s) {
+                    if (!is_pad(n * S + s)) continue;
+                    for (int64_t h = 0; h < H; ++h)
+                        for (int64_t l = 0; l < L; ++l)
+                            md[((n * H + h) * L + l) * S + s] = true;
+                }
+            }
+        }
+        return m;
+    }
+
     std::pair<Tensor, Tensor> forward_attention_impl(
         const Tensor& query,
         const Tensor& key,
         const Tensor& value,
         const Tensor& attn_mask,
         const Tensor& key_padding_mask,
+        const Tensor& W,      // [3E, E]
+        const Tensor& b,      // [3E] or undefined
+        const Tensor& Wo,     // [E, E]
+        const Tensor& bo,     // [E] or undefined
         bool need_weights,
         bool average_attn_weights
     ) {
-        Tensor q = query;
-        Tensor k = key;
-        Tensor v = value;
+        namespace ag = torch::autograd;
+        const int64_t E = embed_dim_, H = num_heads_, D = head_dim_;
 
+        Tensor q = query, k = key, v = value;
+        PT_CHECK_MSG(q.dim() == 3 && k.dim() == 3 && v.dim() == 3,
+                     "MultiheadAttention: query/key/value must be 3D");
         // Convert to [L, N, E] format if batch_first
         if (batch_first_) {
-            q = q.transpose(0, 1);
-            k = k.transpose(0, 1);
-            v = v.transpose(0, 1);
+            q = ag::transpose_autograd(q, 0, 1);
+            k = ag::transpose_autograd(k, 0, 1);
+            v = ag::transpose_autograd(v, 0, 1);
         }
+        const int64_t L = q.size(0), N = q.size(1), S = k.size(0);
+        PT_CHECK_MSG(q.size(2) == E && k.size(2) == E && v.size(2) == E,
+                     "MultiheadAttention: last dim of query/key/value must equal embed_dim");
+        PT_CHECK_MSG(k.size(1) == N && v.size(1) == N && v.size(0) == S,
+                     "MultiheadAttention: key/value batch or length mismatch");
 
-        int64_t tgt_len = q.size(0);
-        int64_t batch_size = q.size(1);
-        int64_t src_len = k.size(0);
+        // ---- input projections: x [T, N, E] -> [T*N, E] @ W_chunk^T + b_chunk
+        auto project = [&](const Tensor& x, int64_t T, int64_t chunk) -> Tensor {
+            Tensor x2 = ag::reshape_autograd(x, {T * N, E});
+            Tensor Wc = ag::narrow_autograd(W, 0, chunk * E, E);
+            Tensor y = ag::mm_autograd(x2, ag::t_autograd(Wc));
+            if (b.defined()) y = ag::add_autograd(y, ag::narrow_autograd(b, 0, chunk * E, E));
+            return y;
+        };
+        // [T*N, E] -> [T, N*H, D] -> [N*H, T, D]
+        auto heads = [&](const Tensor& x, int64_t T) -> Tensor {
+            return ag::transpose_autograd(ag::reshape_autograd(x, {T, N * H, D}), 0, 1);
+        };
+        Tensor Q = heads(project(q, L, 0), L);
+        Tensor K = heads(project(k, S, 1), S);
+        Tensor V = heads(project(v, S, 2), S);
 
-        // Linear projections
-        // q, k, v shape after: [L, N, E], [S, N, E], [S, N, E]
-        auto* in_proj_weight = get_parameter("in_proj_weight");
-        Tensor W = in_proj_weight->data();  // [3*E, E]
+        Q = ag::mul_scalar_autograd(Q, at::Scalar(1.0 / std::sqrt(static_cast<double>(D))));
+        Tensor scores = ag::bmm_autograd(Q, ag::transpose_autograd(K, 1, 2));   // [N*H, L, S]
 
-        // Reshape for batch matrix multiply
-        // [L*N, E] @ [E, 3*E]^T = [L*N, 3*E]
-        Tensor q_flat = q.reshape({tgt_len * batch_size, embed_dim_});
-        Tensor k_flat = k.reshape({src_len * batch_size, embed_dim_});
-        Tensor v_flat = v.reshape({src_len * batch_size, embed_dim_});
-
-        // Split weight into W_q, W_k, W_v
-        // W shape: [3*E, E]
-        Tensor W_q = W.slice(0, 0, embed_dim_);              // [E, E]
-        Tensor W_k = W.slice(0, embed_dim_, 2 * embed_dim_); // [E, E]
-        Tensor W_v = W.slice(0, 2 * embed_dim_, 3 * embed_dim_); // [E, E]
-
-        // Project: Q = XW_q^T, K = XW_k^T, V = XW_v^T
-        Tensor Q = q_flat.mm(W_q.t());  // [L*N, E]
-        Tensor K = k_flat.mm(W_k.t());  // [S*N, E]
-        Tensor V = v_flat.mm(W_v.t());  // [S*N, E]
-
-        // Add bias if present
-        if (bias_) {
-            auto* in_proj_bias = get_parameter("in_proj_bias");
-            if (in_proj_bias && in_proj_bias->defined()) {
-                Tensor bias = in_proj_bias->data();
-                Tensor b_q = bias.slice(0, 0, embed_dim_);
-                Tensor b_k = bias.slice(0, embed_dim_, 2 * embed_dim_);
-                Tensor b_v = bias.slice(0, 2 * embed_dim_, 3 * embed_dim_);
-                Q = Q.add(b_q);
-                K = K.add(b_k);
-                V = V.add(b_v);
-            }
-        }
-
-        // Reshape to [N, num_heads, L, head_dim] for batched attention
-        // Q: [L*N, E] -> [L, N, num_heads, head_dim] -> [N, num_heads, L, head_dim]
-        Q = Q.reshape({tgt_len, batch_size, num_heads_, head_dim_})
-             .permute({1, 2, 0, 3});  // [N, num_heads, L, head_dim]
-        K = K.reshape({src_len, batch_size, num_heads_, head_dim_})
-             .permute({1, 2, 0, 3});  // [N, num_heads, S, head_dim]
-        V = V.reshape({src_len, batch_size, num_heads_, head_dim_})
-             .permute({1, 2, 0, 3});  // [N, num_heads, S, head_dim]
-
-        // Compute attention scores: Q @ K^T / sqrt(d_k)
-        // [N, num_heads, L, head_dim] @ [N, num_heads, head_dim, S] = [N, num_heads, L, S]
-        Tensor K_t = K.transpose(-2, -1);  // [N, num_heads, head_dim, S]
-
-        float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-        Tensor attn_scores = batch_matmul(Q, K_t);  // [N, num_heads, L, S]
-        attn_scores = attn_scores.mul(at::Scalar(scale));
-
-        // Apply attention mask if provided
+        // ---- masks
+        Tensor attn_mask_bool;
         if (attn_mask.defined()) {
-            // attn_mask shape: [L, S] or [N*num_heads, L, S]
-            // Add to scores (masking with -inf for positions to ignore)
-            if (attn_mask.dim() == 2) {
-                // Broadcast [L, S] to [N, num_heads, L, S]
-                apply_2d_mask(attn_scores, attn_mask);
+            PT_CHECK_MSG((attn_mask.dim() == 2 && attn_mask.size(0) == L && attn_mask.size(1) == S) ||
+                         (attn_mask.dim() == 3 && attn_mask.size(0) == N * H &&
+                          attn_mask.size(1) == L && attn_mask.size(2) == S),
+                         "MultiheadAttention: attn_mask must be [L, S] or [N*num_heads, L, S]");
+            if (attn_mask.dtype() == c10::ScalarType::Bool) {
+                attn_mask_bool = attn_mask;
             } else {
-                apply_3d_mask(attn_scores, attn_mask);
+                PT_CHECK_MSG(attn_mask.dtype() == c10::ScalarType::Float,
+                             "MultiheadAttention: float attn_mask must be float32");
+                scores = ag::add_autograd(scores, attn_mask);     // additive, broadcast over N*H
             }
         }
-
-        // Apply key padding mask if provided
         if (key_padding_mask.defined()) {
-            // key_padding_mask shape: [N, S]
-            // True positions should be masked out
-            apply_key_padding_mask(attn_scores, key_padding_mask);
+            PT_CHECK_MSG(key_padding_mask.dim() == 2 && key_padding_mask.size(0) == N &&
+                         key_padding_mask.size(1) == S,
+                         "MultiheadAttention: key_padding_mask must be [N, S]");
+        }
+        Tensor masked = build_bool_mask(attn_mask_bool, key_padding_mask, N, H, L, S);
+        if (masked.defined()) {
+            scores = ag::masked_fill_autograd(scores, masked, at::Scalar(-1e9));
         }
 
-        // Softmax over last dimension (source sequence)
-        Tensor attn_weights = softmax_last_dim(attn_scores);  // [N, num_heads, L, S]
-
-        // Apply dropout during training
+        // ---- softmax over keys (+ dropout on the attention weights)
+        Tensor attn = functional::softmax(scores, -1);                           // [N*H, L, S]
         if (is_training() && dropout_ > 0.0) {
-            attn_weights = apply_dropout(attn_weights, dropout_);
+            Tensor drop = at::empty({N * H, L, S});
+            float* dm = drop.mutable_data_ptr<float>();
+            const float keep_scale = static_cast<float>(1.0 / (1.0 - dropout_));
+            std::bernoulli_distribution keep(1.0 - dropout_);
+            for (int64_t i = 0; i < drop.numel(); ++i) dm[i] = keep(gen_) ? keep_scale : 0.0f;
+            attn = ag::mul_autograd(attn, drop);
         }
 
-        // Apply attention to values
-        // [N, num_heads, L, S] @ [N, num_heads, S, head_dim] = [N, num_heads, L, head_dim]
-        Tensor attn_output = batch_matmul(attn_weights, V);
+        // ---- attention output and out-projection
+        Tensor ctx = ag::bmm_autograd(attn, V);                                   // [N*H, L, D]
+        ctx = ag::reshape_autograd(ag::transpose_autograd(ctx, 0, 1), {L * N, E}); // [L*N, E]
+        Tensor output = ag::mm_autograd(ctx, ag::t_autograd(Wo));
+        if (bo.defined()) output = ag::add_autograd(output, bo);
+        output = ag::reshape_autograd(output, {L, N, E});
+        if (batch_first_) output = ag::transpose_autograd(output, 0, 1);
 
-        // Reshape back: [N, num_heads, L, head_dim] -> [L, N, E]
-        attn_output = attn_output.permute({2, 0, 1, 3})  // [L, N, num_heads, head_dim]
-                                 .reshape({tgt_len, batch_size, embed_dim_});
-
-        // Output projection
-        auto* out_proj_weight = get_parameter("out_proj.weight");
-        Tensor out_flat = attn_output.reshape({tgt_len * batch_size, embed_dim_});
-        Tensor output = out_flat.mm(out_proj_weight->data().t());
-
-        if (bias_) {
-            auto* out_proj_bias = get_parameter("out_proj.bias");
-            if (out_proj_bias && out_proj_bias->defined()) {
-                output = output.add(out_proj_bias->data());
-            }
-        }
-
-        output = output.reshape({tgt_len, batch_size, embed_dim_});
-
-        // Convert back to batch_first format if needed
-        if (batch_first_) {
-            output = output.transpose(0, 1);
-        }
-
-        // Average attention weights across heads if needed
         Tensor weights_out;
         if (need_weights) {
-            if (average_attn_weights) {
-                // [N, num_heads, L, S] -> [N, L, S]
-                weights_out = attn_weights.mean(1);
-            } else {
-                weights_out = attn_weights;
-            }
+            Tensor w4 = ag::reshape_autograd(attn, {N, H, L, S});
+            weights_out = average_attn_weights ? ag::mean_autograd(w4, 1, false) : w4;
         }
-
         return {output, weights_out};
     }
 
@@ -352,172 +352,6 @@ public:
     int64_t num_heads() const { return num_heads_; }
 
 private:
-    // Batched matrix multiplication
-    Tensor batch_matmul(const Tensor& a_in, const Tensor& b_in) {
-        // a: [N, num_heads, L, d1], b: [N, num_heads, d1, S]
-        // result: [N, num_heads, L, S]
-        // Must be contiguous — permuted views have non-trivial strides
-        Tensor a = a_in.contiguous();
-        Tensor b = b_in.contiguous();
-        auto a_sizes = a.sizes().vec();
-        auto b_sizes = b.sizes().vec();
-
-        int64_t N = a_sizes[0];
-        int64_t H = a_sizes[1];
-        int64_t L = a_sizes[2];
-        int64_t d1 = a_sizes[3];
-        int64_t S = b_sizes[3];
-
-        Tensor result = at::zeros({N, H, L, S});
-        float* out_data = result.mutable_data_ptr<float>();
-        const float* a_data = a.data_ptr<float>();
-        const float* b_data = b.data_ptr<float>();
-
-        // omp removed for LCC
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t h = 0; h < H; ++h) {
-                for (int64_t l = 0; l < L; ++l) {
-                    for (int64_t s = 0; s < S; ++s) {
-                        float sum = 0.0f;
-                        for (int64_t k = 0; k < d1; ++k) {
-                            // a[n, h, l, k] * b[n, h, k, s]
-                            int64_t a_idx = ((n * H + h) * L + l) * d1 + k;
-                            int64_t b_idx = ((n * H + h) * d1 + k) * S + s;
-                            sum += a_data[a_idx] * b_data[b_idx];
-                        }
-                        int64_t out_idx = ((n * H + h) * L + l) * S + s;
-                        out_data[out_idx] = sum;
-                    }
-                }
-            }
-        }
-
-        return result;
-    }
-
-    // Softmax over last dimension
-    Tensor softmax_last_dim(const Tensor& input) {
-        auto sizes = input.sizes().vec();
-        int64_t last_dim = sizes.back();
-        int64_t outer_size = input.numel() / last_dim;
-
-        Tensor result = input.clone();
-        float* out_data = result.mutable_data_ptr<float>();
-        const float* in_data = input.data_ptr<float>();
-
-        for (int64_t i = 0; i < outer_size; ++i) {
-            int64_t offset = i * last_dim;
-
-            // Find max for numerical stability
-            float max_val = -std::numeric_limits<float>::infinity();
-            for (int64_t j = 0; j < last_dim; ++j) {
-                max_val = std::max(max_val, in_data[offset + j]);
-            }
-
-            // Compute exp and sum
-            float sum_exp = 0.0f;
-            for (int64_t j = 0; j < last_dim; ++j) {
-                out_data[offset + j] = std::exp(in_data[offset + j] - max_val);
-                sum_exp += out_data[offset + j];
-            }
-
-            // Normalize
-            for (int64_t j = 0; j < last_dim; ++j) {
-                out_data[offset + j] /= sum_exp;
-            }
-        }
-
-        return result;
-    }
-
-    // Apply 2D attention mask
-    void apply_2d_mask(Tensor& scores, const Tensor& mask) {
-        // scores: [N, num_heads, L, S]
-        // mask: [L, S]
-        auto sizes = scores.sizes().vec();
-        int64_t N = sizes[0];
-        int64_t H = sizes[1];
-        int64_t L = sizes[2];
-        int64_t S = sizes[3];
-
-        float* score_data = scores.mutable_data_ptr<float>();
-        const float* mask_data = mask.data_ptr<float>();
-
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t h = 0; h < H; ++h) {
-                for (int64_t l = 0; l < L; ++l) {
-                    for (int64_t s = 0; s < S; ++s) {
-                        int64_t score_idx = ((n * H + h) * L + l) * S + s;
-                        int64_t mask_idx = l * S + s;
-                        score_data[score_idx] += mask_data[mask_idx];
-                    }
-                }
-            }
-        }
-    }
-
-    // Apply 3D attention mask
-    void apply_3d_mask(Tensor& scores, const Tensor& mask) {
-        // scores: [N, num_heads, L, S]
-        // mask: [N*num_heads, L, S]
-        float* score_data = scores.mutable_data_ptr<float>();
-        const float* mask_data = mask.data_ptr<float>();
-
-        for (int64_t i = 0; i < scores.numel(); ++i) {
-            score_data[i] += mask_data[i];
-        }
-    }
-
-    // Apply key padding mask
-    void apply_key_padding_mask(Tensor& scores, const Tensor& mask) {
-        // scores: [N, num_heads, L, S]
-        // mask: [N, S] - True where key is padding
-        auto sizes = scores.sizes().vec();
-        int64_t N = sizes[0];
-        int64_t H = sizes[1];
-        int64_t L = sizes[2];
-        int64_t S = sizes[3];
-
-        float* score_data = scores.mutable_data_ptr<float>();
-        const float* mask_data = mask.data_ptr<float>();
-        constexpr float NEG_INF = -1e9f;
-
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t s = 0; s < S; ++s) {
-                // If mask[n, s] is True (> 0.5), mask out
-                if (mask_data[n * S + s] > 0.5f) {
-                    for (int64_t h = 0; h < H; ++h) {
-                        for (int64_t l = 0; l < L; ++l) {
-                            int64_t idx = ((n * H + h) * L + l) * S + s;
-                            score_data[idx] = NEG_INF;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Apply dropout
-    Tensor apply_dropout(const Tensor& input, double p) {
-        Tensor result = input.clone();
-        float* data = result.mutable_data_ptr<float>();
-        float scale = 1.0f / (1.0f - static_cast<float>(p));
-
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        std::bernoulli_distribution dist(1.0 - p);
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            if (dist(gen)) {
-                data[i] *= scale;
-            } else {
-                data[i] = 0.0f;
-            }
-        }
-
-        return result;
-    }
-
     int64_t embed_dim_;
     int64_t num_heads_;
     double dropout_;
@@ -527,6 +361,7 @@ private:
     int64_t kdim_;
     int64_t vdim_;
     int64_t head_dim_;
+    std::mt19937 gen_{std::random_device{}()};
 };
 
 // ============================================================================

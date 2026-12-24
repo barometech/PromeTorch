@@ -1,6 +1,8 @@
 #pragma once
 
 #include "torch/nn/module.h"
+#include "torch/nn/modules/autograd_helpers.h"
+#include "torch/csrc/autograd/autograd.h"
 #include "torch/csrc/autograd/autograd_meta.h"
 #include "torch/csrc/autograd/node.h"
 #include "torch/csrc/autograd/functions/ConvBackward.h"
@@ -16,6 +18,248 @@
 
 namespace torch {
 namespace nn {
+
+// ============================================================================
+// Pooling kernels (CPU, float32) with autograd — audit A04.
+// Before: MaxPool1d / AvgPool1d / AdaptiveAvgPool1d/2d / AdaptiveMaxPool2d had
+// no backward; ceil_mode was ignored by MaxPool2d / AvgPool1d / AvgPool2d;
+// adaptive windows used floor for the end index (PyTorch: ceil); inputs were
+// read through raw pointers assuming a contiguous layout.
+// ============================================================================
+namespace detail {
+
+// PyTorch pooling output size (pooling_output_shape).
+inline int64_t pool_out_size(int64_t in, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode) {
+    PT_CHECK_MSG(k > 0 && s > 0 && d > 0 && p >= 0, "pooling: invalid kernel/stride/padding/dilation");
+    PT_CHECK_MSG(p <= (d * (k - 1) + 1) / 2, "pooling: pad should be at most half of the effective kernel size");
+    const int64_t num = in + 2 * p - d * (k - 1) - 1 + (ceil_mode ? s - 1 : 0);
+    int64_t out = (num >= 0 ? num / s : -((-num + s - 1) / s)) + 1;
+    // The last window must start inside the input or the left padding.
+    if (ceil_mode && (out - 1) * s >= in + p) --out;
+    PT_CHECK_MSG(out > 0, "pooling: output size is not positive");
+    return out;
+}
+
+inline bool pool_needs_grad(const Tensor& x) {
+    return torch::autograd::GradMode::is_enabled() && x.requires_grad();
+}
+
+// Max pool over [N, C, H, W]; indices = flat spatial argmax (PyTorch tie rule:
+// first maximum in scan order; NaN propagates).
+inline Tensor max_pool2d_cpu(const Tensor& input, std::array<int64_t, 2> k, std::array<int64_t, 2> s,
+                             std::array<int64_t, 2> p, std::array<int64_t, 2> d, bool ceil_mode) {
+    PT_CHECK_MSG(input.dim() == 4, "max_pool2d: expected 4D input");
+    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "max_pool2d: float32 input expected");
+    Tensor x = input.is_contiguous() ? input : input.contiguous();
+    const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    const int64_t OH = pool_out_size(H, k[0], s[0], p[0], d[0], ceil_mode);
+    const int64_t OW = pool_out_size(W, k[1], s[1], p[1], d[1], ceil_mode);
+    PT_CHECK_MSG(H * W < (int64_t(1) << 24), "max_pool2d: spatial size too large for float indices");
+    const bool need_grad = pool_needs_grad(input);
+    Tensor out = at::empty({N, C, OH, OW});
+    Tensor idx = need_grad ? at::empty({N, C, OH, OW}) : Tensor();
+    const float* xd = x.data_ptr<float>();
+    float* od = out.mutable_data_ptr<float>();
+    float* id = need_grad ? idx.mutable_data_ptr<float>() : nullptr;
+    for (int64_t nc = 0; nc < N * C; ++nc) {
+        const float* plane = xd + nc * H * W;
+        for (int64_t oh = 0; oh < OH; ++oh) {
+            for (int64_t ow = 0; ow < OW; ++ow) {
+                float best = -std::numeric_limits<float>::infinity();
+                int64_t best_i = -1;
+                bool found_nan = false;
+                for (int64_t kh = 0; kh < k[0] && !found_nan; ++kh) {
+                    const int64_t ih = oh * s[0] - p[0] + kh * d[0];
+                    if (ih < 0 || ih >= H) continue;
+                    for (int64_t kw = 0; kw < k[1]; ++kw) {
+                        const int64_t iw = ow * s[1] - p[1] + kw * d[1];
+                        if (iw < 0 || iw >= W) continue;
+                        const float v = plane[ih * W + iw];
+                        if (best_i < 0 || v > best || std::isnan(v)) {
+                            best = v;
+                            best_i = ih * W + iw;
+                            if (std::isnan(v)) { found_nan = true; break; }
+                        }
+                    }
+                }
+                const int64_t o = nc * OH * OW + oh * OW + ow;
+                od[o] = best;
+                if (id) id[o] = static_cast<float>(best_i < 0 ? 0 : best_i);
+            }
+        }
+    }
+    if (need_grad) {
+        auto grad_fn = std::make_shared<torch::autograd::MaxPool2dBackward>(idx, N, C, H, W);
+        grad_fn->add_input_metadata(input);
+        torch::autograd::set_grad_fn(out, grad_fn);
+        out.set_requires_grad(true);
+    }
+    return out;
+}
+
+// Average pool over [N, C, H, W] (PyTorch divisor rule, ceil_mode aware).
+inline Tensor avg_pool2d_cpu(const Tensor& input, std::array<int64_t, 2> k, std::array<int64_t, 2> s,
+                             std::array<int64_t, 2> p, bool ceil_mode, bool count_include_pad) {
+    PT_CHECK_MSG(input.dim() == 4, "avg_pool2d: expected 4D input");
+    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "avg_pool2d: float32 input expected");
+    Tensor x = input.is_contiguous() ? input : input.contiguous();
+    const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    const int64_t OH = pool_out_size(H, k[0], s[0], p[0], 1, ceil_mode);
+    const int64_t OW = pool_out_size(W, k[1], s[1], p[1], 1, ceil_mode);
+    Tensor out = at::empty({N, C, OH, OW});
+    const float* xd = x.data_ptr<float>();
+    float* od = out.mutable_data_ptr<float>();
+    for (int64_t nc = 0; nc < N * C; ++nc) {
+        const float* plane = xd + nc * H * W;
+        for (int64_t oh = 0; oh < OH; ++oh) {
+            int64_t hs = oh * s[0] - p[0];
+            int64_t he = std::min(hs + k[0], H + p[0]);
+            const int64_t pool_h = he - hs;
+            hs = std::max<int64_t>(hs, 0);
+            he = std::min(he, H);
+            for (int64_t ow = 0; ow < OW; ++ow) {
+                int64_t ws = ow * s[1] - p[1];
+                int64_t we = std::min(ws + k[1], W + p[1]);
+                const int64_t pool_size = pool_h * (we - ws);
+                ws = std::max<int64_t>(ws, 0);
+                we = std::min(we, W);
+                float sum = 0.0f;
+                for (int64_t ih = hs; ih < he; ++ih)
+                    for (int64_t iw = ws; iw < we; ++iw) sum += plane[ih * W + iw];
+                const int64_t div = count_include_pad ? pool_size : (he - hs) * (we - ws);
+                od[nc * OH * OW + oh * OW + ow] = div > 0 ? sum / static_cast<float>(div) : 0.0f;
+            }
+        }
+    }
+    if (pool_needs_grad(input)) {
+        auto grad_fn = std::make_shared<torch::autograd::AvgPool2dBackward>(
+            N, C, H, W, k, s, p, count_include_pad);
+        grad_fn->add_input_metadata(input);
+        torch::autograd::set_grad_fn(out, grad_fn);
+        out.set_requires_grad(true);
+    }
+    return out;
+}
+
+// Adaptive average pool backward: spread each output gradient over its window.
+struct AdaptiveAvgPool2dBackward : public torch::autograd::Node {
+    int64_t N_, C_, H_, W_, OH_, OW_;
+    AdaptiveAvgPool2dBackward(int64_t N, int64_t C, int64_t H, int64_t W, int64_t OH, int64_t OW)
+        : N_(N), C_(C), H_(H), W_(W), OH_(OH), OW_(OW) {}
+    torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
+        const Tensor& g0 = grads[0];
+        if (!g0.defined()) return {Tensor()};
+        Tensor g = g0.is_contiguous() ? g0 : g0.contiguous();
+        Tensor gi = at::zeros({N_, C_, H_, W_});
+        const float* gd = g.data_ptr<float>();
+        float* gid = gi.mutable_data_ptr<float>();
+        for (int64_t nc = 0; nc < N_ * C_; ++nc) {
+            for (int64_t oh = 0; oh < OH_; ++oh) {
+                const int64_t hs = (oh * H_) / OH_, he = ((oh + 1) * H_ + OH_ - 1) / OH_;
+                for (int64_t ow = 0; ow < OW_; ++ow) {
+                    const int64_t ws = (ow * W_) / OW_, we = ((ow + 1) * W_ + OW_ - 1) / OW_;
+                    const float v = gd[nc * OH_ * OW_ + oh * OW_ + ow] /
+                                    static_cast<float>((he - hs) * (we - ws));
+                    for (int64_t ih = hs; ih < he; ++ih)
+                        for (int64_t iw = ws; iw < we; ++iw) gid[nc * H_ * W_ + ih * W_ + iw] += v;
+                }
+            }
+        }
+        return {gi};
+    }
+    std::string name() const override { return "AdaptiveAvgPool2dBackward"; }
+};
+
+inline Tensor adaptive_avg_pool2d_cpu(const Tensor& input, int64_t OH, int64_t OW) {
+    PT_CHECK_MSG(input.dim() == 4, "adaptive_avg_pool2d: expected 4D input");
+    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "adaptive_avg_pool2d: float32 input expected");
+    PT_CHECK_MSG(OH > 0 && OW > 0, "adaptive_avg_pool2d: output size must be positive");
+    Tensor x = input.is_contiguous() ? input : input.contiguous();
+    const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    Tensor out = at::empty({N, C, OH, OW});
+    const float* xd = x.data_ptr<float>();
+    float* od = out.mutable_data_ptr<float>();
+    for (int64_t nc = 0; nc < N * C; ++nc) {
+        const float* plane = xd + nc * H * W;
+        for (int64_t oh = 0; oh < OH; ++oh) {
+            const int64_t hs = (oh * H) / OH, he = ((oh + 1) * H + OH - 1) / OH;   // floor / ceil
+            for (int64_t ow = 0; ow < OW; ++ow) {
+                const int64_t ws = (ow * W) / OW, we = ((ow + 1) * W + OW - 1) / OW;
+                float sum = 0.0f;
+                for (int64_t ih = hs; ih < he; ++ih)
+                    for (int64_t iw = ws; iw < we; ++iw) sum += plane[ih * W + iw];
+                od[nc * OH * OW + oh * OW + ow] = sum / static_cast<float>((he - hs) * (we - ws));
+            }
+        }
+    }
+    if (pool_needs_grad(input)) {
+        auto grad_fn = std::make_shared<AdaptiveAvgPool2dBackward>(N, C, H, W, OH, OW);
+        grad_fn->add_input_metadata(input);
+        torch::autograd::set_grad_fn(out, grad_fn);
+        out.set_requires_grad(true);
+    }
+    return out;
+}
+
+inline Tensor adaptive_max_pool2d_cpu(const Tensor& input, int64_t OH, int64_t OW) {
+    PT_CHECK_MSG(input.dim() == 4, "adaptive_max_pool2d: expected 4D input");
+    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "adaptive_max_pool2d: float32 input expected");
+    PT_CHECK_MSG(OH > 0 && OW > 0, "adaptive_max_pool2d: output size must be positive");
+    Tensor x = input.is_contiguous() ? input : input.contiguous();
+    const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    const bool need_grad = pool_needs_grad(input);
+    Tensor out = at::empty({N, C, OH, OW});
+    Tensor idx = need_grad ? at::empty({N, C, OH, OW}) : Tensor();
+    const float* xd = x.data_ptr<float>();
+    float* od = out.mutable_data_ptr<float>();
+    float* id = need_grad ? idx.mutable_data_ptr<float>() : nullptr;
+    for (int64_t nc = 0; nc < N * C; ++nc) {
+        const float* plane = xd + nc * H * W;
+        for (int64_t oh = 0; oh < OH; ++oh) {
+            const int64_t hs = (oh * H) / OH, he = ((oh + 1) * H + OH - 1) / OH;
+            for (int64_t ow = 0; ow < OW; ++ow) {
+                const int64_t ws = (ow * W) / OW, we = ((ow + 1) * W + OW - 1) / OW;
+                float best = -std::numeric_limits<float>::infinity();
+                int64_t bi = -1;
+                for (int64_t ih = hs; ih < he && !(bi >= 0 && std::isnan(best)); ++ih)
+                    for (int64_t iw = ws; iw < we; ++iw) {
+                        const float v = plane[ih * W + iw];
+                        if (bi < 0 || v > best || std::isnan(v)) { best = v; bi = ih * W + iw; if (std::isnan(v)) break; }
+                    }
+                const int64_t o = nc * OH * OW + oh * OW + ow;
+                od[o] = best;
+                if (id) id[o] = static_cast<float>(bi < 0 ? 0 : bi);
+            }
+        }
+    }
+    if (need_grad) {
+        auto grad_fn = std::make_shared<torch::autograd::MaxPool2dBackward>(idx, N, C, H, W);
+        grad_fn->add_input_metadata(input);
+        torch::autograd::set_grad_fn(out, grad_fn);
+        out.set_requires_grad(true);
+    }
+    return out;
+}
+
+// 1D pools reuse the 2D kernels on [N, C, 1, L] (reshape_autograd keeps the graph).
+inline Tensor as_2d(const Tensor& x3) {
+    PT_CHECK_MSG(x3.dim() == 3, "1D pooling: expected input [N, C, L]");
+    return torch::autograd::reshape_autograd(x3, {x3.size(0), x3.size(1), 1, x3.size(2)});
+}
+inline Tensor from_2d(const Tensor& y4) {
+    return torch::autograd::reshape_autograd(y4, {y4.size(0), y4.size(1), y4.size(3)});
+}
+
+#ifdef PT_USE_CUDA
+// Host computation with graph-preserving copies for CUDA inputs.
+template <typename F>
+inline Tensor pool_on_host(const Tensor& input, F&& f) {
+    Tensor y = f(to_device_autograd(input, c10::Device(c10::DeviceType::CPU)));
+    return to_device_autograd(y, input.device());
+}
+#endif
+
+} // namespace detail
 
 // ============================================================================
 // MaxPool1d
@@ -40,43 +284,14 @@ public:
 
     Tensor forward(const Tensor& input) override {
         // Input: [N, C, L]
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t in_length = input.size(2);
-
-        int64_t out_length;
-        if (ceil_mode_) {
-            out_length = static_cast<int64_t>(std::ceil(
-                (in_length + 2 * padding_ - dilation_ * (kernel_size_ - 1) - 1.0) / stride_ + 1));
-        } else {
-            out_length = (in_length + 2 * padding_ - dilation_ * (kernel_size_ - 1) - 1) / stride_ + 1;
-        }
-
-        Tensor output = at::empty({batch_size, channels, out_length});
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        // omp removed for LCC
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t ol = 0; ol < out_length; ++ol) {
-                    float max_val = -std::numeric_limits<float>::infinity();
-
-                    for (int64_t k = 0; k < kernel_size_; ++k) {
-                        int64_t il = ol * stride_ - padding_ + k * dilation_;
-                        if (il >= 0 && il < in_length) {
-                            int64_t in_idx = n * channels * in_length + c * in_length + il;
-                            max_val = std::max(max_val, in_data[in_idx]);
-                        }
-                    }
-
-                    int64_t out_idx = n * channels * out_length + c * out_length + ol;
-                    out_data[out_idx] = max_val;
-                }
-            }
-        }
-
-        return output;
+        auto f = [&](const Tensor& x) {
+            return detail::from_2d(detail::max_pool2d_cpu(detail::as_2d(x), {1, kernel_size_}, {1, stride_},
+                                                          {0, padding_}, {1, dilation_}, ceil_mode_));
+        };
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) return detail::pool_on_host(input, f);
+#endif
+        return f(input);
     }
 
     std::string extra_repr() const override {
@@ -118,96 +333,33 @@ public:
     Tensor forward(const Tensor& input) override {
         // Input: [N, C, H, W]
 #ifdef PT_USE_CUDA
-        // CUDA dispatch (only for dilation=1) — prefer cuDNN, else custom kernel.
-        if (input.is_cuda() && dilation_[0] == 1 && dilation_[1] == 1) {
+        if (input.is_cuda()) {
+            // Native CUDA / cuDNN forward only when no gradient is required (its
+            // backward is not wired) and when it computes the same shape.
+            if (!detail::pool_needs_grad(input) && !ceil_mode_ &&
+                dilation_[0] == 1 && dilation_[1] == 1) {
 #ifdef PT_USE_CUDNN
-            if (input.dtype() == c10::ScalarType::Float) {
-                return at::cudnn::cudnn_max_pool2d_forward(
-                    input,
-                    kernel_size_[0], kernel_size_[1],
-                    stride_[0], stride_[1],
-                    padding_[0], padding_[1]);
-            }
-#endif
-            return at::cuda_ops::max_pool2d_forward(
-                input,
-                static_cast<int>(kernel_size_[0]), static_cast<int>(kernel_size_[1]),
-                static_cast<int>(stride_[0]), static_cast<int>(stride_[1]),
-                static_cast<int>(padding_[0]), static_cast<int>(padding_[1])
-            );
-        }
-#endif
-
-        // CPU implementation
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t in_height = input.size(2);
-        int64_t in_width = input.size(3);
-
-        int64_t out_height = (in_height + 2 * padding_[0] - dilation_[0] * (kernel_size_[0] - 1) - 1) / stride_[0] + 1;
-        int64_t out_width = (in_width + 2 * padding_[1] - dilation_[1] * (kernel_size_[1] - 1) - 1) / stride_[1] + 1;
-
-        Tensor output = at::empty({batch_size, channels, out_height, out_width});
-        // Save argmax indices for backward (stored as float for tensor compatibility)
-        bool needs_grad = autograd::GradMode::is_enabled() && input.requires_grad();
-        Tensor indices;
-        float* idx_data = nullptr;
-        if (needs_grad) {
-            indices = at::empty({batch_size, channels, out_height, out_width});
-            idx_data = indices.mutable_data_ptr<float>();
-        }
-
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        // omp removed for LCC
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t oh = 0; oh < out_height; ++oh) {
-                    for (int64_t ow = 0; ow < out_width; ++ow) {
-                        float max_val = -std::numeric_limits<float>::infinity();
-                        int64_t max_spatial_idx = 0;
-
-                        for (int64_t kh = 0; kh < kernel_size_[0]; ++kh) {
-                            for (int64_t kw = 0; kw < kernel_size_[1]; ++kw) {
-                                int64_t ih = oh * stride_[0] - padding_[0] + kh * dilation_[0];
-                                int64_t iw = ow * stride_[1] - padding_[1] + kw * dilation_[1];
-
-                                if (ih >= 0 && ih < in_height && iw >= 0 && iw < in_width) {
-                                    int64_t in_idx = n * channels * in_height * in_width +
-                                                    c * in_height * in_width +
-                                                    ih * in_width + iw;
-                                    if (in_data[in_idx] > max_val) {
-                                        max_val = in_data[in_idx];
-                                        max_spatial_idx = ih * in_width + iw;
-                                    }
-                                }
-                            }
-                        }
-
-                        int64_t out_idx = n * channels * out_height * out_width +
-                                         c * out_height * out_width +
-                                         oh * out_width + ow;
-                        out_data[out_idx] = max_val;
-                        if (idx_data) {
-                            idx_data[out_idx] = static_cast<float>(max_spatial_idx);
-                        }
-                    }
+                if (input.dtype() == c10::ScalarType::Float) {
+                    return at::cudnn::cudnn_max_pool2d_forward(
+                        input,
+                        kernel_size_[0], kernel_size_[1],
+                        stride_[0], stride_[1],
+                        padding_[0], padding_[1]);
                 }
+#endif
+                return at::cuda_ops::max_pool2d_forward(
+                    input,
+                    static_cast<int>(kernel_size_[0]), static_cast<int>(kernel_size_[1]),
+                    static_cast<int>(stride_[0]), static_cast<int>(stride_[1]),
+                    static_cast<int>(padding_[0]), static_cast<int>(padding_[1])
+                );
             }
+            return detail::pool_on_host(input, [&](const Tensor& x) {
+                return detail::max_pool2d_cpu(x, kernel_size_, stride_, padding_, dilation_, ceil_mode_);
+            });
         }
-
-        // Wire autograd backward
-        if (needs_grad) {
-            auto grad_fn = std::make_shared<autograd::MaxPool2dBackward>(
-                indices, batch_size, channels, in_height, in_width
-            );
-            grad_fn->add_input_metadata(input);
-            autograd::set_grad_fn(output, grad_fn);
-            output.set_requires_grad(true);
-        }
-
-        return output;
+#endif
+        return detail::max_pool2d_cpu(input, kernel_size_, stride_, padding_, dilation_, ceil_mode_);
     }
 
     std::string extra_repr() const override {
@@ -254,39 +406,14 @@ public:
     {}
 
     Tensor forward(const Tensor& input) override {
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t in_length = input.size(2);
-
-        int64_t out_length = (in_length + 2 * padding_ - kernel_size_) / stride_ + 1;
-
-        Tensor output = at::zeros({batch_size, channels, out_length});
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t ol = 0; ol < out_length; ++ol) {
-                    float sum = 0.0f;
-                    int64_t count = 0;
-
-                    for (int64_t k = 0; k < kernel_size_; ++k) {
-                        int64_t il = ol * stride_ - padding_ + k;
-                        if (il >= 0 && il < in_length) {
-                            sum += in_data[n * channels * in_length + c * in_length + il];
-                            count++;
-                        } else if (count_include_pad_) {
-                            count++;
-                        }
-                    }
-
-                    out_data[n * channels * out_length + c * out_length + ol] =
-                        sum / static_cast<float>(count_include_pad_ ? kernel_size_ : std::max(count, int64_t(1)));
-                }
-            }
-        }
-
-        return output;
+        auto f = [&](const Tensor& x) {
+            return detail::from_2d(detail::avg_pool2d_cpu(detail::as_2d(x), {1, kernel_size_}, {1, stride_},
+                                                          {0, padding_}, ceil_mode_, count_include_pad_));
+        };
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) return detail::pool_on_host(input, f);
+#endif
+        return f(input);
     }
 
 private:
@@ -319,63 +446,13 @@ public:
     {}
 
     Tensor forward(const Tensor& input) override {
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t in_height = input.size(2);
-        int64_t in_width = input.size(3);
-
-        int64_t out_height = (in_height + 2 * padding_[0] - kernel_size_[0]) / stride_[0] + 1;
-        int64_t out_width = (in_width + 2 * padding_[1] - kernel_size_[1]) / stride_[1] + 1;
-
-        Tensor output = at::zeros({batch_size, channels, out_height, out_width});
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        int64_t pool_size = kernel_size_[0] * kernel_size_[1];
-
-        // omp removed for LCC
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t oh = 0; oh < out_height; ++oh) {
-                    for (int64_t ow = 0; ow < out_width; ++ow) {
-                        float sum = 0.0f;
-                        int64_t count = 0;
-
-                        for (int64_t kh = 0; kh < kernel_size_[0]; ++kh) {
-                            for (int64_t kw = 0; kw < kernel_size_[1]; ++kw) {
-                                int64_t ih = oh * stride_[0] - padding_[0] + kh;
-                                int64_t iw = ow * stride_[1] - padding_[1] + kw;
-
-                                if (ih >= 0 && ih < in_height && iw >= 0 && iw < in_width) {
-                                    sum += in_data[n * channels * in_height * in_width +
-                                                  c * in_height * in_width +
-                                                  ih * in_width + iw];
-                                    count++;
-                                }
-                            }
-                        }
-
-                        int64_t divisor = count_include_pad_ ? pool_size : std::max(count, int64_t(1));
-                        out_data[n * channels * out_height * out_width +
-                                c * out_height * out_width +
-                                oh * out_width + ow] = sum / static_cast<float>(divisor);
-                    }
-                }
-            }
-        }
-
-        // Wire autograd backward
-        if (autograd::GradMode::is_enabled() && input.requires_grad()) {
-            auto grad_fn = std::make_shared<autograd::AvgPool2dBackward>(
-                batch_size, channels, in_height, in_width,
-                kernel_size_, stride_, padding_, count_include_pad_
-            );
-            grad_fn->add_input_metadata(input);
-            autograd::set_grad_fn(output, grad_fn);
-            output.set_requires_grad(true);
-        }
-
-        return output;
+        auto f = [&](const Tensor& x) {
+            return detail::avg_pool2d_cpu(x, kernel_size_, stride_, padding_, ceil_mode_, count_include_pad_);
+        };
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) return detail::pool_on_host(input, f);
+#endif
+        return f(input);
     }
 
     // Accessors (ONNX export)
@@ -403,33 +480,13 @@ public:
         : Module("AdaptiveAvgPool1d"), output_size_(output_size) {}
 
     Tensor forward(const Tensor& input) override {
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t in_length = input.size(2);
-
-        Tensor output = at::zeros({batch_size, channels, output_size_});
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t ol = 0; ol < output_size_; ++ol) {
-                    // Compute input range for this output
-                    int64_t start = (ol * in_length) / output_size_;
-                    int64_t end = ((ol + 1) * in_length) / output_size_;
-
-                    float sum = 0.0f;
-                    for (int64_t il = start; il < end; ++il) {
-                        sum += in_data[n * channels * in_length + c * in_length + il];
-                    }
-
-                    out_data[n * channels * output_size_ + c * output_size_ + ol] =
-                        sum / static_cast<float>(end - start);
-                }
-            }
-        }
-
-        return output;
+        auto f = [&](const Tensor& x) {
+            return detail::from_2d(detail::adaptive_avg_pool2d_cpu(detail::as_2d(x), 1, output_size_));
+        };
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) return detail::pool_on_host(input, f);
+#endif
+        return f(input);
     }
 
 private:
@@ -451,58 +508,15 @@ public:
         , output_size_(output_size) {}
 
     Tensor forward(const Tensor& input) override {
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t in_height = input.size(2);
-        int64_t in_width = input.size(3);
-
+        auto f = [&](const Tensor& x) {
+            return detail::adaptive_avg_pool2d_cpu(x, output_size_[0], output_size_[1]);
+        };
 #ifdef PT_USE_CUDA
-        // CPU-fallback bounce: loop uses raw host pointers.
-        const bool on_cuda = input.is_cuda();
-        Tensor input_eff = on_cuda ? at::to_cpu(input) : input;
-#else
-        const Tensor& input_eff = input;
+        // No native kernel: host computation (graph kept across the copies; the
+        // previous bounce re-uploaded a detached result).
+        if (input.is_cuda()) return detail::pool_on_host(input, f);
 #endif
-
-        Tensor output = at::zeros({batch_size, channels, output_size_[0], output_size_[1]});
-        const float* in_data = input_eff.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t oh = 0; oh < output_size_[0]; ++oh) {
-                    for (int64_t ow = 0; ow < output_size_[1]; ++ow) {
-                        int64_t h_start = (oh * in_height) / output_size_[0];
-                        int64_t h_end = ((oh + 1) * in_height) / output_size_[0];
-                        int64_t w_start = (ow * in_width) / output_size_[1];
-                        int64_t w_end = ((ow + 1) * in_width) / output_size_[1];
-
-                        float sum = 0.0f;
-                        int64_t count = 0;
-
-                        for (int64_t ih = h_start; ih < h_end; ++ih) {
-                            for (int64_t iw = w_start; iw < w_end; ++iw) {
-                                sum += in_data[n * channels * in_height * in_width +
-                                              c * in_height * in_width +
-                                              ih * in_width + iw];
-                                count++;
-                            }
-                        }
-
-                        out_data[n * channels * output_size_[0] * output_size_[1] +
-                                c * output_size_[0] * output_size_[1] +
-                                oh * output_size_[1] + ow] = sum / static_cast<float>(count);
-                    }
-                }
-            }
-        }
-
-#ifdef PT_USE_CUDA
-        if (on_cuda) {
-            output = at::to_cuda(output);
-        }
-#endif
-        return output;
+        return f(input);
     }
 
 private:
@@ -520,44 +534,13 @@ public:
         , output_size_({output_size, output_size}) {}
 
     Tensor forward(const Tensor& input) override {
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t in_height = input.size(2);
-        int64_t in_width = input.size(3);
-
-        Tensor output = at::empty({batch_size, channels, output_size_[0], output_size_[1]});
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                for (int64_t oh = 0; oh < output_size_[0]; ++oh) {
-                    for (int64_t ow = 0; ow < output_size_[1]; ++ow) {
-                        int64_t h_start = (oh * in_height) / output_size_[0];
-                        int64_t h_end = ((oh + 1) * in_height) / output_size_[0];
-                        int64_t w_start = (ow * in_width) / output_size_[1];
-                        int64_t w_end = ((ow + 1) * in_width) / output_size_[1];
-
-                        float max_val = -std::numeric_limits<float>::infinity();
-
-                        for (int64_t ih = h_start; ih < h_end; ++ih) {
-                            for (int64_t iw = w_start; iw < w_end; ++iw) {
-                                float val = in_data[n * channels * in_height * in_width +
-                                                   c * in_height * in_width +
-                                                   ih * in_width + iw];
-                                max_val = std::max(max_val, val);
-                            }
-                        }
-
-                        out_data[n * channels * output_size_[0] * output_size_[1] +
-                                c * output_size_[0] * output_size_[1] +
-                                oh * output_size_[1] + ow] = max_val;
-                    }
-                }
-            }
-        }
-
-        return output;
+        auto f = [&](const Tensor& x) {
+            return detail::adaptive_max_pool2d_cpu(x, output_size_[0], output_size_[1]);
+        };
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) return detail::pool_on_host(input, f);
+#endif
+        return f(input);
     }
 
 private:

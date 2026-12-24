@@ -1,6 +1,8 @@
 #pragma once
 
 #include "torch/nn/module.h"
+#include "torch/nn/modules/autograd_helpers.h"
+#include "torch/csrc/autograd/autograd.h"
 #include "torch/csrc/autograd/autograd_meta.h"
 #include "torch/csrc/autograd/node.h"
 #include "torch/csrc/autograd/functions/ConvBackward.h"
@@ -15,6 +17,257 @@
 
 namespace torch {
 namespace nn {
+
+// ============================================================================
+// Shared normalization kernels (CPU, float32) with autograd wiring.
+// Audit A04: every normalization module used to read raw data_ptr of the input
+// assuming a contiguous layout, and several wired no backward at all
+// (BatchNorm1d, InstanceNorm2d, BatchNorm2d in eval mode, LayerNorm on CUDA).
+// All modules now route through the functions below; CUDA inputs are computed
+// on the host with graph-preserving device copies (detail::to_device_autograd).
+// ============================================================================
+namespace detail {
+
+inline bool norm_needs_grad(const Tensor& input, const Tensor& w, const Tensor& b) {
+    return torch::autograd::GradMode::is_enabled() &&
+           (input.requires_grad() || (w.defined() && w.requires_grad()) ||
+            (b.defined() && b.requires_grad()));
+}
+
+// Batch norm over x viewed as [N, C, S] (S = product of trailing dims).
+// training_stats: use batch statistics (and update running stats if rm/rv given)
+// otherwise normalise with running statistics.
+inline Tensor batch_norm_cpu(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                             Tensor* running_mean, Tensor* running_var,
+                             bool training_stats, double momentum, double eps) {
+    PT_CHECK_MSG(input.dim() >= 2, "BatchNorm: expected at least 2D input");
+    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "BatchNorm: float32 input expected");
+    const int64_t N = input.size(0);
+    const int64_t C = input.size(1);
+    const int64_t S = N * C > 0 ? input.numel() / (N * C) : 0;
+    PT_CHECK_MSG(!weight.defined() || weight.numel() == C, "BatchNorm: weight size mismatch");
+
+    // 4D [N, C, S, 1] view for the shared backward node; reshape_autograd makes a
+    // contiguous copy of a strided input and keeps the edge to `input`.
+    Tensor x4 = torch::autograd::reshape_autograd(input, {N, C, S, 1});
+    const float* xd = x4.data_ptr<float>();
+
+    std::vector<float> mean(C, 0.0f), var(C, 0.0f);
+    const int64_t count = N * S;
+    if (training_stats) {
+        for (int64_t c = 0; c < C; ++c) {
+            double sum = 0.0;
+            for (int64_t n = 0; n < N; ++n) {
+                const float* p = xd + (n * C + c) * S;
+                for (int64_t s = 0; s < S; ++s) sum += p[s];
+            }
+            mean[c] = static_cast<float>(sum / static_cast<double>(count));
+            double sq = 0.0;
+            for (int64_t n = 0; n < N; ++n) {
+                const float* p = xd + (n * C + c) * S;
+                for (int64_t s = 0; s < S; ++s) { const double d = p[s] - mean[c]; sq += d * d; }
+            }
+            var[c] = static_cast<float>(sq / static_cast<double>(count));   // biased (normalisation)
+        }
+        if (running_mean && running_var && running_mean->defined() && running_var->defined()) {
+            Tensor rm = running_mean->is_contiguous() ? *running_mean : running_mean->contiguous();
+            Tensor rv = running_var->is_contiguous() ? *running_var : running_var->contiguous();
+            float* rmd = rm.mutable_data_ptr<float>();
+            float* rvd = rv.mutable_data_ptr<float>();
+            const float mom = static_cast<float>(momentum);
+            for (int64_t c = 0; c < C; ++c) {
+                rmd[c] = (1.0f - mom) * rmd[c] + mom * mean[c];
+                // PyTorch stores the UNbiased variance in running_var
+                const float vu = count > 1 ? var[c] * static_cast<float>(count) / static_cast<float>(count - 1)
+                                           : var[c];
+                rvd[c] = (1.0f - mom) * rvd[c] + mom * vu;
+            }
+            if (!running_mean->is_contiguous()) running_mean->copy_(rm);
+            if (!running_var->is_contiguous()) running_var->copy_(rv);
+        }
+    } else {
+        PT_CHECK_MSG(running_mean && running_var && running_mean->defined() && running_var->defined(),
+                     "BatchNorm: running statistics are required in eval mode");
+        Tensor rm = running_mean->is_contiguous() ? *running_mean : running_mean->contiguous();
+        Tensor rv = running_var->is_contiguous() ? *running_var : running_var->contiguous();
+        for (int64_t c = 0; c < C; ++c) { mean[c] = rm.data_ptr<float>()[c]; var[c] = rv.data_ptr<float>()[c]; }
+    }
+
+    const bool need_grad = norm_needs_grad(input, weight, bias);
+
+    if (!training_stats && need_grad) {
+        // Eval mode is an affine map with constant statistics: compose it from
+        // autograd ops so input / weight / bias gradients are exact.
+        Tensor m4 = at::empty({1, C, 1, 1});
+        Tensor is4 = at::empty({1, C, 1, 1});
+        for (int64_t c = 0; c < C; ++c) {
+            m4.mutable_data_ptr<float>()[c] = mean[c];
+            is4.mutable_data_ptr<float>()[c] = 1.0f / std::sqrt(var[c] + static_cast<float>(eps));
+        }
+        namespace ag = torch::autograd;
+        Tensor y = ag::mul_autograd(ag::sub_autograd(x4, m4), is4);
+        if (weight.defined()) y = ag::mul_autograd(y, ag::reshape_autograd(weight, {1, C, 1, 1}));
+        if (bias.defined()) y = ag::add_autograd(y, ag::reshape_autograd(bias, {1, C, 1, 1}));
+        return ag::reshape_autograd(y, input.sizes());
+    }
+
+    Tensor out4 = at::empty({N, C, S, 1});
+    float* od = out4.mutable_data_ptr<float>();
+    Tensor wc = weight.defined() ? (weight.is_contiguous() ? weight : weight.contiguous()) : Tensor();
+    Tensor bc = bias.defined() ? (bias.is_contiguous() ? bias : bias.contiguous()) : Tensor();
+    const float* g = wc.defined() ? wc.data_ptr<float>() : nullptr;
+    const float* be = bc.defined() ? bc.data_ptr<float>() : nullptr;
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t c = 0; c < C; ++c) {
+            const float inv_std = 1.0f / std::sqrt(var[c] + static_cast<float>(eps));
+            const float gg = g ? g[c] : 1.0f;
+            const float bb = be ? be[c] : 0.0f;
+            const float* p = xd + (n * C + c) * S;
+            float* o = od + (n * C + c) * S;
+            for (int64_t s = 0; s < S; ++s) o[s] = (p[s] - mean[c]) * inv_std * gg + bb;
+        }
+    }
+
+    if (need_grad) {
+        auto grad_fn = std::make_shared<torch::autograd::BatchNorm2dBackward>(
+            x4.detach(), weight.defined() ? weight.detach() : Tensor(), mean, var, eps, weight.defined());
+        grad_fn->add_input_metadata(x4);
+        if (weight.defined()) {
+            grad_fn->add_input_metadata(weight);
+            grad_fn->add_input_metadata(bias);
+        }
+        torch::autograd::set_grad_fn(out4, grad_fn);
+        out4.set_requires_grad(true);
+    }
+    return torch::autograd::reshape_autograd(out4, input.sizes());
+}
+
+// Group norm over x viewed as [N, G, (C/G)*S]; affine per channel.
+inline Tensor group_norm_cpu(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                             int64_t num_groups, double eps) {
+    PT_CHECK_MSG(input.dim() >= 2, "GroupNorm: expected at least 2D input");
+    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "GroupNorm: float32 input expected");
+    const int64_t N = input.size(0);
+    const int64_t C = input.size(1);
+    PT_CHECK_MSG(num_groups > 0 && C % num_groups == 0, "GroupNorm: channels not divisible by groups");
+    PT_CHECK_MSG(!weight.defined() || weight.numel() == C, "GroupNorm: weight size mismatch");
+    const int64_t spatial = N * C > 0 ? input.numel() / (N * C) : 0;
+    const int64_t cpg = C / num_groups;
+
+    Tensor x = input.is_contiguous() ? input : input.contiguous();
+    const float* in_data = x.data_ptr<float>();
+    Tensor output = at::empty(x.sizes().vec());
+    float* out_data = output.mutable_data_ptr<float>();
+    Tensor wc = weight.defined() ? (weight.is_contiguous() ? weight : weight.contiguous()) : Tensor();
+    Tensor bc = bias.defined() ? (bias.is_contiguous() ? bias : bias.contiguous()) : Tensor();
+    const float* gamma = wc.defined() ? wc.data_ptr<float>() : nullptr;
+    const float* beta = bc.defined() ? bc.data_ptr<float>() : nullptr;
+
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t g = 0; g < num_groups; ++g) {
+            const int64_t count = cpg * spatial;
+            double sum = 0.0;
+            for (int64_t c = 0; c < cpg; ++c) {
+                const float* p = in_data + (n * C + g * cpg + c) * spatial;
+                for (int64_t s = 0; s < spatial; ++s) sum += p[s];
+            }
+            const float mean = static_cast<float>(sum / static_cast<double>(count));
+            double sq = 0.0;
+            for (int64_t c = 0; c < cpg; ++c) {
+                const float* p = in_data + (n * C + g * cpg + c) * spatial;
+                for (int64_t s = 0; s < spatial; ++s) { const double d = p[s] - mean; sq += d * d; }
+            }
+            const float var = static_cast<float>(sq / static_cast<double>(count));
+            const float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps));
+            for (int64_t c = 0; c < cpg; ++c) {
+                const int64_t ch = g * cpg + c;
+                const float gi = gamma ? gamma[ch] : 1.0f;
+                const float bi = beta ? beta[ch] : 0.0f;
+                const float* p = in_data + (n * C + ch) * spatial;
+                float* o = out_data + (n * C + ch) * spatial;
+                for (int64_t s = 0; s < spatial; ++s) o[s] = (p[s] - mean) * inv_std * gi + bi;
+            }
+        }
+    }
+
+    if (norm_needs_grad(input, weight, bias)) {
+        auto grad_fn = std::make_shared<::torch::autograd::GroupNormBackward>(
+            x.detach(), weight.defined() ? weight.detach() : Tensor(), num_groups, eps, weight.defined());
+        grad_fn->add_input_metadata(input);
+        if (weight.defined()) {
+            grad_fn->add_input_metadata(weight);
+            grad_fn->add_input_metadata(bias);
+        }
+        torch::autograd::set_grad_fn(output, grad_fn);
+        output.set_requires_grad(true);
+    }
+    return output;
+}
+
+// Layer norm over the trailing `normalized_shape` dims.
+inline Tensor layer_norm_cpu(const Tensor& input, const std::vector<int64_t>& normalized_shape,
+                             const Tensor& weight, const Tensor& bias, double eps) {
+    const int64_t norm_dims = static_cast<int64_t>(normalized_shape.size());
+    PT_CHECK_MSG(input.dim() >= norm_dims,
+        "LayerNorm: input dim (", input.dim(), ") < normalized_shape dims (", norm_dims, ")");
+    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "LayerNorm: float32 input expected");
+    const int64_t batch_dims = input.dim() - norm_dims;
+    int64_t norm_size = 1;
+    for (int64_t i = 0; i < norm_dims; ++i) {
+        PT_CHECK_MSG(input.size(batch_dims + i) == normalized_shape[i],
+                     "LayerNorm: input trailing shape does not match normalized_shape");
+        norm_size *= normalized_shape[i];
+    }
+    const int64_t batch_size = norm_size > 0 ? input.numel() / norm_size : 0;
+
+    Tensor x = input.is_contiguous() ? input : input.contiguous();
+    const float* in_data = x.data_ptr<float>();
+    Tensor output = at::empty(x.sizes().vec());
+    float* out_data = output.mutable_data_ptr<float>();
+    Tensor wc = weight.defined() ? (weight.is_contiguous() ? weight : weight.contiguous()) : Tensor();
+    Tensor bc = bias.defined() ? (bias.is_contiguous() ? bias : bias.contiguous()) : Tensor();
+    const float* gamma = wc.defined() ? wc.data_ptr<float>() : nullptr;
+    const float* beta = bc.defined() ? bc.data_ptr<float>() : nullptr;
+
+    for (int64_t b = 0; b < batch_size; ++b) {
+        const float* p = in_data + b * norm_size;
+        float* o = out_data + b * norm_size;
+        float sum = 0.0f;
+        for (int64_t i = 0; i < norm_size; ++i) sum += p[i];
+        const float mean = sum / static_cast<float>(norm_size);
+        float sum_sq = 0.0f;
+        for (int64_t i = 0; i < norm_size; ++i) { const float d = p[i] - mean; sum_sq += d * d; }
+        const float var = sum_sq / static_cast<float>(norm_size);
+        const float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps));
+        for (int64_t i = 0; i < norm_size; ++i) {
+            const float g = gamma ? gamma[i] : 1.0f;
+            const float bi = beta ? beta[i] : 0.0f;
+            o[i] = (p[i] - mean) * inv_std * g + bi;
+        }
+    }
+
+    if (norm_needs_grad(input, weight, bias)) {
+        auto grad_fn = std::make_shared<::torch::autograd::LayerNormBackward>(
+            x.detach(), weight.defined() ? weight.detach() : Tensor(), norm_size, eps,
+            weight.defined(), normalized_shape);
+        grad_fn->add_input_metadata(input);
+        if (weight.defined()) {
+            grad_fn->add_input_metadata(weight);
+            grad_fn->add_input_metadata(bias);
+        }
+        torch::autograd::set_grad_fn(output, grad_fn);
+        output.set_requires_grad(true);
+    }
+    return output;
+}
+
+#ifdef PT_USE_CUDA
+inline Tensor host_copy(const Tensor& t) {
+    return to_device_autograd(t, c10::Device(c10::DeviceType::CPU));
+}
+#endif
+
+} // namespace detail
 
 // ============================================================================
 // BatchNorm1d
@@ -52,89 +305,23 @@ public:
     }
 
     Tensor forward(const Tensor& input) override {
-        // Input shape: [N, C] or [N, C, L]
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t spatial = input.dim() > 2 ? input.size(2) : 1;
-
-        Tensor output = input.clone();
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = input.data_ptr<float>();
-
-        Buffer* running_mean_buf = get_buffer("running_mean");
-        Buffer* running_var_buf = get_buffer("running_var");
-
-        std::vector<float> mean(channels, 0.0f);
-        std::vector<float> var(channels, 0.0f);
-
-        if (is_training() || !track_running_stats_) {
-            // Compute batch statistics
-            int64_t count = batch_size * spatial;
-
-            for (int64_t c = 0; c < channels; ++c) {
-                float sum = 0.0f;
-                for (int64_t n = 0; n < batch_size; ++n) {
-                    for (int64_t s = 0; s < spatial; ++s) {
-                        int64_t idx = n * channels * spatial + c * spatial + s;
-                        sum += in_data[idx];
-                    }
-                }
-                mean[c] = sum / static_cast<float>(count);
-            }
-
-            for (int64_t c = 0; c < channels; ++c) {
-                float sum_sq = 0.0f;
-                for (int64_t n = 0; n < batch_size; ++n) {
-                    for (int64_t s = 0; s < spatial; ++s) {
-                        int64_t idx = n * channels * spatial + c * spatial + s;
-                        float diff = in_data[idx] - mean[c];
-                        sum_sq += diff * diff;
-                    }
-                }
-                var[c] = sum_sq / static_cast<float>(count);
-            }
-
-            // Update running stats
-            if (track_running_stats_ && is_training()) {
-                float* rm = running_mean_buf->data().mutable_data_ptr<float>();
-                float* rv = running_var_buf->data().mutable_data_ptr<float>();
-                float mom = static_cast<float>(momentum_);
-
-                for (int64_t c = 0; c < channels; ++c) {
-                    rm[c] = (1.0f - mom) * rm[c] + mom * mean[c];
-                    // PyTorch stores UNbiased variance in running_var
-                    float var_unbiased = (count > 1) ? var[c] * static_cast<float>(count) / static_cast<float>(count - 1) : var[c];
-                    rv[c] = (1.0f - mom) * rv[c] + mom * var_unbiased;
-                }
-            }
-        } else {
-            // Use running statistics
-            const float* rm = running_mean_buf->data().data_ptr<float>();
-            const float* rv = running_var_buf->data().data_ptr<float>();
-            for (int64_t c = 0; c < channels; ++c) {
-                mean[c] = rm[c];
-                var[c] = rv[c];
+        PT_CHECK_MSG(input.dim() == 2 || input.dim() == 3,
+                     "BatchNorm1d: expected 2D or 3D input (N, C) / (N, C, L)");
+        PT_CHECK_MSG(input.size(1) == num_features_, "BatchNorm1d: channel dimension mismatch");
+        Tensor w = affine_ ? get_parameter("weight")->data() : Tensor();
+        Tensor b = affine_ ? get_parameter("bias")->data() : Tensor();
+        const bool use_batch_stats = is_training() || !track_running_stats_;
+        Buffer* rm = track_running_stats_ ? get_buffer("running_mean") : nullptr;
+        Buffer* rv = track_running_stats_ ? get_buffer("running_var") : nullptr;
+        if (track_running_stats_ && is_training()) {
+            Buffer* nb = get_buffer("num_batches_tracked");
+            if (nb && nb->defined()) {
+                Tensor t = nb->data().is_cpu() ? nb->data() : detail::copy_to_device(nb->data(), c10::Device(c10::DeviceType::CPU));
+                t.mutable_data_ptr<float>()[0] += 1.0f;
+                if (!nb->data().is_cpu()) nb->set_data(detail::copy_to_device(t, nb->data().device()));
             }
         }
-
-        // Normalize
-        const float* gamma = affine_ ? get_parameter("weight")->data().data_ptr<float>() : nullptr;
-        const float* beta = affine_ ? get_parameter("bias")->data().data_ptr<float>() : nullptr;
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                float inv_std = 1.0f / std::sqrt(var[c] + static_cast<float>(eps_));
-                float g = affine_ ? gamma[c] : 1.0f;
-                float b = affine_ ? beta[c] : 0.0f;
-
-                for (int64_t s = 0; s < spatial; ++s) {
-                    int64_t idx = n * channels * spatial + c * spatial + s;
-                    out_data[idx] = (in_data[idx] - mean[c]) * inv_std * g + b;
-                }
-            }
-        }
-
-        return output;
+        return run(input, w, b, rm, rv, use_batch_stats);
     }
 
     std::string extra_repr() const override {
@@ -149,6 +336,29 @@ public:
     int64_t num_features() const { return num_features_; }
 
 private:
+    Tensor run(const Tensor& input, const Tensor& w, const Tensor& b,
+               Buffer* rm_buf, Buffer* rv_buf, bool use_batch_stats) {
+        const bool update = use_batch_stats && is_training() && rm_buf && rv_buf;
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) {
+            const c10::Device host(c10::DeviceType::CPU);
+            Tensor rm = rm_buf ? detail::copy_to_device(rm_buf->data(), host) : Tensor();
+            Tensor rv = rv_buf ? detail::copy_to_device(rv_buf->data(), host) : Tensor();
+            Tensor y = detail::batch_norm_cpu(detail::host_copy(input), detail::host_copy(w), detail::host_copy(b),
+                                              rm_buf ? &rm : nullptr, rv_buf ? &rv : nullptr,
+                                              use_batch_stats, momentum_, eps_);
+            if (update) {
+                rm_buf->set_data(detail::copy_to_device(rm, rm_buf->data().device()));
+                rv_buf->set_data(detail::copy_to_device(rv, rv_buf->data().device()));
+            }
+            return detail::to_device_autograd(y, input.device());
+        }
+#endif
+        Tensor* rm = (rm_buf && (update || !use_batch_stats)) ? &rm_buf->data() : nullptr;
+        Tensor* rv = (rv_buf && (update || !use_batch_stats)) ? &rv_buf->data() : nullptr;
+        return detail::batch_norm_cpu(input, w, b, rm, rv, use_batch_stats, momentum_, eps_);
+    }
+
     int64_t num_features_;
     double eps_;
     double momentum_;
@@ -188,218 +398,60 @@ public:
     }
 
     Tensor forward(const Tensor& input) override {
+        PT_CHECK_MSG(input.dim() == 4, "BatchNorm2d: expected 4D input (N, C, H, W)");
+        PT_CHECK_MSG(input.size(1) == num_features_, "BatchNorm2d: channel dimension mismatch");
+        Tensor w = affine_ ? get_parameter("weight")->data() : Tensor();
+        Tensor b = affine_ ? get_parameter("bias")->data() : Tensor();
+        const bool use_batch_stats = is_training() || !track_running_stats_;
+        Buffer* rm_buf = track_running_stats_ ? get_buffer("running_mean") : nullptr;
+        Buffer* rv_buf = track_running_stats_ ? get_buffer("running_var") : nullptr;
+        const bool update = use_batch_stats && is_training() && rm_buf && rv_buf;
 #ifdef PT_USE_CUDA
-        // CUDA dispatch: prefer cuDNN (inference + training), fall back to custom kernel.
-        if (input.is_cuda() && track_running_stats_) {
-            Buffer* rm_buf = get_buffer("running_mean");
-            Buffer* rv_buf = get_buffer("running_var");
-            Tensor gamma = affine_ ? get_parameter("weight")->data() : at::ones({num_features_});
-            Tensor beta = affine_ ? get_parameter("bias")->data() : at::zeros({num_features_});
-
-            if (!gamma.is_cuda()) gamma = at::to_cuda(gamma);
-            if (!beta.is_cuda()) beta = at::to_cuda(beta);
-            Tensor rm = rm_buf->data().is_cuda() ? rm_buf->data() : at::to_cuda(rm_buf->data());
-            Tensor rv = rv_buf->data().is_cuda() ? rv_buf->data() : at::to_cuda(rv_buf->data());
-
+        if (input.is_cuda()) {
+            // Native CUDA / cuDNN kernels are forward-only here (their backward is not
+            // wired): use them only when no gradient is required.
+            if (!detail::norm_needs_grad(input, w, b) && track_running_stats_) {
+                Tensor gamma = affine_ ? w : at::ones({num_features_});
+                Tensor beta = affine_ ? b : at::zeros({num_features_});
+                if (!gamma.is_cuda()) gamma = at::to_cuda(gamma);
+                if (!beta.is_cuda()) beta = at::to_cuda(beta);
+                Tensor rm = rm_buf->data().is_cuda() ? rm_buf->data() : at::to_cuda(rm_buf->data());
+                Tensor rv = rv_buf->data().is_cuda() ? rv_buf->data() : at::to_cuda(rv_buf->data());
 #ifdef PT_USE_CUDNN
-            if (input.dtype() == c10::ScalarType::Float) {
-                if (is_training()) {
-                    auto [out, save_mean, save_var] = at::cudnn::cudnn_batch_norm_forward_training(
-                        input, gamma, beta, rm, rv, momentum_, eps_);
-                    return out;
-                } else {
-                    return at::cudnn::cudnn_batch_norm_forward_inference(
-                        input, gamma, beta, rm, rv, eps_);
-                }
-            }
-#endif
-            if (!is_training()) {
-                return at::cuda_ops::batch_norm2d_forward(
-                    input, gamma, beta, rm, rv, static_cast<float>(eps_));
-            }
-            // Training without cuDNN: fall through to CPU reference.
-        }
-#endif
-        // Input: [N, C, H, W]
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t height = input.size(2);
-        int64_t width = input.size(3);
-        int64_t spatial = height * width;
-
-#ifdef PT_USE_CUDA
-        // CPU-fallback bounce: the loop body below uses raw host pointers.
-        // For CUDA tensors, copy to CPU, compute, then copy back + re-wire
-        // running_mean / running_var (which may also live on CUDA).
-        const bool on_cuda = input.is_cuda();
-        Tensor input_eff = on_cuda ? at::to_cpu(input) : input;
-        Tensor output = input_eff.clone();
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = input_eff.data_ptr<float>();
-#else
-        Tensor output = input.clone();
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = input.data_ptr<float>();
-#endif
-
-        std::vector<float> mean(channels, 0.0f);
-        std::vector<float> var(channels, 0.0f);
-
-        if (is_training() || !track_running_stats_) {
-            int64_t count = batch_size * spatial;
-
-            // Compute mean
-            for (int64_t c = 0; c < channels; ++c) {
-                float sum = 0.0f;
-                for (int64_t n = 0; n < batch_size; ++n) {
-                    for (int64_t h = 0; h < height; ++h) {
-                        for (int64_t w = 0; w < width; ++w) {
-                            int64_t idx = n * channels * spatial + c * spatial + h * width + w;
-                            sum += in_data[idx];
-                        }
+                if (input.dtype() == c10::ScalarType::Float) {
+                    if (is_training()) {
+                        auto [out, save_mean, save_var] = at::cudnn::cudnn_batch_norm_forward_training(
+                            input, gamma, beta, rm, rv, momentum_, eps_);
+                        return out;
+                    } else {
+                        return at::cudnn::cudnn_batch_norm_forward_inference(
+                            input, gamma, beta, rm, rv, eps_);
                     }
                 }
-                mean[c] = sum / static_cast<float>(count);
-            }
-
-            // Compute variance
-            for (int64_t c = 0; c < channels; ++c) {
-                float sum_sq = 0.0f;
-                for (int64_t n = 0; n < batch_size; ++n) {
-                    for (int64_t h = 0; h < height; ++h) {
-                        for (int64_t w = 0; w < width; ++w) {
-                            int64_t idx = n * channels * spatial + c * spatial + h * width + w;
-                            float diff = in_data[idx] - mean[c];
-                            sum_sq += diff * diff;
-                        }
-                    }
-                }
-                var[c] = sum_sq / static_cast<float>(count);
-            }
-
-            // Update running stats
-            if (track_running_stats_ && is_training()) {
-                Buffer* rm_buf = get_buffer("running_mean");
-                Buffer* rv_buf = get_buffer("running_var");
-#ifdef PT_USE_CUDA
-                // If running stats live on CUDA, bounce: read to CPU, update, write back.
-                Tensor rm_cpu = rm_buf->data().is_cuda() ? at::to_cpu(rm_buf->data()) : rm_buf->data();
-                Tensor rv_cpu = rv_buf->data().is_cuda() ? at::to_cpu(rv_buf->data()) : rv_buf->data();
-                float* rm = rm_cpu.mutable_data_ptr<float>();
-                float* rv = rv_cpu.mutable_data_ptr<float>();
-#else
-                float* rm = rm_buf->data().mutable_data_ptr<float>();
-                float* rv = rv_buf->data().mutable_data_ptr<float>();
 #endif
-                float mom = static_cast<float>(momentum_);
-
-                for (int64_t c = 0; c < channels; ++c) {
-                    rm[c] = (1.0f - mom) * rm[c] + mom * mean[c];
-                    // PyTorch stores UNbiased variance in running_var
-                    float var_unbiased = (count > 1) ? var[c] * static_cast<float>(count) / static_cast<float>(count - 1) : var[c];
-                    rv[c] = (1.0f - mom) * rv[c] + mom * var_unbiased;
-                }
-#ifdef PT_USE_CUDA
-                // Write running stats back to CUDA if they live there.
-                // Use raw cudaMemcpy to avoid Tensor::copy_() (which has CUDA issues).
-                if (rm_buf->data().is_cuda()) {
-                    c10::cuda::cuda_memcpy_h2d(
-                        rm_buf->data().mutable_data_ptr(),
-                        rm_cpu.data_ptr(),
-                        rm_cpu.nbytes(), nullptr);
-                }
-                if (rv_buf->data().is_cuda()) {
-                    c10::cuda::cuda_memcpy_h2d(
-                        rv_buf->data().mutable_data_ptr(),
-                        rv_cpu.data_ptr(),
-                        rv_cpu.nbytes(), nullptr);
-                }
-#endif
-            }
-        } else {
-            Buffer* rm_buf = get_buffer("running_mean");
-            Buffer* rv_buf = get_buffer("running_var");
-#ifdef PT_USE_CUDA
-            Tensor rm_cpu = rm_buf->data().is_cuda() ? at::to_cpu(rm_buf->data()) : rm_buf->data();
-            Tensor rv_cpu = rv_buf->data().is_cuda() ? at::to_cpu(rv_buf->data()) : rv_buf->data();
-            const float* rm = rm_cpu.data_ptr<float>();
-            const float* rv = rv_cpu.data_ptr<float>();
-#else
-            const float* rm = rm_buf->data().data_ptr<float>();
-            const float* rv = rv_buf->data().data_ptr<float>();
-#endif
-            for (int64_t c = 0; c < channels; ++c) {
-                mean[c] = rm[c];
-                var[c] = rv[c];
-            }
-        }
-
-        // Normalize
-#ifdef PT_USE_CUDA
-        Tensor w_cpu, b_cpu;
-        const float* gamma = nullptr;
-        const float* beta = nullptr;
-        if (affine_) {
-            Tensor w = get_parameter("weight")->data();
-            Tensor b = get_parameter("bias")->data();
-            w_cpu = w.is_cuda() ? at::to_cpu(w) : w;
-            b_cpu = b.is_cuda() ? at::to_cpu(b) : b;
-            gamma = w_cpu.data_ptr<float>();
-            beta  = b_cpu.data_ptr<float>();
-        }
-#else
-        const float* gamma = affine_ ? get_parameter("weight")->data().data_ptr<float>() : nullptr;
-        const float* beta = affine_ ? get_parameter("bias")->data().data_ptr<float>() : nullptr;
-#endif
-
-        // omp removed for LCC
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                float inv_std = 1.0f / std::sqrt(var[c] + static_cast<float>(eps_));
-                float g = affine_ ? gamma[c] : 1.0f;
-                float b = affine_ ? beta[c] : 0.0f;
-
-                for (int64_t h = 0; h < height; ++h) {
-                    for (int64_t w = 0; w < width; ++w) {
-                        int64_t idx = n * channels * spatial + c * spatial + h * width + w;
-                        out_data[idx] = (in_data[idx] - mean[c]) * inv_std * g + b;
-                    }
+                if (!is_training()) {
+                    return at::cuda_ops::batch_norm2d_forward(
+                        input, gamma, beta, rm, rv, static_cast<float>(eps_));
                 }
             }
-        }
-
-#ifdef PT_USE_CUDA
-        // Move output back to CUDA if the user handed us a CUDA tensor.
-        // Do this BEFORE wiring autograd so grad_fn attaches to the returned tensor.
-        if (on_cuda) {
-            output = at::to_cuda(output);
+            // Gradient required (or training without cuDNN): host computation with a
+            // graph-preserving bounce; running statistics are written back.
+            const c10::Device host(c10::DeviceType::CPU);
+            Tensor rm = rm_buf ? detail::copy_to_device(rm_buf->data(), host) : Tensor();
+            Tensor rv = rv_buf ? detail::copy_to_device(rv_buf->data(), host) : Tensor();
+            Tensor y = detail::batch_norm_cpu(detail::host_copy(input), detail::host_copy(w), detail::host_copy(b),
+                                              rm_buf ? &rm : nullptr, rv_buf ? &rv : nullptr,
+                                              use_batch_stats, momentum_, eps_);
+            if (update) {
+                rm_buf->set_data(detail::copy_to_device(rm, rm_buf->data().device()));
+                rv_buf->set_data(detail::copy_to_device(rv, rv_buf->data().device()));
+            }
+            return detail::to_device_autograd(y, input.device());
         }
 #endif
-
-        // Wire autograd backward
-        if (autograd::GradMode::is_enabled() && is_training()) {
-            bool needs_grad = input.requires_grad();
-            if (affine_) {
-                needs_grad = needs_grad ||
-                    get_parameter("weight")->data().requires_grad() ||
-                    get_parameter("bias")->data().requires_grad();
-            }
-            if (needs_grad) {
-                Tensor weight_tensor = affine_ ? get_parameter("weight")->data() : Tensor();
-                auto grad_fn = std::make_shared<autograd::BatchNorm2dBackward>(
-                    input, weight_tensor, mean, var, eps_, affine_
-                );
-                grad_fn->add_input_metadata(input);
-                if (affine_) {
-                    grad_fn->add_input_metadata(get_parameter("weight")->data());
-                    grad_fn->add_input_metadata(get_parameter("bias")->data());
-                }
-                autograd::set_grad_fn(output, grad_fn);
-                output.set_requires_grad(true);
-            }
-        }
-
-        return output;
+        Tensor* rm = (rm_buf && (update || !use_batch_stats)) ? &rm_buf->data() : nullptr;
+        Tensor* rv = (rv_buf && (update || !use_batch_stats)) ? &rv_buf->data() : nullptr;
+        return detail::batch_norm_cpu(input, w, b, rm, rv, use_batch_stats, momentum_, eps_);
     }
 
     std::string extra_repr() const override {
@@ -443,123 +495,26 @@ public:
         , elementwise_affine_(elementwise_affine)
     {
         if (elementwise_affine_) {
-            int64_t numel = 1;
-            for (auto s : normalized_shape_) numel *= s;
-
             register_parameter("weight", Parameter(at::ones(normalized_shape_)));
             register_parameter("bias", Parameter(at::zeros(normalized_shape_)));
         }
     }
 
     Tensor forward(const Tensor& input) override {
-        // Normalize over the last D dimensions
-        int64_t norm_dims = static_cast<int64_t>(normalized_shape_.size());
-        PT_CHECK_MSG(input.dim() >= norm_dims,
-            "LayerNorm: input dim (", input.dim(), ") < normalized_shape dims (", norm_dims, ")");
-        int64_t batch_dims = input.dim() - norm_dims;
-
-        // Compute number of elements in batch and norm dimensions
-        int64_t batch_size = 1;
-        for (int64_t i = 0; i < batch_dims; ++i) {
-            batch_size *= input.size(i);
-        }
-
-        int64_t norm_size = 1;
-        for (int64_t i = batch_dims; i < input.dim(); ++i) {
-            norm_size *= input.size(i);
-        }
-
+        Tensor w = elementwise_affine_ ? get_parameter("weight")->data() : Tensor();
+        Tensor b = elementwise_affine_ ? get_parameter("bias")->data() : Tensor();
 #ifdef PT_USE_CUDA
-        // CPU-fallback bounce: no native LayerNorm CUDA kernel yet, and the
-        // body below uses raw host pointers. For CUDA tensors, copy to CPU,
-        // compute, then copy back. Autograd graph is intentionally not wired
-        // across the device bounce (forward correctness only — see TEST_PLAN §5.9).
-        const bool on_cuda = input.is_cuda();
-        Tensor input_eff = on_cuda ? at::to_cpu(input) : input;
-        Tensor output = input_eff.clone();
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = input_eff.data_ptr<float>();
-
-        Tensor gamma_tensor, beta_tensor;
-        const float* gamma = nullptr;
-        const float* beta = nullptr;
-        if (elementwise_affine_) {
-            Tensor w = get_parameter("weight")->data();
-            Tensor b = get_parameter("bias")->data();
-            gamma_tensor = w.is_cuda() ? at::to_cpu(w) : w;
-            beta_tensor  = b.is_cuda() ? at::to_cpu(b) : b;
-            gamma = gamma_tensor.data_ptr<float>();
-            beta  = beta_tensor.data_ptr<float>();
-        }
-#else
-        Tensor output = input.clone();
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = input.data_ptr<float>();
-
-        const float* gamma = elementwise_affine_ ? get_parameter("weight")->data().data_ptr<float>() : nullptr;
-        const float* beta = elementwise_affine_ ? get_parameter("bias")->data().data_ptr<float>() : nullptr;
-#endif
-
-        // Normalize each batch element
-        for (int64_t b = 0; b < batch_size; ++b) {
-            int64_t offset = b * norm_size;
-
-            // Compute mean
-            float sum = 0.0f;
-            for (int64_t i = 0; i < norm_size; ++i) {
-                sum += in_data[offset + i];
-            }
-            float mean = sum / static_cast<float>(norm_size);
-
-            // Compute variance
-            float sum_sq = 0.0f;
-            for (int64_t i = 0; i < norm_size; ++i) {
-                float diff = in_data[offset + i] - mean;
-                sum_sq += diff * diff;
-            }
-            float var = sum_sq / static_cast<float>(norm_size);
-            float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps_));
-
-            // Normalize
-            for (int64_t i = 0; i < norm_size; ++i) {
-                float g = elementwise_affine_ ? gamma[i] : 1.0f;
-                float bi = elementwise_affine_ ? beta[i] : 0.0f;
-                out_data[offset + i] = (in_data[offset + i] - mean) * inv_std * g + bi;
-            }
-        }
-
-#ifdef PT_USE_CUDA
-        // Move output back to CUDA if input was on CUDA. Skip autograd wiring
-        // because the device bounce already detaches the grad chain.
-        if (on_cuda) {
-            return at::to_cuda(output);
+        if (input.is_cuda()) {
+            // R04: no native LayerNorm CUDA kernel. The host bounce used to return
+            // at::to_cuda(output) BEFORE any autograd wiring, so input / weight /
+            // bias never received gradients on CUDA. The copies are now
+            // differentiable and the CPU kernel wires LayerNormBackward.
+            Tensor y = detail::layer_norm_cpu(detail::host_copy(input), normalized_shape_,
+                                              detail::host_copy(w), detail::host_copy(b), eps_);
+            return detail::to_device_autograd(y, input.device());
         }
 #endif
-
-        // Wire autograd backward (CPU path only — CUDA path above returns early).
-        if (autograd::GradMode::is_enabled()) {
-            bool needs_grad = input.requires_grad();
-            if (elementwise_affine_) {
-                needs_grad = needs_grad ||
-                    get_parameter("weight")->data().requires_grad() ||
-                    get_parameter("bias")->data().requires_grad();
-            }
-            if (needs_grad) {
-                Tensor weight_tensor = elementwise_affine_ ? get_parameter("weight")->data() : Tensor();
-                auto grad_fn = std::make_shared<::torch::autograd::LayerNormBackward>(
-                    input, weight_tensor, norm_size, eps_, elementwise_affine_
-                );
-                grad_fn->add_input_metadata(input);
-                if (elementwise_affine_) {
-                    grad_fn->add_input_metadata(get_parameter("weight")->data());
-                    grad_fn->add_input_metadata(get_parameter("bias")->data());
-                }
-                autograd::set_grad_fn(output, grad_fn);
-                output.set_requires_grad(true);
-            }
-        }
-
-        return output;
+        return detail::layer_norm_cpu(input, normalized_shape_, w, b, eps_);
     }
 
     std::string extra_repr() const override {
@@ -573,6 +528,9 @@ public:
         if (!elementwise_affine_) ss << ", elementwise_affine=False";
         return ss.str();
     }
+
+    const std::vector<int64_t>& normalized_shape() const { return normalized_shape_; }
+    double eps() const { return eps_; }
 
 private:
     std::vector<int64_t> normalized_shape_;
@@ -611,85 +569,18 @@ public:
     }
 
     Tensor forward(const Tensor& input) override {
-        // Input: [N, C, *]
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t spatial = input.numel() / (batch_size * channels);
-
-        int64_t channels_per_group = channels / num_groups_;
-
-        Tensor output = input.clone();
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = input.data_ptr<float>();
-
-        const float* gamma = affine_ ? get_parameter("weight")->data().data_ptr<float>() : nullptr;
-        const float* beta = affine_ ? get_parameter("bias")->data().data_ptr<float>() : nullptr;
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t g = 0; g < num_groups_; ++g) {
-                // Compute mean and variance for this group
-                float sum = 0.0f;
-                int64_t count = channels_per_group * spatial;
-
-                for (int64_t c = 0; c < channels_per_group; ++c) {
-                    int64_t channel = g * channels_per_group + c;
-                    for (int64_t s = 0; s < spatial; ++s) {
-                        int64_t idx = n * channels * spatial + channel * spatial + s;
-                        sum += in_data[idx];
-                    }
-                }
-                float mean = sum / static_cast<float>(count);
-
-                float sum_sq = 0.0f;
-                for (int64_t c = 0; c < channels_per_group; ++c) {
-                    int64_t channel = g * channels_per_group + c;
-                    for (int64_t s = 0; s < spatial; ++s) {
-                        int64_t idx = n * channels * spatial + channel * spatial + s;
-                        float diff = in_data[idx] - mean;
-                        sum_sq += diff * diff;
-                    }
-                }
-                float var = sum_sq / static_cast<float>(count);
-                float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps_));
-
-                // Normalize
-                for (int64_t c = 0; c < channels_per_group; ++c) {
-                    int64_t channel = g * channels_per_group + c;
-                    float gi = affine_ ? gamma[channel] : 1.0f;
-                    float bi = affine_ ? beta[channel] : 0.0f;
-
-                    for (int64_t s = 0; s < spatial; ++s) {
-                        int64_t idx = n * channels * spatial + channel * spatial + s;
-                        out_data[idx] = (in_data[idx] - mean) * inv_std * gi + bi;
-                    }
-                }
-            }
+        PT_CHECK_MSG(input.dim() >= 2 && input.size(1) == num_channels_,
+                     "GroupNorm: expected input (N, C, *) with C == num_channels");
+        Tensor w = affine_ ? get_parameter("weight")->data() : Tensor();
+        Tensor b = affine_ ? get_parameter("bias")->data() : Tensor();
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) {
+            Tensor y = detail::group_norm_cpu(detail::host_copy(input), detail::host_copy(w),
+                                              detail::host_copy(b), num_groups_, eps_);
+            return detail::to_device_autograd(y, input.device());
         }
-
-        // Wire autograd backward
-        if (autograd::GradMode::is_enabled()) {
-            bool needs_grad = input.requires_grad();
-            if (affine_) {
-                needs_grad = needs_grad ||
-                    get_parameter("weight")->data().requires_grad() ||
-                    get_parameter("bias")->data().requires_grad();
-            }
-            if (needs_grad) {
-                Tensor weight_tensor = affine_ ? get_parameter("weight")->data() : Tensor();
-                auto grad_fn = std::make_shared<::torch::autograd::GroupNormBackward>(
-                    input, weight_tensor, num_groups_, eps_, affine_
-                );
-                grad_fn->add_input_metadata(input);
-                if (affine_) {
-                    grad_fn->add_input_metadata(get_parameter("weight")->data());
-                    grad_fn->add_input_metadata(get_parameter("bias")->data());
-                }
-                autograd::set_grad_fn(output, grad_fn);
-                output.set_requires_grad(true);
-            }
-        }
-
-        return output;
+#endif
+        return detail::group_norm_cpu(input, w, b, num_groups_, eps_);
     }
 
     std::string extra_repr() const override {
@@ -710,6 +601,8 @@ private:
 // InstanceNorm2d
 // ============================================================================
 // Instance Normalization - normalizes each channel of each sample independently
+// (= GroupNorm with one group per channel). Running statistics are not
+// implemented: track_running_stats=true is refused instead of being ignored.
 
 class InstanceNorm2d : public Module {
 public:
@@ -725,6 +618,9 @@ public:
         , eps_(eps)
         , affine_(affine)
     {
+        (void)momentum;
+        PT_CHECK_MSG(!track_running_stats,
+                     "InstanceNorm2d: track_running_stats=true is not supported");
         if (affine_) {
             register_parameter("weight", Parameter(at::ones({num_features})));
             register_parameter("bias", Parameter(at::zeros({num_features})));
@@ -732,52 +628,18 @@ public:
     }
 
     Tensor forward(const Tensor& input) override {
-        // Input: [N, C, H, W]
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t height = input.size(2);
-        int64_t width = input.size(3);
-        int64_t spatial = height * width;
-
-        Tensor output = input.clone();
-        float* out_data = output.mutable_data_ptr<float>();
-        const float* in_data = input.data_ptr<float>();
-
-        const float* gamma = affine_ ? get_parameter("weight")->data().data_ptr<float>() : nullptr;
-        const float* beta = affine_ ? get_parameter("bias")->data().data_ptr<float>() : nullptr;
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t c = 0; c < channels; ++c) {
-                // Compute mean for this instance-channel
-                float sum = 0.0f;
-                for (int64_t s = 0; s < spatial; ++s) {
-                    int64_t idx = n * channels * spatial + c * spatial + s;
-                    sum += in_data[idx];
-                }
-                float mean = sum / static_cast<float>(spatial);
-
-                // Compute variance
-                float sum_sq = 0.0f;
-                for (int64_t s = 0; s < spatial; ++s) {
-                    int64_t idx = n * channels * spatial + c * spatial + s;
-                    float diff = in_data[idx] - mean;
-                    sum_sq += diff * diff;
-                }
-                float var = sum_sq / static_cast<float>(spatial);
-                float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps_));
-
-                // Normalize
-                float g = affine_ ? gamma[c] : 1.0f;
-                float b = affine_ ? beta[c] : 0.0f;
-
-                for (int64_t s = 0; s < spatial; ++s) {
-                    int64_t idx = n * channels * spatial + c * spatial + s;
-                    out_data[idx] = (in_data[idx] - mean) * inv_std * g + b;
-                }
-            }
+        PT_CHECK_MSG(input.dim() == 4 && input.size(1) == num_features_,
+                     "InstanceNorm2d: expected input (N, C, H, W) with C == num_features");
+        Tensor w = affine_ ? get_parameter("weight")->data() : Tensor();
+        Tensor b = affine_ ? get_parameter("bias")->data() : Tensor();
+#ifdef PT_USE_CUDA
+        if (input.is_cuda()) {
+            Tensor y = detail::group_norm_cpu(detail::host_copy(input), detail::host_copy(w),
+                                              detail::host_copy(b), num_features_, eps_);
+            return detail::to_device_autograd(y, input.device());
         }
-
-        return output;
+#endif
+        return detail::group_norm_cpu(input, w, b, num_features_, eps_);
     }
 
 private:

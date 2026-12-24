@@ -4,8 +4,60 @@
 #include "../init.h"
 #include "torch/csrc/autograd/autograd.h"
 #include "torch/csrc/autograd/functions/MathBackward.h"
+#include "torch/nn/modules/autograd_helpers.h"
 #include <cmath>
 #include <algorithm>
+
+namespace torch {
+namespace nn {
+namespace detail {
+
+// EmbeddingBag backward: gradient w.r.t. the weight only.
+// Sum / Mean: grad_w[idx] += g[bag] * factor (factor = per-sample weight or 1/count)
+// Max:        grad_w[argmax_row[bag, j], j] += g[bag, j]
+struct EmbeddingBagBackward : public torch::autograd::Node {
+    struct Contrib { int64_t bag; int64_t row; float factor; };
+    std::vector<Contrib> contribs_;
+    std::vector<int64_t> argmax_;      // [num_bags * dim], -1 = empty bag (max mode)
+    bool max_mode_;
+    int64_t num_embeddings_, dim_;
+    c10::Device device_;
+    EmbeddingBagBackward(std::vector<Contrib> c, std::vector<int64_t> am, bool max_mode,
+                         int64_t num_embeddings, int64_t dim, const c10::Device& dev)
+        : contribs_(std::move(c)), argmax_(std::move(am)), max_mode_(max_mode),
+          num_embeddings_(num_embeddings), dim_(dim), device_(dev) {}
+
+    torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
+        const Tensor& g0 = grads[0];
+        if (!g0.defined()) return {Tensor()};
+        Tensor g = copy_to_device(g0, c10::Device(c10::DeviceType::CPU));
+        g = g.is_contiguous() ? g : g.contiguous();
+        const float* gd = g.data_ptr<float>();
+        Tensor gw = at::zeros({num_embeddings_, dim_});
+        float* gwd = gw.mutable_data_ptr<float>();
+        if (max_mode_) {
+            const int64_t n = static_cast<int64_t>(argmax_.size());
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t r = argmax_[static_cast<size_t>(i)];
+                if (r >= 0) gwd[r * dim_ + (i % dim_)] += gd[i];
+            }
+        } else {
+            for (const auto& c : contribs_) {
+                const float* gb = gd + c.bag * dim_;
+                float* row = gwd + c.row * dim_;
+                for (int64_t j = 0; j < dim_; ++j) row[j] += gb[j] * c.factor;
+            }
+        }
+        contribs_.clear();
+        argmax_.clear();
+        return {copy_to_device(gw, device_)};
+    }
+    std::string name() const override { return "EmbeddingBagBackward"; }
+};
+
+} // namespace detail
+} // namespace nn
+} // namespace torch
 
 namespace torch {
 namespace nn {
@@ -65,6 +117,10 @@ public:
             throw std::invalid_argument(
                 "padding_idx must be within num_embeddings, got " + std::to_string(padding_idx_)
             );
+        }
+        // Previously accepted and silently ignored (it changes gradient values).
+        if (scale_grad_by_freq_) {
+            throw std::invalid_argument("Embedding: scale_grad_by_freq=true is not supported");
         }
 
         // Initialize weight
@@ -148,16 +204,17 @@ public:
 
         Tensor output = at::empty(output_sizes);
 
-        // Get data pointers
-        // Note: We assume input contains integer indices stored as float
-        // In production, you'd want a separate integer tensor type
-        const float* indices_data = input_cpu.data_ptr<float>();
-        const float* weight_data = weight_cpu.data_ptr<float>();
+        // Indices: int64 (PyTorch convention), int32, or the framework's legacy
+        // float32 encoding. Before audit A04 Long indices were reinterpreted as
+        // float bits (data_ptr<float> has no dtype check) -> wrong rows.
+        Tensor idx_t = detail::index_tensor_cpu(input_cpu);
+        Tensor wcont = weight_cpu.is_contiguous() ? weight_cpu : weight_cpu.contiguous();
+        const float* weight_data = wcont.data_ptr<float>();
         float* output_data = output.mutable_data_ptr<float>();
 
         // Look up embeddings (no OpenMP — throw inside parallel is illegal on LCC)
         for (int64_t i = 0; i < num_indices; ++i) {
-            int64_t idx = static_cast<int64_t>(indices_data[i]);
+            int64_t idx = detail::index_at(idx_t, i);
 
             if (idx < 0 || idx >= num_embeddings_) {
                 throw std::out_of_range(
@@ -202,10 +259,11 @@ public:
         }
 #endif
 
-        // Set up autograd if weight requires gradients
-        if (weight_param->requires_grad()) {
+        // Set up autograd if weight requires gradients (and grad mode is on: the
+        // graph used to be built even under NoGradGuard)
+        if (torch::autograd::GradMode::is_enabled() && weight_param->requires_grad()) {
             auto backward_fn = std::make_shared<torch::autograd::EmbeddingBackward>(
-                input.clone(),  // Store indices for backward
+                detail::to_index_float(input),  // indices for backward (float, exact < 2^24)
                 weight_param->data(),  // Reference to weight for gradient accumulation
                 num_embeddings_,
                 embedding_dim_,
@@ -345,82 +403,21 @@ public:
             throw std::runtime_error("offsets must be 1D");
         }
 
-        const Tensor& weight = get_parameter("weight")->data();
-        const float* indices_data = input.data_ptr<float>();
-        const float* offsets_data = offsets.data_ptr<float>();
-        const float* weight_data = weight.data_ptr<float>();
-        const float* sample_weights = per_sample_weights ?
-            per_sample_weights->data_ptr<float>() : nullptr;
-
-        int64_t num_bags = offsets.numel();
-        if (include_last_offset_) {
-            num_bags -= 1;
-        }
-
-        Tensor output = at::zeros({num_bags, embedding_dim_});
-        float* output_data = output.mutable_data_ptr<float>();
-
-        int64_t num_indices = input.numel();
-
+        Tensor idx = detail::index_tensor_cpu(input);
+        Tensor offs = detail::index_tensor_cpu(offsets);
+        const int64_t num_indices = idx.numel();
+        int64_t num_bags = offs.numel();
+        if (include_last_offset_) num_bags -= 1;
+        PT_CHECK_MSG(num_bags >= 0, "EmbeddingBag: offsets is empty");
+        std::vector<std::pair<int64_t, int64_t>> bags(static_cast<size_t>(num_bags));
         for (int64_t bag = 0; bag < num_bags; ++bag) {
-            int64_t start = static_cast<int64_t>(offsets_data[bag]);
-            int64_t end;
-            if (include_last_offset_) {
-                end = static_cast<int64_t>(offsets_data[bag + 1]);
-            } else {
-                end = (bag + 1 < offsets.numel()) ?
-                    static_cast<int64_t>(offsets_data[bag + 1]) : num_indices;
-            }
-
-            int64_t bag_size = end - start;
-            if (bag_size == 0) continue;
-
-            // Initialize for max mode
-            if (mode_ == EmbeddingBagMode::Max) {
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    output_data[bag * embedding_dim_ + j] = -std::numeric_limits<float>::infinity();
-                }
-            }
-
-            // Aggregate embeddings
-            for (int64_t i = start; i < end; ++i) {
-                int64_t idx = static_cast<int64_t>(indices_data[i]);
-
-                if (has_padding_idx_ && idx == padding_idx_) {
-                    continue;  // Skip padding index
-                }
-
-                if (idx < 0 || idx >= num_embeddings_) {
-                    throw std::out_of_range("index out of range");
-                }
-
-                float sample_weight = sample_weights ? sample_weights[i] : 1.0f;
-
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    float val = weight_data[idx * embedding_dim_ + j] * sample_weight;
-
-                    switch (mode_) {
-                        case EmbeddingBagMode::Sum:
-                        case EmbeddingBagMode::Mean:
-                            output_data[bag * embedding_dim_ + j] += val;
-                            break;
-                        case EmbeddingBagMode::Max:
-                            output_data[bag * embedding_dim_ + j] =
-                                std::max(output_data[bag * embedding_dim_ + j], val);
-                            break;
-                    }
-                }
-            }
-
-            // Apply mean
-            if (mode_ == EmbeddingBagMode::Mean && bag_size > 0) {
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    output_data[bag * embedding_dim_ + j] /= static_cast<float>(bag_size);
-                }
-            }
+            const int64_t start = detail::index_at(offs, bag);
+            const int64_t end = (bag + 1 < offs.numel()) ? detail::index_at(offs, bag + 1) : num_indices;
+            PT_CHECK_MSG(start >= 0 && start <= end && end <= num_indices,
+                         "EmbeddingBag: offsets must be non-decreasing and within the input");
+            bags[static_cast<size_t>(bag)] = {start, end};
         }
-
-        return output;
+        return forward_bags(idx, bags, per_sample_weights);
     }
 
     std::string name() const override { return "EmbeddingBag"; }
@@ -436,64 +433,82 @@ private:
         int64_t seq_length,
         const float* per_sample_weights
     ) {
+        PT_CHECK_MSG(per_sample_weights == nullptr, "EmbeddingBag: per_sample_weights via forward_impl is unsupported");
+        Tensor idx = detail::index_tensor_cpu(input);
+        std::vector<std::pair<int64_t, int64_t>> bags(static_cast<size_t>(batch_size));
+        for (int64_t b = 0; b < batch_size; ++b) bags[static_cast<size_t>(b)] = {b * seq_length, (b + 1) * seq_length};
+        return forward_bags(idx, bags, nullptr);
+    }
+
+    // Shared bag reduction with autograd (EmbeddingBagBackward). Before audit A04
+    // EmbeddingBag had no backward (weight frozen), read Long indices as float
+    // bits, counted padding entries in the Mean divisor for offsets input, left
+    // -inf in empty Max bags and applied per_sample_weights in every mode.
+    Tensor forward_bags(const Tensor& idx, const std::vector<std::pair<int64_t, int64_t>>& bags,
+                        const Tensor* per_sample_weights) {
         const Tensor& weight = get_parameter("weight")->data();
-        const float* indices_data = input.data_ptr<float>();
-        const float* weight_data = weight.data_ptr<float>();
+        Tensor w_cpu = detail::copy_to_device(weight, c10::Device(c10::DeviceType::CPU));
+        w_cpu = w_cpu.is_contiguous() ? w_cpu : w_cpu.contiguous();
+        const float* weight_data = w_cpu.data_ptr<float>();
+        Tensor psw;
+        if (per_sample_weights) {
+            PT_CHECK_MSG(mode_ == EmbeddingBagMode::Sum,
+                         "EmbeddingBag: per_sample_weights is only supported for mode=Sum");
+            PT_CHECK_MSG(per_sample_weights->numel() == idx.numel(),
+                         "EmbeddingBag: per_sample_weights must have the same number of elements as input");
+            psw = detail::copy_to_device(*per_sample_weights, c10::Device(c10::DeviceType::CPU)).contiguous();
+        }
+        const float* sw = psw.defined() ? psw.data_ptr<float>() : nullptr;
+        const int64_t num_bags = static_cast<int64_t>(bags.size());
+        const int64_t D = embedding_dim_;
+        Tensor output = at::zeros({num_bags, D});
+        float* out = output.mutable_data_ptr<float>();
+        const bool need_grad = torch::autograd::GradMode::is_enabled() && weight.requires_grad();
+        std::vector<detail::EmbeddingBagBackward::Contrib> contribs;
+        std::vector<int64_t> argmax;
+        if (need_grad && mode_ == EmbeddingBagMode::Max) argmax.assign(static_cast<size_t>(num_bags * D), -1);
 
-        Tensor output = at::zeros({batch_size, embedding_dim_});
-        float* output_data = output.mutable_data_ptr<float>();
-
-        // omp removed for LCC
-        for (int64_t b = 0; b < batch_size; ++b) {
-            int64_t valid_count = 0;
-
-            // Initialize for max mode
-            if (mode_ == EmbeddingBagMode::Max) {
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    output_data[b * embedding_dim_ + j] = -std::numeric_limits<float>::infinity();
-                }
-            }
-
-            for (int64_t s = 0; s < seq_length; ++s) {
-                int64_t idx = static_cast<int64_t>(indices_data[b * seq_length + s]);
-
-                if (has_padding_idx_ && idx == padding_idx_) {
-                    continue;
-                }
-
-                if (idx < 0 || idx >= num_embeddings_) {
-                    throw std::out_of_range("index out of range");
-                }
-
-                valid_count++;
-                float sample_weight = per_sample_weights ?
-                    per_sample_weights[b * seq_length + s] : 1.0f;
-
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    float val = weight_data[idx * embedding_dim_ + j] * sample_weight;
-
-                    switch (mode_) {
-                        case EmbeddingBagMode::Sum:
-                        case EmbeddingBagMode::Mean:
-                            output_data[b * embedding_dim_ + j] += val;
-                            break;
-                        case EmbeddingBagMode::Max:
-                            output_data[b * embedding_dim_ + j] =
-                                std::max(output_data[b * embedding_dim_ + j], val);
-                            break;
+        for (int64_t bag = 0; bag < num_bags; ++bag) {
+            const int64_t start = bags[static_cast<size_t>(bag)].first;
+            const int64_t end = bags[static_cast<size_t>(bag)].second;
+            float* ob = out + bag * D;
+            int64_t valid = 0;
+            for (int64_t i = start; i < end; ++i) {
+                const int64_t r = detail::index_at(idx, i);
+                if (has_padding_idx_ && r == padding_idx_) continue;
+                if (r < 0 || r >= num_embeddings_) throw std::out_of_range("EmbeddingBag: index out of range");
+                const float f = sw ? sw[i] : 1.0f;
+                const float* wr = weight_data + r * D;
+                if (mode_ == EmbeddingBagMode::Max) {
+                    for (int64_t j = 0; j < D; ++j) {
+                        if (valid == 0 || wr[j] > ob[j]) {
+                            ob[j] = wr[j];
+                            if (need_grad) argmax[static_cast<size_t>(bag * D + j)] = r;
+                        }
                     }
+                } else {
+                    for (int64_t j = 0; j < D; ++j) ob[j] += wr[j] * f;
+                    if (need_grad) contribs.push_back({bag, r, f});
                 }
+                ++valid;
             }
-
-            // Apply mean
-            if (mode_ == EmbeddingBagMode::Mean && valid_count > 0) {
-                for (int64_t j = 0; j < embedding_dim_; ++j) {
-                    output_data[b * embedding_dim_ + j] /= static_cast<float>(valid_count);
+            if (mode_ == EmbeddingBagMode::Mean && valid > 0) {
+                const float inv = 1.0f / static_cast<float>(valid);
+                for (int64_t j = 0; j < D; ++j) ob[j] *= inv;
+                if (need_grad) {
+                    for (auto it = contribs.rbegin(); it != contribs.rend() && it->bag == bag; ++it) it->factor *= inv;
                 }
             }
         }
-
-        return output;
+        if (need_grad) {
+            auto fn = std::make_shared<detail::EmbeddingBagBackward>(
+                std::move(contribs), std::move(argmax), mode_ == EmbeddingBagMode::Max,
+                num_embeddings_, D, weight.device());
+            fn->add_input_metadata(weight);
+            torch::autograd::set_grad_fn(output, fn);
+            output.set_requires_grad(true);
+        }
+        return detail::to_device_autograd(output, weight.device());   // graph kept for CUDA weights
     }
 };
 
@@ -503,11 +518,11 @@ private:
 
 inline Tensor one_hot(const Tensor& indices, int64_t num_classes = -1) {
     // Find max index if num_classes not specified
+    Tensor idx = detail::index_tensor_cpu(indices);
     if (num_classes < 0) {
-        const float* data = indices.data_ptr<float>();
         int64_t max_idx = 0;
-        for (int64_t i = 0; i < indices.numel(); ++i) {
-            max_idx = std::max(max_idx, static_cast<int64_t>(data[i]));
+        for (int64_t i = 0; i < idx.numel(); ++i) {
+            max_idx = std::max(max_idx, detail::index_at(idx, i));
         }
         num_classes = max_idx + 1;
     }
@@ -517,15 +532,14 @@ inline Tensor one_hot(const Tensor& indices, int64_t num_classes = -1) {
     output_sizes.push_back(num_classes);
 
     Tensor output = at::zeros(output_sizes);
-    const float* indices_data = indices.data_ptr<float>();
     float* output_data = output.mutable_data_ptr<float>();
 
-    int64_t num_indices = indices.numel();
+    int64_t num_indices = idx.numel();
 
     for (int64_t i = 0; i < num_indices; ++i) {
-        int64_t idx = static_cast<int64_t>(indices_data[i]);
-        if (idx >= 0 && idx < num_classes) {
-            output_data[i * num_classes + idx] = 1.0f;
+        int64_t k = detail::index_at(idx, i);
+        if (k >= 0 && k < num_classes) {
+            output_data[i * num_classes + k] = 1.0f;
         }
     }
 

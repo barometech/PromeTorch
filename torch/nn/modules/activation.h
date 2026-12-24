@@ -1,6 +1,7 @@
 #pragma once
 
 #include "torch/nn/module.h"
+#include "torch/nn/functional.h"
 #include "torch/csrc/autograd/autograd.h"
 #include "aten/src/ATen/native/cpu/hot_loops.h"
 #include <cmath>
@@ -23,9 +24,11 @@ public:
         : Module("ReLU"), inplace_(inplace) {}
 
     Tensor forward(const Tensor& input) override {
-        if (inplace_) {
-            // For inplace operations, we need to cast away const
-            // This is safe because inplace flag indicates caller expects modification
+        if (inplace_ && !torch::autograd::compute_requires_grad(input)) {
+            // In-place only when no graph passes through `input`: relu_() does not
+            // record a backward, so an in-place ReLU inside a graph used to leave the
+            // previous grad_fn on the tensor and the ReLU mask was lost in backward
+            // (wrong gradients upstream). With grad required: out-of-place + autograd.
             return const_cast<Tensor&>(input).relu_();
         }
         // Use autograd-aware relu to maintain gradient flow
@@ -106,26 +109,23 @@ public:
     }
 
     Tensor forward(const Tensor& input) override {
-        // PReLU: x if x >= 0, else weight * x
-        // Use leaky_relu_autograd with learned slope for single-parameter case
-        if (num_parameters_ == 1) {
-            auto* weight = get_parameter("weight");
-            float slope = weight->data().data_ptr<float>()[0];
-            return torch::autograd::leaky_relu_autograd(input, static_cast<double>(slope));
+        // PReLU(x) = relu(x) - w * relu(-x), w broadcast along the channel dim (1).
+        // Composed of autograd ops: the slope `weight` is trainable and the input
+        // gradient flows for num_parameters > 1. (Before audit A04 the single slope
+        // was read as a constant - weight never trained - and the per-channel case
+        // used raw loops indexed by i % C, i.e. not by channel, with no autograd.)
+        namespace ag = torch::autograd;
+        const Tensor& w = get_parameter("weight")->data();
+        std::vector<int64_t> wshape(static_cast<size_t>(input.dim() > 0 ? input.dim() : 1), 1);
+        if (num_parameters_ > 1) {
+            PT_CHECK_MSG(input.dim() >= 2 && input.size(1) == num_parameters_,
+                         "PReLU: num_parameters must match the channel dimension (dim 1) of the input");
+            wshape[1] = num_parameters_;
         }
-        // Multi-parameter PReLU: manual implementation (no autograd for now)
-        Tensor result = input.clone();
-        auto* weight = get_parameter("weight");
-        const float* w = weight->data().data_ptr<float>();
-        float* data = result.mutable_data_ptr<float>();
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            if (data[i] < 0) {
-                int64_t w_idx = i % num_parameters_;
-                data[i] *= w[w_idx];
-            }
-        }
-        return result;
+        Tensor wb = ag::reshape_autograd(w, wshape);
+        Tensor pos = ag::relu_autograd(input);
+        Tensor neg = ag::relu_autograd(ag::neg_autograd(input));
+        return ag::sub_autograd(pos, ag::mul_autograd(wb, neg));
     }
 
     std::string extra_repr() const override {
@@ -248,17 +248,9 @@ public:
         : Module("Softmax"), dim_(dim) {}
 
     Tensor forward(const Tensor& input) override {
-        int64_t actual_dim = dim_;
-        if (actual_dim < 0) {
-            actual_dim = input.dim() + actual_dim;
-        }
-
-        // Subtract max for numerical stability
-        Tensor max_val = std::get<0>(input.max(actual_dim, true));
-        Tensor shifted = input.sub(max_val.expand(input.sizes()));
-        Tensor exp_shifted = shifted.exp();
-        Tensor sum_exp = exp_shifted.sum(actual_dim, true);
-        return exp_shifted.div(sum_exp.expand(input.sizes()));
+        // functional::softmax attaches SoftmaxBackward (the member-op composition
+        // used before audit A04 had no graph: Tensor::exp/sum are not recorded).
+        return functional::softmax(input, dim_);
     }
 
     std::string extra_repr() const override {
@@ -283,16 +275,10 @@ public:
         : Module("LogSoftmax"), dim_(dim) {}
 
     Tensor forward(const Tensor& input) override {
-        int64_t actual_dim = dim_;
-        if (actual_dim < 0) {
-            actual_dim = input.dim() + actual_dim;
-        }
-
-        // For numerical stability: log_softmax(x) = x - max(x) - log(sum(exp(x - max(x))))
-        Tensor max_val = std::get<0>(input.max(actual_dim, true));
-        Tensor shifted = input.sub(max_val.expand(input.sizes()));
-        Tensor log_sum_exp = shifted.exp().sum(actual_dim, true).log();
-        return shifted.sub(log_sum_exp.expand(input.sizes()));
+        // functional::log_softmax attaches LogSoftmaxDimBackward. The previous
+        // member-op composition only recorded the final sub: its gradient was the
+        // identity (the -softmax*sum(g) term was missing) -> wrong gradients.
+        return functional::log_softmax(input, dim_);
     }
 
     std::string extra_repr() const override {
@@ -339,15 +325,9 @@ public:
     Softsign() : Module("Softsign") {}
 
     Tensor forward(const Tensor& input) override {
-        Tensor result = input.clone();
-        float* data = result.mutable_data_ptr<float>();
-        const float* in_data = input.data_ptr<float>();
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            float x = in_data[i];
-            data[i] = x / (1.0f + std::abs(x));
-        }
-        return result;
+        // x / (1 + |x|) with autograd (raw loop before audit A04: no graph).
+        namespace ag = torch::autograd;
+        return ag::div_autograd(input, ag::add_scalar_autograd(ag::abs_autograd(input), at::Scalar(1.0)));
     }
 };
 
@@ -472,17 +452,36 @@ public:
         , inplace_(inplace) {}
 
     Tensor forward(const Tensor& input) override {
-        Tensor result = inplace_ ? input : input.clone();
-        float* data = result.mutable_data_ptr<float>();
-        float thresh = static_cast<float>(threshold_);
-        float val = static_cast<float>(value_);
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            if (data[i] <= thresh) {
-                data[i] = val;
+        const float thresh = static_cast<float>(threshold_);
+        const float val = static_cast<float>(value_);
+        if (!torch::autograd::compute_requires_grad(input)) {
+            // No graph: previous behaviour (in-place when requested).
+            Tensor result = (inplace_ && input.is_contiguous()) ? input : input.contiguous().clone();
+            float* data = result.mutable_data_ptr<float>();
+            for (int64_t i = 0; i < result.numel(); ++i) {
+                if (data[i] <= thresh) data[i] = val;
             }
+            if (inplace_ && !input.is_contiguous()) {
+                const_cast<Tensor&>(input).copy_(result);
+                return input;
+            }
+            return result;
         }
-        return result;
+        // y = x * [x > t] + value * [x <= t]  (gradient = [x > t]); raw loop before
+        // audit A04 (no graph).
+        Tensor xc = input.contiguous();
+        Tensor keep = at::empty(xc.sizes().vec());
+        Tensor fill = at::empty(xc.sizes().vec());
+        const float* xd = xc.data_ptr<float>();
+        float* kd = keep.mutable_data_ptr<float>();
+        float* fd = fill.mutable_data_ptr<float>();
+        for (int64_t i = 0; i < xc.numel(); ++i) {
+            const bool k = xd[i] > thresh;
+            kd[i] = k ? 1.0f : 0.0f;
+            fd[i] = k ? 0.0f : val;
+        }
+        namespace ag = torch::autograd;
+        return ag::add_autograd(ag::mul_autograd(input, keep), fill);
     }
 
     std::string extra_repr() const override {

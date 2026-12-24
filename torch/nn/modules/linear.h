@@ -17,6 +17,58 @@
 namespace torch {
 namespace nn {
 
+namespace detail {
+// Bilinear backward: y[b,k] = sum_ij x1[b,i] W[k,i,j] x2[b,j] + bias[k]
+struct BilinearBackward : public torch::autograd::Node {
+    Tensor x1_, x2_, w_;
+    bool has_bias_;
+    BilinearBackward(const Tensor& x1, const Tensor& x2, const Tensor& w, bool has_bias)
+        : x1_(x1), x2_(x2), w_(w), has_bias_(has_bias) {}
+    void release_saved_tensors() override { x1_ = Tensor(); x2_ = Tensor(); w_ = Tensor(); }
+
+    torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
+        const Tensor& g0 = grads[0];
+        if (!g0.defined()) return {Tensor(), Tensor(), Tensor(), Tensor()};
+        Tensor g = g0.is_contiguous() ? g0 : g0.contiguous();
+        const int64_t B = x1_.size(0), I = x1_.size(1), J = x2_.size(1), K = w_.size(0);
+        const float* a = x1_.data_ptr<float>();
+        const float* c = x2_.data_ptr<float>();
+        const float* w = w_.data_ptr<float>();
+        const float* gd = g.data_ptr<float>();
+        Tensor d1 = should_compute_output(0) ? at::zeros({B, I}) : Tensor();
+        Tensor d2 = should_compute_output(1) ? at::zeros({B, J}) : Tensor();
+        Tensor dw = should_compute_output(2) ? at::zeros({K, I, J}) : Tensor();
+        Tensor db = (has_bias_ && should_compute_output(3)) ? at::zeros({K}) : Tensor();
+        float* d1d = d1.defined() ? d1.mutable_data_ptr<float>() : nullptr;
+        float* d2d = d2.defined() ? d2.mutable_data_ptr<float>() : nullptr;
+        float* dwd = dw.defined() ? dw.mutable_data_ptr<float>() : nullptr;
+        float* dbd = db.defined() ? db.mutable_data_ptr<float>() : nullptr;
+        for (int64_t b = 0; b < B; ++b) {
+            for (int64_t k = 0; k < K; ++k) {
+                const float gk = gd[b * K + k];
+                if (dbd) dbd[k] += gk;
+                if (gk == 0.0f) continue;
+                for (int64_t i = 0; i < I; ++i) {
+                    const float* wr = w + (k * I + i) * J;
+                    const float ai = a[b * I + i];
+                    float acc = 0.0f;
+                    for (int64_t j = 0; j < J; ++j) {
+                        const float cj = c[b * J + j];
+                        acc += wr[j] * cj;
+                        if (d2d) d2d[b * J + j] += gk * ai * wr[j];
+                        if (dwd) dwd[(k * I + i) * J + j] += gk * ai * cj;
+                    }
+                    if (d1d) d1d[b * I + i] += gk * acc;
+                }
+            }
+        }
+        release_saved_tensors();
+        return {d1, d2, dw, db};
+    }
+    std::string name() const override { return "BilinearBackward"; }
+};
+} // namespace detail
+
 // ============================================================================
 // Identity - A placeholder identity operator
 // ============================================================================
@@ -144,8 +196,11 @@ public:
         // Zero dispatch overhead — calls FastOps directly.
         // On Elbrus E8C2 this eliminates ~50% overhead for small tensors.
         // ================================================================
+        // bias counts too: frozen weight + trainable bias (BitFit-style) used to take
+        // the no-autograd fast path and the bias never received a gradient (audit A04).
         bool need_grad = torch::autograd::GradMode::is_enabled() &&
-                         (input.requires_grad() || W.requires_grad());
+                         (input.requires_grad() || W.requires_grad() ||
+                          (bias_p != nullptr && bias_p->requires_grad()));
 
         // FastOps path is CPU-only (uses at::native::fast kernels on raw ptrs).
         // CUDA tensors fall through to the autograd path where mm_autograd
@@ -326,41 +381,55 @@ public:
     }
 
     Tensor forward(const Tensor& input1, const Tensor& input2) override {
-        // y_k = x1^T W_k x2 + b_k
-        // For each output feature k, compute x1^T W[k] x2
+        // y_k = x1^T W_k x2 + b_k over inputs (*, in1) / (*, in2).
+        // Before audit A04 the product was a raw loop without backward: the weight
+        // and both inputs never received gradients (only bias, via add).
+        PT_CHECK_MSG(input1.dim() >= 1 && input1.size(-1) == in1_features_ &&
+                     input2.dim() >= 1 && input2.size(-1) == in2_features_,
+                     "Bilinear: last dims must be in1_features / in2_features");
+        PT_CHECK_MSG(input1.numel() / in1_features_ == input2.numel() / in2_features_,
+                     "Bilinear: input batch dimensions must match");
+        namespace ag = torch::autograd;
+        const int64_t B = input1.numel() / in1_features_;
+        Tensor x1 = ag::reshape_autograd(input1, {B, in1_features_});
+        Tensor x2 = ag::reshape_autograd(input2, {B, in2_features_});
+        Tensor x1c = x1.is_contiguous() ? x1 : x1.contiguous();
+        Tensor x2c = x2.is_contiguous() ? x2 : x2.contiguous();
+        Tensor W = get_parameter("weight")->data();
+        Tensor Wc = W.is_contiguous() ? W : W.contiguous();
+        Tensor b = has_bias_ ? get_parameter("bias")->data() : Tensor();
 
-        auto* weight = get_parameter("weight");
-        Tensor W = weight->data();  // [out_features, in1_features, in2_features]
-
-        int64_t batch_size = input1.size(0);
-        Tensor output = at::zeros({batch_size, out_features_});
-
-        // Simple implementation (can be optimized with einsum)
+        Tensor output = at::zeros({B, out_features_});
         float* out_data = output.mutable_data_ptr<float>();
-        const float* x1_data = input1.data_ptr<float>();
-        const float* x2_data = input2.data_ptr<float>();
-        const float* w_data = W.data_ptr<float>();
-
-        for (int64_t b = 0; b < batch_size; ++b) {
+        const float* x1_data = x1c.data_ptr<float>();
+        const float* x2_data = x2c.data_ptr<float>();
+        const float* w_data = Wc.data_ptr<float>();
+        const float* b_data = b.defined() ? b.data_ptr<float>() : nullptr;
+        for (int64_t bi = 0; bi < B; ++bi) {
             for (int64_t k = 0; k < out_features_; ++k) {
-                float sum = 0.0f;
+                float sum = b_data ? b_data[k] : 0.0f;
                 for (int64_t i = 0; i < in1_features_; ++i) {
-                    for (int64_t j = 0; j < in2_features_; ++j) {
-                        // W[k, i, j] * x1[b, i] * x2[b, j]
-                        int64_t w_idx = k * in1_features_ * in2_features_ + i * in2_features_ + j;
-                        sum += w_data[w_idx] * x1_data[b * in1_features_ + i] * x2_data[b * in2_features_ + j];
-                    }
+                    const float* wr = w_data + (k * in1_features_ + i) * in2_features_;
+                    float acc = 0.0f;
+                    for (int64_t j = 0; j < in2_features_; ++j) acc += wr[j] * x2_data[bi * in2_features_ + j];
+                    sum += x1_data[bi * in1_features_ + i] * acc;
                 }
-                out_data[b * out_features_ + k] = sum;
+                out_data[bi * out_features_ + k] = sum;
             }
         }
-
-        if (has_bias_) {
-            auto* bias = get_parameter("bias");
-            output = output.add(bias->data());
+        if (ag::GradMode::is_enabled() &&
+            (x1.requires_grad() || x2.requires_grad() || W.requires_grad() || (b.defined() && b.requires_grad()))) {
+            auto fn = std::make_shared<detail::BilinearBackward>(x1c.detach(), x2c.detach(), Wc.detach(), b.defined());
+            fn->add_input_metadata(x1);
+            fn->add_input_metadata(x2);
+            fn->add_input_metadata(W);
+            fn->add_input_metadata(b);
+            ag::set_grad_fn(output, fn);
+            output.set_requires_grad(true);
         }
-
-        return output;
+        std::vector<int64_t> out_shape(input1.sizes().begin(), input1.sizes().end() - 1);
+        out_shape.push_back(out_features_);
+        return ag::reshape_autograd(output, out_shape);
     }
 
     std::string extra_repr() const override {
@@ -400,15 +469,21 @@ public:
             initialize();
         }
 
-        auto* weight = get_parameter("weight");
-        Tensor output = input.mm(weight->data().t());
-
+        // Autograd-aware (Tensor::mm / Tensor::t record no graph: the weight used to
+        // be frozen and only 2D inputs were handled — audit A04).
+        namespace ag = torch::autograd;
+        PT_CHECK_MSG(input.dim() >= 1 && input.size(-1) == in_features_,
+                     "LazyLinear: last input dim changed after initialization");
+        const Tensor& W = get_parameter("weight")->data();
+        const int64_t M = input.numel() / in_features_;
+        Tensor x2 = ag::reshape_autograd(input, {M, in_features_});
+        Tensor output = ag::mm_autograd(x2, ag::t_autograd(W));
         if (has_bias_) {
-            auto* bias = get_parameter("bias");
-            output = output.add(bias->data());
+            output = ag::add_autograd(output, get_parameter("bias")->data());
         }
-
-        return output;
+        std::vector<int64_t> out_shape(input.sizes().begin(), input.sizes().end() - 1);
+        out_shape.push_back(out_features_);
+        return ag::reshape_autograd(output, out_shape);
     }
 
     std::string extra_repr() const override {
@@ -656,7 +731,8 @@ public:
         // Fast path: no autograd (inference or NoGradGuard)
         // ================================================================
         bool need_grad = torch::autograd::GradMode::is_enabled() &&
-                         (input.requires_grad() || A.requires_grad() || B.requires_grad());
+                         (input.requires_grad() || A.requires_grad() || B.requires_grad() ||
+                          (has_bias_ && get_parameter("bias")->data().requires_grad()));
 
         if (!need_grad && input.dim() >= 2 && A.dtype() == c10::ScalarType::Float) {
             Tensor x = input.contiguous();
