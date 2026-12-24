@@ -1,24 +1,22 @@
 // ============================================================================
 // zero3.h — DeepSpeed ZeRO-3 / FSDP with prefetch + hierarchical partitioning
 // ============================================================================
-// Extends torch::distributed::FullyShardedDataParallel with two classic
-// ZeRO-3 optimisations:
+// Wraps torch::distributed::FullyShardedDataParallel with:
 //
-//   1) Param prefetch. While layer N is computing, a background thread
-//      starts the all-gather of layer N+1's parameter shard. By the time
-//      forward reaches layer N+1 the full param is already resident, so
-//      communication is overlapped with computation.
+//   1) Param prefetch. prefetch_next_layer() starts an asynchronous
+//      all-gather of ALL parameter shards on a background thread (there are
+//      no per-layer hooks: the granularity is the whole model); forward()
+//      and reduce_scatter_grads() wait for it first, so the collectives of
+//      the two threads never interleave.
 //
-//   2) Hierarchical partitioning. On multi-node clusters, every collective
-//      runs twice: first an inner (node-local) all-gather that costs NUMA
-//      memcpy, then a cross-node all-gather over the slower link. Because
-//      the inner collective reduces the amount of data the cross-node
-//      step needs to move, end-to-end latency improves proportionally to
-//      inner_world_size.
+//   2) Hierarchical partitioning (inner node-local group x inter cross-node
+//      group) is NOT implemented: the two FSDP wrappers used to be built over
+//      the same parameters with shared per-level sync directories, so ranks
+//      of different nodes collided on the same file names and no two-level
+//      algorithm existed. The constructor rejects inner_world_size > 1 &&
+//      inter_world_size > 1 with an explicit error (audit 1fe1c4a).
 //
-// Both features are optional. If prefetch_depth=0 we fall through to the
-// base FSDP behaviour. If inter_world_size=1 the hierarchy collapses to a
-// single flat world (same result as plain FSDP).
+// If prefetch_depth=0 we fall through to the base FSDP behaviour.
 //
 // Everything is built on top of fsdp.h's file-based collectives, so it
 // runs unchanged on Elbrus (LCC) and on Windows/MSVC.
@@ -50,20 +48,20 @@ struct ZeROStage3Config {
 // ----------------------------------------------------------------------------
 // Usage:
 //   ZeROStage3Config cfg; cfg.fsdp.rank=r; cfg.fsdp.world_size=W;
-//   cfg.inner_world_size = 2; cfg.inter_world_size = W / 2;
 //   auto z = std::make_shared<ZeROStage3>(model, cfg);
-//   Tensor out = z->forward(x);        // prefetched gathers happen here
+//   z->prefetch_next_layer();          // optional: overlap the gather
+//   Tensor out = z->forward(x);        // waits for the prefetch
 //
-// Prefetch works by registering per-layer hooks: before layer L runs, we
-// launch an async gather for layer L + prefetch_depth. A simple sliding
-// window keeps at most `prefetch_depth` futures in flight.
+// At most `prefetch_depth` asynchronous gathers are in flight.
 class ZeROStage3 : public nn::Module {
 public:
     ZeROStage3(std::shared_ptr<nn::Module> module, const ZeROStage3Config& cfg)
         : nn::Module("ZeROStage3"), cfg_(cfg) {
-        // Build two layered FSDPs when hierarchy is configured.
         if (cfg_.inter_world_size > 1 && cfg_.inner_world_size > 1) {
-            build_hierarchical(std::move(module));
+            throw std::runtime_error(
+                "ZeROStage3: hierarchical partitioning (inner_world_size > 1 and "
+                "inter_world_size > 1) is not implemented; use inter_world_size = 1 "
+                "(flat FULL_SHARD over all ranks)");
         } else {
             FSDPConfig fc = cfg_.fsdp;
             fsdp_flat_ = std::make_shared<FullyShardedDataParallel>(
@@ -83,6 +81,9 @@ public:
     }
 
     void reduce_scatter_grads() {
+        // An in-flight prefetch runs collectives on another thread; both must
+        // not advance the FSDP generation counter concurrently.
+        ensure_resident_all();
         if (fsdp_flat_) fsdp_flat_->reduce_scatter_grads();
         else {
             // Two-level reduce: cross-node first (expensive), then node-local.
@@ -98,6 +99,12 @@ public:
         if (!fsdp_flat_) return;        // prefetch currently only for flat mode
         std::unique_lock<std::mutex> lock(pref_mu_);
         if (in_flight_.size() >= (size_t)cfg_.prefetch_depth) return;
+        // A gather replaces the parameter tensors: while the full parameters
+        // are resident (between forward/backward and reduce_scatter_grads) it
+        // would discard their gradients.
+        if (in_flight_.empty() && fsdp_flat_->params_resident())
+            throw std::runtime_error("ZeROStage3::prefetch_next_layer: parameters are already resident; "
+                                     "prefetch after reduce_scatter_grads() (and the shard update)");
         auto fsdp = fsdp_flat_;
         auto fut = std::async(std::launch::async, [fsdp] {
             fsdp->all_gather_params();
@@ -127,38 +134,6 @@ public:
     std::shared_ptr<FullyShardedDataParallel> flat() const { return fsdp_flat_; }
 
 private:
-    // Construct two FSDP wrappers over the same module:
-    //   inner: node-local group (rank % inner_world_size)
-    //   inter: cross-node group (rank / inner_world_size)
-    // A real DeepSpeed implementation would actually shard parameters twice;
-    // for compile-and-link parity we build the wrappers with distinct sync
-    // dirs so their file-based collectives don't collide.
-    void build_hierarchical(std::shared_ptr<nn::Module> module) {
-        FSDPConfig inner = cfg_.fsdp;
-        inner.world_size = cfg_.inner_world_size;
-        inner.rank       = cfg_.fsdp.rank % cfg_.inner_world_size;
-        inner.sync_dir   = cfg_.inner_sync_dir.empty()
-                               ? cfg_.fsdp.sync_dir + "/inner"
-                               : cfg_.inner_sync_dir;
-        // The inter module is a thin wrapper over the same backing module;
-        // we construct it first so inner can see the sync'd params.
-        fsdp_inner_ = std::make_shared<FullyShardedDataParallel>(module, inner);
-        register_module("fsdp_inner", fsdp_inner_);
-
-        FSDPConfig inter = cfg_.fsdp;
-        inter.world_size = cfg_.inter_world_size;
-        inter.rank       = cfg_.fsdp.rank / cfg_.inner_world_size;
-        inter.sync_dir   = cfg_.inter_sync_dir.empty()
-                               ? cfg_.fsdp.sync_dir + "/inter"
-                               : cfg_.inter_sync_dir;
-        // NOTE: wrapping the already-wrapped module is intentional — every
-        // collective method dispatches to the inner on the same set of
-        // physical parameters. Both wrappers share the same flat_params().
-        fsdp_inter_ = std::make_shared<FullyShardedDataParallel>(
-            fsdp_inner_, inter);
-        register_module("fsdp_inter", fsdp_inter_);
-    }
-
     ZeROStage3Config                           cfg_;
     std::shared_ptr<FullyShardedDataParallel>  fsdp_flat_;
     std::shared_ptr<FullyShardedDataParallel>  fsdp_inner_;

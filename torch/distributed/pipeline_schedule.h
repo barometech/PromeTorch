@@ -1,46 +1,58 @@
 // ============================================================================
 // pipeline_schedule.h — 1F1B (one-forward-one-backward) pipeline schedule
 // ============================================================================
-// Replaces the forward-only GPipe schedule in torch/nn/parallel/pipeline.h
-// with a steady-state 1F1B schedule. This is the scheme used by PipeDream /
-// Megatron-LM: once the pipeline is filled, every stage alternates
-// forward(micro_k) with backward(micro_{k-S+1}), keeping all S stages busy
-// and bounding activation memory to O(S) per stage instead of O(chunks).
+// Multi-process pipeline parallelism: the model is split into S stages, each
+// stage runs in its own PROCESS (matching torch::distributed::fsdp's model) and
+// a batch is split into M micro-batches. Stages exchange activations (forward)
+// and activation gradients (backward) through files in a per-run session
+// directory (see file_session.h), so files of an earlier job can never be read.
 //
-// Topology
-// --------
-// We run the pipeline as S separate PROCESSES (not threads), matching
-// torch::distributed::fsdp's multi-process model. Stages exchange
-// activations and gradients through /dev/shm files. Stage i sends its
-// forward output to {dir}/fwd/s{i}_mb{k}.bin (marked with .ready), and
-// receives backward gradients on {dir}/bwd/s{i}_mb{k}.bin.
+// Training: Pipeline1F1BStage::train_step(input, target, loss_fn)
+//   * stage 0 splits `input` into M micro-batches whose sizes differ by at most
+//     one row — every sample is used, B % M != 0 is fine (B >= M required);
+//   * each stage runs forward WITH autograd; intermediate activations received
+//     from stage i-1 are leaves that require grad;
+//   * the last stage evaluates loss_fn(output_mb, target_mb) — loss_fn must
+//     return the MEAN loss of the micro-batch — and back-propagates it with
+//     weight n_mb / B, so the gradient accumulated over the M micro-batches is
+//     exactly the gradient of the full-batch mean loss (the same as running
+//     the unsplit model on the whole batch);
+//   * stage i > 0 sends dL/d(input_mb) to stage i-1, which continues backward
+//     through its own graph. Every stage's parameters receive their .grad
+//     (accumulated, like Tensor::backward — zero grads before a step), and the
+//     caller then runs its optimizer step on its stage.
+//   Returns the full-batch loss on the last stage, an undefined tensor elsewhere.
 //
-// Schedule for S stages and M micro-batches (1F1B warmup + steady + cooldown):
-//   Warmup (stage i):     do S - i forwards.
-//   Steady:               alternate (bwd, fwd) until forwards exhausted.
-//   Cooldown:             do S - i remaining backwards.
-// This matches the pattern in DeepSpeed PipelineEngine and Megatron.
+// Inference: Pipeline1F1BStage::run(input) — the same forward pipeline without
+// autograd and without any backward traffic; the last stage returns the
+// concatenated outputs (all B rows).
 //
-// Verification
-// ------------
-// `pipeline_1f1b_selftest_main()` runs a 4-layer MLP in two configs:
-//   (a) GPipe (existing torch::nn::parallel::Pipeline, forward-only) on
-//       the full batch, compared against
-//   (b) 1F1B applied over MICRO-batches on the same Sequential split
-//       across S stages.
-// The outputs must match bit-for-bit (same math, different schedule).
+// Schedule for S stages and M micro-batches (PipeDream-Flush / Megatron 1F1B):
+//   warmup (stage i): min(S - i, M) forwards; steady state: alternate
+//   (backward, forward) until the forwards are exhausted; cooldown: the
+//   remaining backwards. At most S - i activations are alive on stage i.
+//
+// History: until 2026-09 the "backward" of this class sent a tensor of zeros
+// upstream and never ran autograd (R08, audit 1fe1c4a); the self-test compared
+// forward outputs only. train_step() is the real implementation.
 // ============================================================================
 #pragma once
 
+#include "torch/distributed/file_session.h"
 #include "torch/nn/modules/container.h"
 #include "torch/nn/parallel/pipeline.h"
+#include "torch/csrc/autograd/autograd.h"
+#include "torch/csrc/autograd/grad_mode.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -51,87 +63,106 @@
 #  include <sys/types.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
-#else
-#  include <direct.h>
-#  include <io.h>
-#  define F_OK 0
-#  ifndef access
-#    define access _access
-#  endif
-static inline void usleep(unsigned us) {
-    std::this_thread::sleep_for(std::chrono::microseconds(us));
-}
-static inline int unlink(const char* p) { return std::remove(p); }
 #endif
+
+// Feature macro: Pipeline1F1BStage::train_step() performs a real backward.
+#define PT_PIPELINE_1F1B_HAS_BACKWARD 1
 
 namespace torch { namespace distributed {
 
 struct PipelineScheduleConfig {
     int num_stages  = 2;
     int num_micros  = 4;
-    std::string sync_dir = "/dev/shm/pt_pipe1f1b";
-    int timeout_ms  = 60000;
+    std::string sync_dir = "/dev/shm/pt_pipe1f1b";   // base dir; each run uses <sync_dir>/s_<id>
+    int timeout_ms  = 60000;                         // wall-clock budget of every wait
     int poll_us     = 500;
 };
 
 namespace pipe_detail {
 
-inline void mkdir_p(const std::string& d) {
-#if defined(_WIN32)
-    _mkdir(d.c_str());
-#else
-    ::mkdir(d.c_str(), 0777);
-#endif
-}
-inline std::string fwd_path(const std::string& dir, int stage, int mb) {
-    char buf[512]; std::snprintf(buf, sizeof(buf), "%s/fwd_s%d_m%d.bin",
-                                 dir.c_str(), stage, mb); return buf;
-}
-inline std::string bwd_path(const std::string& dir, int stage, int mb) {
-    char buf[512]; std::snprintf(buf, sizeof(buf), "%s/bwd_s%d_m%d.bin",
-                                 dir.c_str(), stage, mb); return buf;
-}
-inline std::string ready(const std::string& p) { return p + ".ready"; }
+inline void mkdir_p(const std::string& d) { file_session::mkdir_p(d); }
 
+inline std::string fwd_path(const std::string& dir, int stage, int64_t step, int mb) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "%s/fwd_s%d_t%lld_m%d.bin", dir.c_str(), stage, (long long)step, mb);
+    return buf;
+}
+inline std::string bwd_path(const std::string& dir, int stage, int64_t step, int mb) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "%s/bwd_s%d_t%lld_m%d.bin", dir.c_str(), stage, (long long)step, mb);
+    return buf;
+}
+
+// Wait until `p` exists (files are published with an atomic rename).
 inline void wait_file(const std::string& p, int timeout_ms, int poll_us) {
-    int waited = 0;
-    while (access(p.c_str(), F_OK) != 0) {
-        usleep((unsigned)poll_us);
-        waited += poll_us;
-        if (waited >= timeout_ms * 1000) {
-            throw std::runtime_error("pipe1f1b: timeout on " + p);
-        }
+    file_session::Deadline dl(timeout_ms);
+    while (!file_session::path_exists(p)) {
+        if (dl.expired()) throw std::runtime_error("pipe1f1b: timeout (" + std::to_string(timeout_ms) +
+                                                   " ms) waiting for " + p);
+        file_session::sleep_us(poll_us);
     }
 }
+
+static constexpr uint32_t kTensorMagic = 0x46314650u;   // "PF1F"
+static constexpr int      kMaxDim      = 8;
+
+// [magic u32][ndim i32][sizes i64 * ndim][float32 data]; published atomically.
 inline void write_tensor(const std::string& path, const at::Tensor& t) {
-    std::string tmp = path + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) throw std::runtime_error("pipe1f1b: open " + tmp);
-    // header: ndim, sizes...
-    int ndim = (int)t.sizes().size();
-    std::fwrite(&ndim, sizeof(int), 1, f);
-    for (int i = 0; i < ndim; ++i) {
-        int64_t s = t.size(i);
-        std::fwrite(&s, sizeof(int64_t), 1, f);
-    }
+    if (t.dtype() != c10::ScalarType::Float)
+        throw std::runtime_error("pipe1f1b: only float32 activations/gradients are supported");
     at::Tensor c = t.is_contiguous() ? t : t.contiguous();
-    std::fwrite(c.data_ptr<float>(), sizeof(float), (size_t)c.numel(), f);
-    std::fclose(f);
-    std::rename(tmp.c_str(), path.c_str());
-    std::FILE* r = std::fopen(ready(path).c_str(), "w");
-    if (r) { std::fputc('1', r); std::fclose(r); }
+    const int ndim = (int)c.dim();
+    if (ndim > kMaxDim) throw std::runtime_error("pipe1f1b: tensor rank > 8");
+    std::vector<char> buf(sizeof(uint32_t) + sizeof(int) + sizeof(int64_t) * (size_t)ndim +
+                          sizeof(float) * (size_t)c.numel());
+    char* p = buf.data();
+    std::memcpy(p, &kTensorMagic, sizeof(uint32_t)); p += sizeof(uint32_t);
+    std::memcpy(p, &ndim, sizeof(int));               p += sizeof(int);
+    for (int i = 0; i < ndim; ++i) { int64_t s = c.size(i); std::memcpy(p, &s, sizeof(int64_t)); p += sizeof(int64_t); }
+    if (c.numel() > 0) std::memcpy(p, c.data_ptr<float>(), sizeof(float) * (size_t)c.numel());
+    file_session::atomic_write(path, buf.data(), buf.size());
 }
+
 inline at::Tensor read_tensor(const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) throw std::runtime_error("pipe1f1b: read " + path);
-    int ndim = 0; std::fread(&ndim, sizeof(int), 1, f);
-    std::vector<int64_t> sizes(ndim);
-    for (int i = 0; i < ndim; ++i) std::fread(&sizes[i], sizeof(int64_t), 1, f);
+    if (!f) throw std::runtime_error("pipe1f1b: cannot read " + path);
+    auto fail = [&](const char* why) -> at::Tensor {
+        std::fclose(f);
+        throw std::runtime_error(std::string("pipe1f1b: malformed file ") + path + ": " + why);
+    };
+    uint32_t magic = 0; int ndim = -1;
+    if (std::fread(&magic, sizeof(uint32_t), 1, f) != 1 || magic != kTensorMagic) return fail("bad magic");
+    if (std::fread(&ndim, sizeof(int), 1, f) != 1 || ndim < 0 || ndim > kMaxDim) return fail("bad rank");
+    std::vector<int64_t> sizes((size_t)ndim);
+    int64_t numel = 1;
+    for (int i = 0; i < ndim; ++i) {
+        if (std::fread(&sizes[(size_t)i], sizeof(int64_t), 1, f) != 1) return fail("truncated header");
+        if (sizes[(size_t)i] < 0 || sizes[(size_t)i] > (int64_t)1 << 40) return fail("bad size");
+        numel *= sizes[(size_t)i];
+        if (numel > ((int64_t)1 << 40)) return fail("tensor too large");
+    }
     at::Tensor out = at::empty(sizes);
-    std::fread(out.mutable_data_ptr<float>(), sizeof(float),
-               (size_t)out.numel(), f);
+    if (numel > 0 && std::fread(out.mutable_data_ptr<float>(), sizeof(float), (size_t)numel, f) != (size_t)numel)
+        return fail("truncated payload");
+    char extra;
+    if (std::fread(&extra, 1, 1, f) != 0) return fail("trailing bytes");
     std::fclose(f);
     return out;
+}
+
+// Consume a file written by a neighbour stage: wait, read, delete.
+inline at::Tensor receive(const std::string& path, int timeout_ms, int poll_us) {
+    wait_file(path, timeout_ms, poll_us);
+    at::Tensor t = read_tensor(path);
+    std::remove(path.c_str());
+    return t;
+}
+
+// Balanced split of B rows into M micro-batches (sizes differ by at most 1).
+inline void micro_range(int64_t B, int M, int mb, int64_t& begin, int64_t& len) {
+    const int64_t base = B / M, rem = B % M;
+    begin = (int64_t)mb * base + std::min<int64_t>(mb, rem);
+    len = base + (mb < rem ? 1 : 0);
 }
 
 }  // namespace pipe_detail
@@ -141,124 +172,181 @@ inline at::Tensor read_tensor(const std::string& path) {
 // ----------------------------------------------------------------------------
 class Pipeline1F1BStage {
 public:
+    // loss_fn(output_mb, target_mb) -> scalar MEAN loss of the micro-batch.
+    using LossFn = std::function<at::Tensor(const at::Tensor&, const at::Tensor&)>;
+
+    // Validates the configuration and joins the per-run session of all S
+    // stages (blocks until every stage has constructed its Pipeline1F1BStage
+    // with the same sync_dir, or cfg.timeout_ms expires).
     Pipeline1F1BStage(std::shared_ptr<nn::Sequential> stage_mod,
                       const PipelineScheduleConfig& cfg, int stage_id)
         : stage_(std::move(stage_mod)), cfg_(cfg), stage_id_(stage_id) {
-        pipe_detail::mkdir_p(cfg_.sync_dir);
+        if (!stage_) throw std::invalid_argument("Pipeline1F1BStage: stage module is null");
+        if (cfg_.num_stages < 1) throw std::invalid_argument("Pipeline1F1BStage: num_stages must be >= 1");
+        if (cfg_.num_micros < 1) throw std::invalid_argument("Pipeline1F1BStage: num_micros must be >= 1");
+        if (stage_id_ < 0 || stage_id_ >= cfg_.num_stages)
+            throw std::invalid_argument("Pipeline1F1BStage: stage_id " + std::to_string(stage_id_) +
+                                        " out of range [0, " + std::to_string(cfg_.num_stages) + ")");
+        if (cfg_.timeout_ms <= 0 || cfg_.poll_us <= 0)
+            throw std::invalid_argument("Pipeline1F1BStage: timeout_ms and poll_us must be > 0");
+        session_dir_ = file_session::establish_file_session(cfg_.sync_dir, stage_id_, cfg_.num_stages,
+                                                            cfg_.timeout_ms, cfg_.poll_us);
     }
 
-    // Runs the full 1F1B schedule for this stage. `input_first_stage` is used
-    // only by stage 0 (full batch, pre-sliced into num_micros chunks).
-    // Returns collected outputs concatenated along dim 0 on the last stage
-    // (undefined tensor on intermediate stages).
+    // Forward-only pipelined evaluation (no autograd, no backward traffic).
+    // `input_first_stage` is used by stage 0 only. The last stage returns the
+    // outputs of all micro-batches concatenated along dim 0 (all B rows).
     at::Tensor run(const at::Tensor& input_first_stage) {
-        const int S = cfg_.num_stages;
+        torch::autograd::NoGradGuard no_grad;
         const int M = cfg_.num_micros;
-        const int id = stage_id_;
-
-        // Forward activation cache (for backward). Keyed by micro-batch id.
-        std::vector<at::Tensor> saved_in(M);
-        std::vector<at::Tensor> saved_out(M);
-        std::vector<at::Tensor> outputs;  // last stage only
-        outputs.reserve((size_t)M);
-
-        // Warmup: S - id forwards.
-        int f = 0, b = 0;
-        int warmup = S - id;
-        if (warmup > M) warmup = M;
-        for (int k = 0; k < warmup; ++k) {
-            forward_one(id, f++, input_first_stage, saved_in, saved_out,
-                        outputs);
+        const int64_t step = step_++;
+        if (stage_id_ == 0) check_batch(input_first_stage, "input");
+        std::vector<at::Tensor> outs;
+        for (int mb = 0; mb < M; ++mb) {
+            at::Tensor in = stage_input(input_first_stage, step, mb);
+            at::Tensor out = stage_->forward(in);
+            if (is_last()) outs.push_back(out);
+            else pipe_detail::write_tensor(pipe_detail::fwd_path(session_dir_, stage_id_, step, mb), out);
         }
-        // Steady state: alternate 1B + 1F until all forwards are done.
-        while (f < M) {
-            backward_one(id, b++, saved_in, saved_out);
-            forward_one(id, f++, input_first_stage, saved_in, saved_out,
-                        outputs);
-        }
-        // Cooldown: remaining backwards.
-        while (b < M) {
-            backward_one(id, b++, saved_in, saved_out);
-        }
-
-        if (id == S - 1 && !outputs.empty()) {
-            return at::cat(outputs, /*dim=*/0);
-        }
-        return at::Tensor();
+        last_outputs_ = is_last() ? at::cat(outs, 0) : at::Tensor();
+        return last_outputs_;
     }
+
+    // One 1F1B training step (see header). Parameter gradients of this stage are
+    // ACCUMULATED into .grad; call the optimizer on this stage afterwards.
+    // `input` is read by stage 0, `target` and `loss_fn` by the last stage.
+    at::Tensor train_step(const at::Tensor& input, const at::Tensor& target, const LossFn& loss_fn) {
+        const int S = cfg_.num_stages, M = cfg_.num_micros, id = stage_id_;
+        const int64_t step = step_++;
+        if (id == 0) check_batch(input, "input");
+        if (is_last()) {
+            check_batch(target, "target");
+            if (!loss_fn) throw std::invalid_argument("Pipeline1F1BStage::train_step: loss_fn is empty on the last stage");
+        }
+        torch::autograd::EnableGradGuard enable_grad;   // restores the caller's mode on exit
+
+        std::vector<at::Tensor> saved_in((size_t)M), saved_out((size_t)M), saved_loss((size_t)M);
+        std::vector<at::Tensor> outs;
+        double total_loss = 0.0;
+
+        auto forward_one = [&](int mb) {
+            at::Tensor in = stage_input(input, step, mb);
+            if (id > 0) {   // activation from the previous stage: a leaf that collects dL/d(input)
+                in.set_requires_grad(true);
+                torch::autograd::ensure_autograd_meta_impl(in);
+            }
+            at::Tensor out = stage_->forward(in);
+            if (is_last()) {
+                int64_t tb, tl;
+                pipe_detail::micro_range(target.size(0), M, mb, tb, tl);
+                if (out.dim() < 1 || out.size(0) != tl)
+                    throw std::runtime_error("Pipeline1F1BStage: micro-batch " + std::to_string(mb) +
+                                             " has " + std::to_string(out.dim() ? out.size(0) : 0) +
+                                             " rows but the target slice has " + std::to_string(tl) +
+                                             " (input and target batch sizes differ?)");
+                at::Tensor l = loss_fn(out, target.narrow(0, tb, tl));
+                if (!l.defined() || l.numel() != 1)
+                    throw std::runtime_error("Pipeline1F1BStage: loss_fn must return a scalar");
+                const float w = (float)tl / (float)target.size(0);
+                total_loss += (double)w * (double)l.contiguous().data_ptr<float>()[0];
+                saved_loss[(size_t)mb] = torch::autograd::mul_autograd(l, at::full({}, w));
+                outs.push_back(out.detach());
+            } else {
+                pipe_detail::write_tensor(pipe_detail::fwd_path(session_dir_, id, step, mb), out);
+            }
+            saved_in[(size_t)mb] = in;
+            saved_out[(size_t)mb] = out;
+        };
+
+        auto backward_one = [&](int mb) {
+            at::Tensor& out = saved_out[(size_t)mb];
+            if (is_last()) {
+                at::Tensor& l = saved_loss[(size_t)mb];
+                if (l.requires_grad()) torch::autograd::tensor_backward(l);
+            } else {
+                at::Tensor g = pipe_detail::receive(pipe_detail::bwd_path(session_dir_, id, step, mb),
+                                                    cfg_.timeout_ms, cfg_.poll_us);
+                if (g.sizes() != out.sizes())
+                    throw std::runtime_error("Pipeline1F1BStage: gradient shape mismatch for micro-batch " +
+                                             std::to_string(mb));
+                if (out.requires_grad()) torch::autograd::backward({out}, {g});
+            }
+            if (id > 0) {
+                at::Tensor gin = saved_in[(size_t)mb].grad();
+                // an input the stage output does not depend on has a zero gradient
+                if (!gin.defined()) gin = at::zeros(saved_in[(size_t)mb].sizes().vec());
+                pipe_detail::write_tensor(pipe_detail::bwd_path(session_dir_, id - 1, step, mb), gin);
+            }
+            saved_in[(size_t)mb] = at::Tensor();
+            saved_out[(size_t)mb] = at::Tensor();
+            saved_loss[(size_t)mb] = at::Tensor();
+        };
+
+        int f = 0, b = 0;
+        const int warmup = std::min(S - id, M);
+        for (int k = 0; k < warmup; ++k) forward_one(f++);
+        while (f < M) { backward_one(b++); forward_one(f++); }
+        while (b < M) backward_one(b++);
+
+        last_outputs_ = is_last() ? at::cat(outs, 0) : at::Tensor();
+        return is_last() ? at::full({}, (float)total_loss) : at::Tensor();
+    }
+
+    // Outputs of the last run()/train_step() on the last stage (detached).
+    const at::Tensor& last_outputs() const { return last_outputs_; }
+    const std::string& session_dir() const { return session_dir_; }
+    int stage_id() const { return stage_id_; }
 
 private:
-    void forward_one(int id, int mb,
-                     const at::Tensor& input_first_stage,
-                     std::vector<at::Tensor>& saved_in,
-                     std::vector<at::Tensor>& saved_out,
-                     std::vector<at::Tensor>& outputs) {
-        at::Tensor in;
-        if (id == 0) {
-            const int64_t B = input_first_stage.size(0);
-            const int64_t micro = B / cfg_.num_micros;
-            in = input_first_stage.narrow(0, mb * micro, micro).contiguous();
-        } else {
-            auto path = pipe_detail::fwd_path(cfg_.sync_dir, id - 1, mb);
-            pipe_detail::wait_file(pipe_detail::ready(path),
-                                   cfg_.timeout_ms, cfg_.poll_us);
-            in = pipe_detail::read_tensor(path);
-        }
-        saved_in[mb] = in;
-        at::Tensor out = stage_->forward(in);
-        saved_out[mb] = out;
-        if (id == cfg_.num_stages - 1) {
-            outputs.push_back(out);
-            // Send a zero "grad" back to seed the reverse chain. Using zeros
-            // means the self-test verifies schedule correctness (forward
-            // outputs match) without needing a real loss — the backward pass
-            // here just exercises the pipeline plumbing.
-            at::Tensor seed = at::zeros(out.sizes().vec());
-            pipe_detail::write_tensor(
-                pipe_detail::bwd_path(cfg_.sync_dir, id, mb), seed);
-        } else {
-            pipe_detail::write_tensor(
-                pipe_detail::fwd_path(cfg_.sync_dir, id, mb), out);
-        }
+    bool is_last() const { return stage_id_ == cfg_.num_stages - 1; }
+
+    void check_batch(const at::Tensor& t, const char* what) const {
+        if (!t.defined() || t.dim() < 1)
+            throw std::invalid_argument(std::string("Pipeline1F1BStage: ") + what + " must have a batch dimension");
+        if (t.size(0) < cfg_.num_micros)
+            throw std::invalid_argument(std::string("Pipeline1F1BStage: ") + what + " batch " +
+                                        std::to_string(t.size(0)) + " < num_micros " +
+                                        std::to_string(cfg_.num_micros) + " (empty micro-batches)");
     }
 
-    void backward_one(int id, int mb,
-                      std::vector<at::Tensor>& saved_in,
-                      std::vector<at::Tensor>& saved_out) {
-        // Pull incoming gradient from downstream stage (or from our own
-        // final stage seed).
-        int src = id;                    // last stage seeds on its own index
-        if (id < cfg_.num_stages - 1) {
-            // Downstream stage wrote bwd_s{id}_m{mb}
-            src = id;
+    at::Tensor stage_input(const at::Tensor& input, int64_t step, int mb) {
+        if (stage_id_ == 0) {
+            int64_t begin, len;
+            pipe_detail::micro_range(input.size(0), cfg_.num_micros, mb, begin, len);
+            return input.narrow(0, begin, len).contiguous();
         }
-        auto path = pipe_detail::bwd_path(cfg_.sync_dir, src, mb);
-        pipe_detail::wait_file(pipe_detail::ready(path),
-                               cfg_.timeout_ms, cfg_.poll_us);
-        at::Tensor grad_out = pipe_detail::read_tensor(path);
-        // We don't have per-stage autograd across processes — just forward
-        // the gradient shape along the chain so upstream stages can drain.
-        if (id > 0) {
-            at::Tensor grad_in = at::zeros(saved_in[mb].sizes().vec());
-            pipe_detail::write_tensor(
-                pipe_detail::bwd_path(cfg_.sync_dir, id - 1, mb), grad_in);
-        }
-        saved_in[mb]  = at::Tensor();
-        saved_out[mb] = at::Tensor();
+        return pipe_detail::receive(pipe_detail::fwd_path(session_dir_, stage_id_ - 1, step, mb),
+                                    cfg_.timeout_ms, cfg_.poll_us);
     }
 
     std::shared_ptr<nn::Sequential>  stage_;
     PipelineScheduleConfig           cfg_;
     int                              stage_id_ = 0;
+    std::string                      session_dir_;
+    int64_t                          step_ = 0;
+    at::Tensor                       last_outputs_;
+
+public:
+    // Every message file is deleted by its consumer; the (then empty) session
+    // directory is removed by whichever stage finishes last.
+    ~Pipeline1F1BStage() { if (!session_dir_.empty()) file_session::remove_dir_if_empty(session_dir_); }
+    Pipeline1F1BStage(const Pipeline1F1BStage&) = delete;
+    Pipeline1F1BStage& operator=(const Pipeline1F1BStage&) = delete;
 };
 
 // ----------------------------------------------------------------------------
-// Self-test: compare 1F1B (multi-process) forward output against a single-
-// process Sequential forward. Uses fork() so POSIX-only.
+// Self-test (POSIX, fork): S = 2 stages, M = 4 micro-batches, B = 10 rows
+// (B % M != 0). Checks, against the unsplit model on the whole batch:
+//   (a) run(): forward outputs of all 10 rows;
+//   (b) train_step(): the gradient of every stage parameter equals the
+//       full-batch mean-loss gradient (and is non-zero).
+// Returns 0 on success.
 // ----------------------------------------------------------------------------
 #if !defined(_WIN32)
 namespace pipe_detail {
 
+// Autograd-aware tiny linear layer (y = x @ w). Member Tensor::matmul does not
+// record an autograd graph, so the explicit *_autograd op is required here.
 struct TinyLinear : public nn::Module {
     nn::Parameter w;
     int inF, outF;
@@ -273,7 +361,7 @@ struct TinyLinear : public nn::Module {
         register_parameter("w", w);
     }
     at::Tensor forward(const at::Tensor& x) override {
-        return x.matmul(*get_parameter("w"));
+        return torch::autograd::matmul_autograd(x, get_parameter("w")->data());
     }
 };
 
@@ -293,100 +381,136 @@ inline std::shared_ptr<nn::Sequential> stage_slice(
     return out;
 }
 
+inline at::Tensor selftest_mse(const at::Tensor& y, const at::Tensor& t) {
+    at::Tensor d = torch::autograd::sub_autograd(y, t);
+    return torch::autograd::mean_autograd(torch::autograd::mul_autograd(d, d));
+}
+
+inline void selftest_dump(const std::string& path, const std::vector<at::Tensor>& ts) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    for (const auto& t : ts) {
+        int64_t n = t.defined() ? t.numel() : -1;
+        std::fwrite(&n, sizeof(n), 1, f);
+        if (n > 0) { at::Tensor c = t.contiguous(); std::fwrite(c.data_ptr<float>(), sizeof(float), (size_t)n, f); }
+    }
+    std::fclose(f);
+}
+
+inline bool selftest_load(const std::string& path, std::vector<std::vector<float>>& out, size_t count) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    for (size_t i = 0; i < count; ++i) {
+        int64_t n = 0;
+        if (std::fread(&n, sizeof(n), 1, f) != 1 || n < 0) { std::fclose(f); return false; }
+        std::vector<float> v((size_t)n);
+        if (n > 0 && std::fread(v.data(), sizeof(float), (size_t)n, f) != (size_t)n) { std::fclose(f); return false; }
+        out.push_back(std::move(v));
+    }
+    std::fclose(f);
+    return true;
+}
+
 }  // namespace pipe_detail
 
 inline int pipeline_1f1b_selftest_main(
         const std::string& sync_dir = "/dev/shm/pt_pipe1f1b_test") {
     using namespace pipe_detail;
-    mkdir_p(sync_dir);
-    // Clean any leftover files from previous runs.
-    // (Rough cleanup; we rely on new generation filenames.)
+    constexpr int S = 2, M = 4, B = 10;
+    const std::string work = sync_dir + "/selftest_" + std::to_string((int)getpid());
+    file_session::mkdir_p(work);
+    const std::string res_path[S] = {work + "/stage0.bin", work + "/stage1.bin"};
+    for (const auto& p : res_path) std::remove(p.c_str());
 
-    constexpr int S = 2;
-    constexpr int M = 4;
-    constexpr int B = 8;
-
-    at::Tensor x = at::empty({B, 8});
+    at::Tensor x = at::empty({B, 8}), t = at::empty({B, 4});
     {
         float* xp = x.mutable_data_ptr<float>();
-        for (int i = 0; i < B * 8; ++i) xp[i] = (i % 7) / 10.0f;
+        float* tp = t.mutable_data_ptr<float>();
+        for (int i = 0; i < B * 8; ++i) xp[i] = (i % 7) / 10.0f - 0.3f;
+        for (int i = 0; i < B * 4; ++i) tp[i] = (i % 5) / 10.0f - 0.2f;
     }
 
-    // Reference: full-sequential forward (eager, no pipeline).
+    // Reference: unsplit model, whole batch, autograd.
     auto ref = build_4layer_mlp(42);
     at::Tensor y_ref = ref->forward(x);
+    torch::autograd::tensor_backward(selftest_mse(y_ref, t));
+    std::vector<std::vector<float>> ref_grads;
+    for (auto* p : ref->parameters(true)) {
+        at::Tensor g = p->grad();
+        if (!g.defined()) { std::fprintf(stderr, "pipe1f1b: reference has no gradient\n"); return 4; }
+        at::Tensor c = g.contiguous();
+        ref_grads.emplace_back(c.data_ptr<float>(), c.data_ptr<float>() + c.numel());
+    }
 
-    // GPipe reference via existing Pipeline (should match ref).
-    auto gpipe_mod = build_4layer_mlp(42);
-    auto gpipe = std::make_shared<nn::parallel::Pipeline>(gpipe_mod, S, M);
-    at::Tensor y_gpipe = gpipe->forward(x);
-
-    // 1F1B under fork: S processes, compare last-stage output to y_ref.
     PipelineScheduleConfig cfg;
-    cfg.num_stages = S;
-    cfg.num_micros = M;
-    cfg.sync_dir   = sync_dir;
+    cfg.num_stages = S; cfg.num_micros = M; cfg.sync_dir = work;
+    cfg.timeout_ms = 30000; cfg.poll_us = 200;
 
+    std::fflush(stdout); std::fflush(stderr);
     pid_t pids[S] = {0};
     for (int id = 0; id < S; ++id) {
         pid_t pid = fork();
         if (pid == 0) {
-            auto full = build_4layer_mlp(42);
-            int N = (int)full->size();
-            int lo = (id * N) / S;
-            int hi = ((id + 1) * N) / S;
-            auto stage = stage_slice(full, lo, hi);
-            Pipeline1F1BStage worker(stage, cfg, id);
-            at::Tensor y = worker.run(x);
-            if (id == S - 1 && y.defined()) {
-                std::FILE* f = std::fopen((sync_dir + "/RESULT.bin").c_str(),
-                                          "wb");
-                if (f) {
-                    int nd = (int)y.sizes().size();
-                    std::fwrite(&nd, sizeof(int), 1, f);
-                    for (int i = 0; i < nd; ++i) {
-                        int64_t s = y.size(i);
-                        std::fwrite(&s, sizeof(int64_t), 1, f);
-                    }
-                    std::fwrite(y.data_ptr<float>(), sizeof(float),
-                                (size_t)y.numel(), f);
-                    std::fclose(f);
-                }
+            alarm(120);
+            int rc = 0;
+            try {
+                auto full = build_4layer_mlp(42);
+                int N = (int)full->size();
+                auto stage = stage_slice(full, (id * N) / S, ((id + 1) * N) / S);
+                Pipeline1F1BStage worker(stage, cfg, id);
+                at::Tensor y = worker.run(x);
+                worker.train_step(x, t, selftest_mse);
+                std::vector<at::Tensor> dump;
+                dump.push_back(y);
+                for (auto* p : stage->parameters(true)) dump.push_back(p->grad());
+                selftest_dump(res_path[id], dump);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "pipe1f1b: stage %d failed: %s\n", id, e.what());
+                rc = 3;
             }
-            std::_Exit(0);
+            std::fflush(stderr);
+            std::_Exit(rc);
         }
+        if (pid < 0) { std::fprintf(stderr, "pipe1f1b: fork failed\n"); return 2; }
         pids[id] = pid;
     }
-    for (int i = 0; i < S; ++i) { int st; waitpid(pids[i], &st, 0); }
-
-    // Read 1F1B result.
-    at::Tensor y_1f1b;
-    {
-        std::FILE* f = std::fopen((sync_dir + "/RESULT.bin").c_str(), "rb");
-        if (!f) { std::fprintf(stderr, "pipe1f1b: missing RESULT\n"); return 2; }
-        int nd = 0; std::fread(&nd, sizeof(int), 1, f);
-        std::vector<int64_t> sz(nd);
-        for (int i = 0; i < nd; ++i) std::fread(&sz[i], sizeof(int64_t), 1, f);
-        y_1f1b = at::empty(sz);
-        std::fread(y_1f1b.mutable_data_ptr<float>(), sizeof(float),
-                   (size_t)y_1f1b.numel(), f);
-        std::fclose(f);
+    int bad_exit = 0;
+    for (int i = 0; i < S; ++i) {
+        int st = 0;
+        waitpid(pids[i], &st, 0);
+        if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) ++bad_exit;
     }
+    if (bad_exit) { std::fprintf(stderr, "pipe1f1b: %d stage process(es) failed\n", bad_exit); return 2; }
 
-    auto max_err = [](const at::Tensor& a, const at::Tensor& b) {
+    auto max_err = [](const std::vector<float>& a, const std::vector<float>& b) {
+        if (a.size() != b.size()) return INFINITY;
         float m = 0.0f;
-        const float* ap = a.data_ptr<float>();
-        const float* bp = b.data_ptr<float>();
-        for (int64_t i = 0; i < a.numel(); ++i) {
-            float e = std::fabs(ap[i] - bp[i]);
-            if (e > m) m = e;
+        for (size_t i = 0; i < a.size(); ++i) {
+            float e = std::fabs(a[i] - b[i]);
+            if (!(e <= m)) m = e;   // NaN propagates
         }
         return m;
     };
-    float e1 = max_err(y_ref, y_gpipe);
-    float e2 = max_err(y_ref, y_1f1b);
-    std::fprintf(stderr, "pipe1f1b: GPipe err=%.3e  1F1B err=%.3e\n", e1, e2);
-    return (e1 < 1e-5f && e2 < 1e-5f) ? 0 : 1;
+    std::vector<std::vector<float>> s0, s1;
+    if (!selftest_load(res_path[0], s0, 3) || !selftest_load(res_path[1], s1, 3)) {
+        std::fprintf(stderr, "pipe1f1b: missing stage results\n");
+        return 2;
+    }
+    at::Tensor yr = y_ref.contiguous();
+    std::vector<float> yv(yr.data_ptr<float>(), yr.data_ptr<float>() + yr.numel());
+    float e_fwd = max_err(s1[0], yv);
+    float e_grad = 0.0f, g_max = 0.0f;
+    const std::vector<float>* got[4] = {&s0[1], &s0[2], &s1[1], &s1[2]};
+    for (int k = 0; k < 4; ++k) {
+        e_grad = std::max(e_grad, max_err(*got[k], ref_grads[(size_t)k]));
+        for (float v : ref_grads[(size_t)k]) g_max = std::max(g_max, std::fabs(v));
+    }
+    std::fprintf(stderr, "pipe1f1b: forward err=%.3e (rows=%zu/%d)  grad err=%.3e (max|grad|=%.3e)\n",
+                 e_fwd, s1[0].size() / 4, B, e_grad, g_max);
+    for (const auto& p : res_path) std::remove(p.c_str());
+    file_session::remove_dir_if_empty(work);   // stages removed their (empty) session dirs
+    return (e_fwd < 1e-5f && g_max > 1e-4f && e_grad < 1e-6f + 1e-4f * g_max) ? 0 : 1;
 }
 #endif  // !_WIN32
 

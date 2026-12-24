@@ -5,7 +5,11 @@
 // POSIX fork()-based launcher (PyTorch torch.distributed.launch convention).
 // Each child gets MASTER_ADDR / MASTER_PORT / RANK / WORLD_SIZE env vars and
 // runs `worker_fn(rank, world_size)`. Parent waits for all children, returns
-// the maximum exit code observed.
+// the maximum exit code observed. As soon as one rank fails (non-zero exit or
+// death by signal) the remaining ranks are sent SIGTERM (SIGKILL after a 10 s
+// grace period): a rank blocked on a dead peer can never keep the job alive
+// (torchrun semantics). Ranks stopped this way do not contribute their 143/137
+// to the result, so the exit code of the failing rank is what is returned.
 //
 // Build: header-only. POSIX path requires <unistd.h>, <sys/wait.h>.
 // On Windows the launch() function returns -1 (not supported); parse_dist_args
@@ -16,6 +20,7 @@
 // ============================================================================
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -155,22 +160,56 @@ inline int launch(int world_size,
         pids.push_back(pid);
     }
 
-    // Wait for all children. Track the maximum exit code (worst failure).
+    // Wait for all children (only OUR children: waitpid on each pid, never
+    // waitpid(-1), which would reap unrelated children of the caller).
+    // Track the maximum exit code (worst failure); the first failure
+    // terminates the survivors.
+    const size_t n = pids.size();
+    std::vector<bool> done(n, false);
+    std::vector<bool> stopped_by_us(n, false);
+    size_t alive = n;
     int max_rc = 0;
-    for (pid_t p : pids) {
-        int status = 0;
-        pid_t r = waitpid(p, &status, 0);
-        if (r < 0) {
-            std::fprintf(stderr, "launch: waitpid(%d) failed: %s\n",
-                         (int)p, std::strerror(errno));
-            if (max_rc < 1) max_rc = 1;
-            continue;
+    bool terminating = false, killed = false;
+    auto term_start = std::chrono::steady_clock::now();
+    const auto grace = std::chrono::seconds(10);
+    while (alive > 0) {
+        bool progressed = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (done[i]) continue;
+            int status = 0;
+            pid_t r = waitpid(pids[i], &status, WNOHANG);
+            if (r == 0) continue;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                std::fprintf(stderr, "launch: waitpid(%d) failed: %s\n",
+                             (int)pids[i], std::strerror(errno));
+                done[i] = true; --alive; progressed = true;
+                if (max_rc < 1) max_rc = 1;
+                continue;
+            }
+            done[i] = true; --alive; progressed = true;
+            int code = 0;
+            if (WIFEXITED(status))        code = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+            else                          code = 1;
+            if (stopped_by_us[i] && WIFSIGNALED(status)) continue;   // consequence, not cause
+            if (code > max_rc) max_rc = code;
+            if (code != 0 && !terminating) {
+                terminating = true;
+                term_start = std::chrono::steady_clock::now();
+                std::fprintf(stderr, "launch: rank %zu failed (exit code %d); terminating the other ranks\n",
+                             i, code);
+                for (size_t j = 0; j < n; ++j) {
+                    if (!done[j]) { kill(pids[j], SIGTERM); stopped_by_us[j] = true; }
+                }
+            }
         }
-        int code = 0;
-        if (WIFEXITED(status))        code = WEXITSTATUS(status);
-        else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
-        else                          code = 1;
-        if (code > max_rc) max_rc = code;
+        if (alive == 0) break;
+        if (terminating && !killed && std::chrono::steady_clock::now() - term_start > grace) {
+            for (size_t j = 0; j < n; ++j) if (!done[j]) kill(pids[j], SIGKILL);
+            killed = true;
+        }
+        if (!progressed) usleep(20000);
     }
     return max_rc;
 #endif
