@@ -581,6 +581,16 @@ public:
 
         refresh_numel();
         refresh_contiguous();
+
+        // A02 fix: the trusted_ fast-path promise is "float32, CONTIGUOUS, CPU".
+        // Callers set explicit (possibly non-contiguous, e.g. channels-last) strides
+        // on a tensor created via at::empty() — which pre-marked it trusted. If we keep
+        // trusted_ here, elementwise/linalg fast paths (MathOps is_trusted() branches)
+        // read the buffer linearly and silently ignore the strides. Drop trust whenever
+        // the layout is no longer plain-contiguous.
+        if (!is_contiguous_) {
+            trusted_ = false;
+        }
     }
 
     void resize(IntArrayRef sizes) {
@@ -595,6 +605,11 @@ public:
 
     void set_dtype(ScalarType dtype) {
         dtype_ = dtype;
+        // A02 fix: trusted_ promises float32; a dtype change invalidates that promise
+        // (fast paths would read the buffer as float* regardless of the real dtype).
+        if (dtype != ScalarType::Float) {
+            trusted_ = false;
+        }
     }
 
     size_t itemsize() const {
@@ -724,7 +739,7 @@ public:
 
         // Copy data
         if (is_contiguous_) {
-            std::memcpy(impl->mutable_data(), data(), nbytes());
+            if (nbytes() > 0) std::memcpy(impl->mutable_data(), data(), nbytes());   // A02: empty -> null data
         } else {
             // Stride-based copy for non-contiguous source
             char* dst = static_cast<char*>(impl->mutable_data());
@@ -883,17 +898,36 @@ protected:
 // Factory Functions for TensorImpl
 // ============================================================================
 
+// A02 / R14: validate sizes and compute the storage byte size with overflow checks BEFORE
+// allocating. Previously factories multiplied sizes unchecked and then computed
+// `numel * elementSize` in size_t: e.g. (2^62+1) Float elements wrap to a 4-byte buffer while
+// the TensorImpl still claims 2^62+1 elements (heap overflow on first write); a negative size
+// was first turned into a ~2^64-byte allocation request (misleading OOM). Sizes can come from
+// untrusted model/checkpoint headers, so reject before touching the allocator.
+inline size_t checked_storage_nbytes(IntArrayRef sizes, ScalarType dtype) {
+    int64_t numel = 1;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const int64_t s = sizes[i];
+        PT_CHECK_MSG(s >= 0, "negative dimension ", s, " at index ", i, " is not allowed");
+        if (s != 0 && numel > std::numeric_limits<int64_t>::max() / s) {
+            PT_ERROR("Tensor numel overflow: product of sizes exceeds int64_t max");
+        }
+        numel *= s;
+    }
+    const size_t es = elementSize(dtype);
+    PT_CHECK_MSG(es > 0, "cannot allocate a tensor of dtype ", toString(dtype));
+    PT_CHECK_MSG(static_cast<uint64_t>(numel) <= std::numeric_limits<size_t>::max() / es,
+        "Tensor byte size overflow: ", numel, " elements x ", es, " bytes exceeds size_t");
+    return static_cast<size_t>(numel) * es;
+}
+
 inline std::shared_ptr<TensorImpl> make_tensor_impl(
     IntArrayRef sizes,
     ScalarType dtype = ScalarType::Float,
     Device device = kCPU
 ) {
-    // Calculate total bytes
-    int64_t numel = 1;
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        numel *= sizes[i];
-    }
-    size_t nbytes = numel * elementSize(dtype);
+    // Calculate total bytes (checked; see checked_storage_nbytes)
+    size_t nbytes = checked_storage_nbytes(sizes, dtype);
 
     // Create storage
     Storage storage = Storage::create(nbytes, device);

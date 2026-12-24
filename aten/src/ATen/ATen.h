@@ -224,7 +224,13 @@ inline Scalar Tensor::item() const {
 
     Scalar result;
     PT_DISPATCH_ALL_TYPES(dtype(), "item", [&] {
-        result = Scalar(static_cast<double>(data_ptr<scalar_t>()[0]));
+        // A02: integral values go through the int64 Scalar — routing them through double
+        // lost precision above 2^53 (item() of 2^53+1 returned 2^53).
+        if constexpr (std::is_integral<scalar_t>::value) {
+            result = Scalar(static_cast<int64_t>(data_ptr<scalar_t>()[0]));
+        } else {
+            result = Scalar(static_cast<double>(data_ptr<scalar_t>()[0]));
+        }
     });
     return result;
 }
@@ -279,7 +285,21 @@ inline Tensor& Tensor::copy_(const Tensor& src) {
     PT_CHECK_MSG(dtype() == src.dtype(), "copy_: dtype mismatch");  // FIX 1.4
 
     if (src.is_contiguous() && is_contiguous()) {
-        std::memcpy(data_ptr(), src.data_ptr(), nbytes());
+        // A02: std::memcpy on overlapping ranges is undefined behaviour (ASan:
+        // memcpy-param-overlap). A copy onto the identical view (x.copy_(x), e.g. cat's
+        // `dst.copy_(dst.contiguous())`) is a no-op; a partial overlap is refused like PyTorch.
+        if (nbytes() != 0 &&
+            storage().unsafeGetStorageImpl() == src.storage().unsafeGetStorageImpl()) {
+            const char* d = static_cast<const char*>(data_ptr());
+            const char* s = static_cast<const char*>(src.data_ptr());
+            const size_t nb = nbytes();
+            if (d == s) return *this;
+            PT_CHECK_MSG(!(d < s + nb && s < d + nb),
+                "unsupported operation: some elements of the input tensor and the written-to "
+                "tensor refer to a single memory location. Please clone() the tensor before "
+                "performing the operation.");
+        }
+        if (nbytes() != 0) std::memcpy(data_ptr(), src.data_ptr(), nbytes());   // A02: empty -> null data
     } else {
         // Stride-aware copy: convert flat index → multi-dim index → physical offset
         PT_DISPATCH_ALL_TYPES(dtype(), "copy_", [&] {
@@ -1559,26 +1579,161 @@ inline Tensor Tensor::addmm(const Tensor& mat1, const Tensor& mat2, Scalar beta,
 }
 
 // Type conversion
+namespace detail_to {
+inline bool is_reduced_float(c10::ScalarType t) {
+    return t == c10::ScalarType::Half || t == c10::ScalarType::BFloat16;
+}
+
+// Visit the elements of `t` in logical row-major order: f(i, off), where i is the logical index
+// and off the element offset from t.data_ptr() through t's strides.
+template <typename F>
+inline void for_each_strided_offset(const Tensor& t, F&& f) {
+    const int64_t n = t.numel();
+    if (n == 0) return;
+    if (t.is_contiguous()) {
+        for (int64_t i = 0; i < n; ++i) f(i, i);
+        return;
+    }
+    const int64_t nd = t.dim();
+    std::vector<int64_t> idx(static_cast<size_t>(nd), 0);
+    int64_t off = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        f(i, off);
+        for (int64_t d = nd - 1; d >= 0; --d) {
+            if (++idx[static_cast<size_t>(d)] < t.size(d)) { off += t.stride(d); break; }
+            off -= (t.size(d) - 1) * t.stride(d);
+            idx[static_cast<size_t>(d)] = 0;
+        }
+    }
+}
+
+// A02: Half / BFloat16 <-> real dtype conversion (CPU). As in PyTorch 2.6 every source goes
+// through float32 first (Double -> Float -> Half: the same two roundings PyTorch does), then
+// float32 -> Half / BFloat16 rounds to nearest even (c10::detail::fp32_to_*_bits_rne);
+// Half / BFloat16 -> wider types is exact. The source is read through its strides.
+inline void convert_reduced_float(const Tensor& src, Tensor& dst) {
+    const c10::ScalarType st = src.dtype();
+    const c10::ScalarType dt = dst.dtype();
+    PT_CHECK_MSG(!c10::isComplexType(st) && !c10::isComplexType(dt),
+        "to(): conversion from ", c10::toString(st), " to ", c10::toString(dt), " is not supported");
+    auto run = [&](auto&& read) {
+        if (is_reduced_float(dt)) {
+            uint16_t* out = static_cast<uint16_t*>(dst.mutable_data_ptr());
+            if (dt == c10::ScalarType::Half) {
+                for_each_strided_offset(src, [&](int64_t i, int64_t off) {
+                    out[i] = c10::detail::fp32_to_fp16_bits_rne(read(off));
+                });
+            } else {
+                for_each_strided_offset(src, [&](int64_t i, int64_t off) {
+                    out[i] = c10::detail::fp32_to_bf16_bits_rne(read(off));
+                });
+            }
+        } else {
+            PT_DISPATCH_ALL_TYPES(dt, "to_from_reduced_float", [&] {
+                scalar_t* out = dst.mutable_data_ptr<scalar_t>();
+                for_each_strided_offset(src, [&](int64_t i, int64_t off) {
+                    out[i] = static_cast<scalar_t>(read(off));
+                });
+            });
+        }
+    };
+    if (st == c10::ScalarType::Half) {
+        const c10::Half* p = static_cast<const c10::Half*>(src.data_ptr());
+        run([p](int64_t off) { return static_cast<float>(p[off]); });
+    } else if (st == c10::ScalarType::BFloat16) {
+        const c10::BFloat16* p = static_cast<const c10::BFloat16*>(src.data_ptr());
+        run([p](int64_t off) { return static_cast<float>(p[off]); });
+    } else {
+        PT_DISPATCH_ALL_TYPES(st, "to_reduced_float", [&] {
+            const scalar_t* p = src.data_ptr<scalar_t>();
+            run([p](int64_t off) { return static_cast<float>(p[off]); });
+        });
+    }
+}
+} // namespace detail_to
+
 inline Tensor Tensor::to(c10::ScalarType dtype) const {
     if (this->dtype() == dtype) {
         return *this;
     }
 
+    // A02: Half / BFloat16. PT_DISPATCH_ALL_TYPES covers neither, so to(Half), to(BFloat16) and
+    // to(Float) of a Half tensor threw "Unsupported dtype" (to_autograd / CPU autocast aborted).
+    // The conversion runs on host memory, so it is limited to non-CUDA tensors (the generic path
+    // below has the same host-pointer loop; see the A02 report for CUDA).
+    const bool reduced_float = detail_to::is_reduced_float(dtype) ||
+                               detail_to::is_reduced_float(this->dtype());
+    PT_CHECK_MSG(!(reduced_float && is_cuda()),
+        "to(): Half/BFloat16 conversion of a CUDA tensor is not implemented");
+
     Tensor result = empty(sizes(), TensorOptions().dtype(dtype).device(device()));
 
+    if (reduced_float) {
+        detail_to::convert_reduced_float(*this, result);
+        if (requires_grad()) {
+            result.set_requires_grad(true);
+        }
+        return result;
+    }
+
+    // A02 fix: the conversion loop reads src[i] linearly, so a non-contiguous source
+    // (transpose/slice/expand view) was read in physical order and produced transposed
+    // /garbage values. Materialize a contiguous source first so element i of the row-major
+    // result corresponds to element i of the (row-major) source.
+    const Tensor src_c = is_contiguous() ? *this : this->contiguous();
+    const int64_t n = src_c.numel();
+
+    if (c10::isComplexType(dtype) || c10::isComplexType(src_c.dtype())) {
+        // A02: real <-> complex conversions, needed so that a real operand can be promoted to a
+        // complex result dtype (binary ops used to reinterpret a float buffer as complex:
+        // 2x out-of-bounds read). complex -> real keeps the real part (like torch .to()).
+        if (c10::isComplexType(dtype) && c10::isComplexType(src_c.dtype())) {
+            PT_DISPATCH_COMPLEX_TYPES(src_c.dtype(), "to_csrc", [&] {
+                using src_t = scalar_t;
+                PT_DISPATCH_COMPLEX_TYPES(dtype, "to_cdst", [&] {
+                    using dst_t = scalar_t;
+                    const src_t* src = src_c.data_ptr<src_t>();
+                    dst_t* dst = result.mutable_data_ptr<dst_t>();
+                    for (int64_t i = 0; i < n; ++i) dst[i] = dst_t(src[i]);
+                });
+            });
+        } else if (c10::isComplexType(dtype)) {
+            PT_DISPATCH_ALL_TYPES(src_c.dtype(), "to_rsrc", [&] {
+                using src_t = scalar_t;
+                PT_DISPATCH_COMPLEX_TYPES(dtype, "to_cdst", [&] {
+                    using dst_t = scalar_t;
+                    using real_t = decltype(dst_t().re);
+                    const src_t* src = src_c.data_ptr<src_t>();
+                    dst_t* dst = result.mutable_data_ptr<dst_t>();
+                    for (int64_t i = 0; i < n; ++i)
+                        dst[i] = dst_t(static_cast<real_t>(src[i]), real_t(0));
+                });
+            });
+        } else {
+            PT_DISPATCH_COMPLEX_TYPES(src_c.dtype(), "to_csrc", [&] {
+                using src_t = scalar_t;
+                PT_DISPATCH_ALL_TYPES(dtype, "to_rdst", [&] {
+                    using dst_t = scalar_t;
+                    const src_t* src = src_c.data_ptr<src_t>();
+                    dst_t* dst = result.mutable_data_ptr<dst_t>();
+                    for (int64_t i = 0; i < n; ++i) dst[i] = static_cast<dst_t>(src[i].re);
+                });
+            });
+        }
+    } else {
     // Copy with type conversion
-    PT_DISPATCH_ALL_TYPES(this->dtype(), "to_src", [&] {
+    PT_DISPATCH_ALL_TYPES(src_c.dtype(), "to_src", [&] {
         using src_t = scalar_t;
         PT_DISPATCH_ALL_TYPES(dtype, "to_dst", [&] {
             using dst_t = scalar_t;
-            const src_t* src = data_ptr<src_t>();
+            const src_t* src = src_c.data_ptr<src_t>();
             dst_t* dst = result.mutable_data_ptr<dst_t>();
-            int64_t n = numel();
             for (int64_t i = 0; i < n; ++i) {
                 dst[i] = static_cast<dst_t>(src[i]);
             }
         });
     });
+    }
 
     if (requires_grad()) {
         result.set_requires_grad(true);
@@ -1626,8 +1781,11 @@ inline void Tensor::print(std::ostream& os) const {
 
     // Print data (limited)
     if (numel() <= 20) {
+        // A02: print in logical order; a linear read of a view printed physical order and, for
+        // a zero-stride expanded tensor, read past its storage.
+        const Tensor printable = is_contiguous() ? *this : contiguous();
         PT_DISPATCH_ALL_TYPES(dtype(), "print", [&] {
-            const scalar_t* data = data_ptr<scalar_t>();
+            const scalar_t* data = printable.data_ptr<scalar_t>();
             os << "[";
             for (int64_t i = 0; i < numel(); ++i) {
                 if (i > 0) os << ", ";
@@ -1758,9 +1916,21 @@ inline Tensor gelu(const Tensor& input) {
         return at::cuda_ops::gelu(input);
     }
 #endif
-    // CPU GELU approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-    // Simplified to just use sigmoid for now
-    return at::native::mul(input, at::native::sigmoid(input));  // Approximate
+    // A02 fix: the CPU path returned x * sigmoid(x) — that is SiLU, not GELU
+    // (gelu(1) came out 0.731 instead of 0.8413, ~13% error). Exact GELU, PyTorch's default
+    // (approximate='none'): 0.5 * x * (1 + erf(x / sqrt(2))).
+    Tensor x = input.is_contiguous() ? input : input.contiguous();
+    Tensor out = at::empty_like(x);
+    PT_DISPATCH_FLOATING_TYPES(x.dtype(), "gelu", [&] {
+        const scalar_t* in = x.data_ptr<scalar_t>();
+        scalar_t* o = out.mutable_data_ptr<scalar_t>();
+        const int64_t n = x.numel();
+        const scalar_t inv_sqrt2 = static_cast<scalar_t>(0.70710678118654752440);
+        for (int64_t i = 0; i < n; ++i)
+            o[i] = static_cast<scalar_t>(0.5) * in[i] *
+                   (static_cast<scalar_t>(1) + std::erf(in[i] * inv_sqrt2));
+    });
+    return out;
 }
 
 inline Tensor matmul(const Tensor& a, const Tensor& b) {

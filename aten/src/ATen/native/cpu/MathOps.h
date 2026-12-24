@@ -86,6 +86,41 @@ inline int64_t broadcast_index(
     return tensor_idx;
 }
 
+// ---------------------------------------------------------------------------------------
+// A02 helpers: operand dtype handling (PyTorch 2.6 semantics, see logs/A02/torch26_reference.log)
+// Binary kernels read both operands through ONE scalar_t pointer. Before these helpers an
+// operand of a different dtype was reinterpreted (narrower buffer -> heap out-of-bounds read,
+// same-size buffer -> garbage values). Every general path now casts operands first.
+// ---------------------------------------------------------------------------------------
+
+// `t` in dtype `dt`: a no-op when it already matches; otherwise a stride-correct converted
+// (contiguous) copy. Callers that read the result through broadcast_index() stay correct.
+inline Tensor cast_to(const Tensor& t, c10::ScalarType dt) {
+    return t.dtype() == dt ? t : t.to(dt);
+}
+
+// Tensor (op) Scalar: PyTorch's "wrapped number" rule — an integral/bool tensor combined with a
+// floating-point Scalar computes (and returns) the default float dtype; otherwise the
+// tensor's own dtype is kept (e.g. Long * 2 -> Long, Long * 0.5 -> Float).
+inline c10::ScalarType scalar_op_dtype(const Tensor& t, const Scalar& s) {
+    if (c10::isIntegralType(t.dtype(), /*include_bool=*/true) && s.isFloatingPoint())
+        return c10::ScalarType::Float;
+    return t.dtype();
+}
+
+// In-place op finishing step: `result` was computed out-of-place with broadcasting and type
+// promotion; write it back into `self` if the shapes agree and the result type may be cast to
+// self's dtype (PyTorch: "result type Float can't be cast to the desired output type Long").
+inline Tensor& assign_inplace_result(Tensor& self, const Tensor& result, const char* op) {
+    PT_CHECK_MSG(result.sizes() == self.sizes(),
+        op, ": output with shape of self doesn't match the broadcast shape of the operands");
+    PT_CHECK_MSG(c10::canCast(result.dtype(), self.dtype()),
+        op, ": result type ", c10::toString(result.dtype()),
+        " can't be cast to the desired output type ", c10::toString(self.dtype()));
+    self.copy_(cast_to(result, self.dtype()));
+    return self;
+}
+
 } // namespace detail
 
 // ============================================================================
@@ -342,7 +377,7 @@ inline Tensor& zero_(Tensor& self) {
         // For large tensors, parallelize via typed zero-fill
         int64_t n = self.numel();
         {
-            std::memset(self.data_ptr(), 0, self.nbytes());
+            if (n > 0) std::memset(self.data_ptr(), 0, self.nbytes());   // A02: empty -> null data
         }
     } else {
         PT_DISPATCH_ALL_TYPES(self.dtype(), "zero_", [&] {
@@ -409,6 +444,13 @@ inline Tensor& fill_(Tensor& self, Scalar value) {
 
 // clamp(self, min_val, max_val) — element-wise clamp
 inline Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
+    // A02: an integral tensor clamped with a floating-point bound computes in Float
+    // (PyTorch: Long.clamp(0.5, 2.5) -> Float [1, 2, 2.5]); previously the bounds were
+    // truncated to integers and the result stayed integral.
+    if (c10::isIntegralType(self.dtype(), true) &&
+        (min_val.isFloatingPoint() || max_val.isFloatingPoint())) {
+        return clamp(self.to(c10::ScalarType::Float), min_val, max_val);
+    }
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
     PT_DISPATCH_ALL_TYPES(input.dtype(), "clamp", [&] {
@@ -427,6 +469,10 @@ inline Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
 
 // clamp with optional min/max
 inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::optional<Scalar> max_opt) {
+    if (c10::isIntegralType(self.dtype(), true) &&
+        ((min_opt && min_opt->isFloatingPoint()) || (max_opt && max_opt->isFloatingPoint()))) {
+        return clamp(self.to(c10::ScalarType::Float), min_opt, max_opt);   // A02: see above
+    }
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
     PT_DISPATCH_ALL_TYPES(input.dtype(), "clamp_opt", [&] {
@@ -435,10 +481,15 @@ inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::opti
         int64_t n = input.numel();
         bool has_min = min_opt.has_value();
         bool has_max = max_opt.has_value();
-        scalar_t lo = has_min ? min_opt->to<scalar_t>() : std::numeric_limits<scalar_t>::lowest();
-        scalar_t hi = has_max ? max_opt->to<scalar_t>() : std::numeric_limits<scalar_t>::max();
+        scalar_t lo = has_min ? min_opt->to<scalar_t>() : scalar_t(0);
+        scalar_t hi = has_max ? max_opt->to<scalar_t>() : scalar_t(0);
+        // A02: apply only the bounds that were given (an absent bound used to be a finite
+        // numeric_limits value, which clipped +/-inf for floating tensors).
         for (int64_t i = 0; i < n; ++i) {
-            out[i] = std::min(std::max(in[i], lo), hi);
+            scalar_t v = in[i];
+            if (has_min) v = std::max(v, lo);
+            if (has_max) v = std::min(v, hi);
+            out[i] = v;
         }
     });
     return result;
@@ -446,6 +497,12 @@ inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::opti
 
 // In-place clamp
 inline Tensor& clamp_(Tensor& self, Scalar min_val, Scalar max_val) {
+    // A02: an in-place op cannot change self's dtype; for an integral self a floating bound
+    // was silently truncated. PyTorch refuses (result type Float can't be cast to Long).
+    PT_CHECK_MSG(!(c10::isIntegralType(self.dtype(), true) &&
+                   (min_val.isFloatingPoint() || max_val.isFloatingPoint())),
+        "clamp_: result type Float can't be cast to the desired output type ",
+        c10::toString(self.dtype()));
     if (!self.is_contiguous()) {
         Tensor tmp = clamp(self, min_val, max_val);
         self.copy_(tmp);
@@ -464,11 +521,14 @@ inline Tensor& clamp_(Tensor& self, Scalar min_val, Scalar max_val) {
 }
 
 inline Tensor clamp_min(const Tensor& self, Scalar min_val) {
-    return clamp(self, min_val, Scalar(std::numeric_limits<double>::max()));
+    // A02 fix: the old sentinel upper bound Scalar(DBL_MAX) went through
+    // static_cast<scalar_t>(DBL_MAX) — undefined for integral types; on x86-64 it produces
+    // INT64_MIN, so Long.clamp_min(0) returned INT64_MIN everywhere. Use a one-sided clamp.
+    return clamp(self, std::optional<Scalar>(min_val), std::optional<Scalar>());
 }
 
 inline Tensor clamp_max(const Tensor& self, Scalar max_val) {
-    return clamp(self, Scalar(std::numeric_limits<double>::lowest()), max_val);
+    return clamp(self, std::optional<Scalar>(), std::optional<Scalar>(max_val));
 }
 
 // ============================================================================
@@ -599,11 +659,20 @@ inline Tensor add(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
     // General path with broadcasting and type promotion
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());
     c10::ScalarType result_dtype = c10::promoteTypes(self.dtype(), other.dtype());
+    // A02: a fractional alpha cannot be represented for an integral result (PyTorch rejects
+    // it); previously alpha.to<int>() silently truncated it (e.g. 0.5 -> 0).
+    PT_CHECK_MSG(!(c10::isIntegralType(result_dtype, true) && alpha.isFloatingPoint() &&
+                   alpha.toDouble() != std::trunc(alpha.toDouble())),
+        "add: for integral input tensors, alpha must be an integer, got ", alpha.toDouble());
     Tensor result = empty(result_shape, TensorOptions().dtype(result_dtype).device(self.device()));
+    // A02: read both operands in the result dtype (previously the narrower one was read
+    // through the wider pointer: heap out-of-bounds read + garbage).
+    const Tensor self_p = detail::cast_to(self, result_dtype);
+    const Tensor other_p = detail::cast_to(other, result_dtype);
 
     if (c10::isComplexType(result_dtype)) {
-        Tensor a_c = self.contiguous();
-        Tensor b_c = other.contiguous();
+        Tensor a_c = self_p.contiguous();
+        Tensor b_c = other_p.contiguous();
         double alpha_d = alpha.toDouble();
         PT_DISPATCH_COMPLEX_TYPES(result_dtype, "add_complex", [&] {
             // c10::complex has a complex(double) ctor.
@@ -630,18 +699,18 @@ inline Tensor add(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t n = result.numel();
 
-        if (self.sizes() == other.sizes() && self.is_contiguous() && other.is_contiguous()) {
-            const scalar_t* a = self.data_ptr<scalar_t>();
-            const scalar_t* b = other.data_ptr<scalar_t>();
+        if (self_p.sizes() == other_p.sizes() && self_p.is_contiguous() && other_p.is_contiguous()) {
+            const scalar_t* a = self_p.data_ptr<scalar_t>();
+            const scalar_t* b = other_p.data_ptr<scalar_t>();
 
             for (int64_t i = 0; i < n; ++i) out[i] = a[i] + alpha_val * b[i];
         } else {
-            const scalar_t* a = self.data_ptr<scalar_t>();
-            const scalar_t* b = other.data_ptr<scalar_t>();
+            const scalar_t* a = self_p.data_ptr<scalar_t>();
+            const scalar_t* b = other_p.data_ptr<scalar_t>();
 
             for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self.sizes(), self.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other.sizes(), other.strides());
+                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
+                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
                 out[i] = a[idx_a] + alpha_val * b[idx_b];
             }
         }
@@ -692,10 +761,13 @@ inline Tensor mul(const Tensor& self, const Tensor& other) {
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());
     c10::ScalarType result_dtype = c10::promoteTypes(self.dtype(), other.dtype());
     Tensor result = empty(result_shape, TensorOptions().dtype(result_dtype).device(self.device()));
+    // A02: read both operands in the result dtype (see add()).
+    const Tensor self_p = detail::cast_to(self, result_dtype);
+    const Tensor other_p = detail::cast_to(other, result_dtype);
 
     if (c10::isComplexType(result_dtype)) {
-        Tensor a_c = self.contiguous();
-        Tensor b_c = other.contiguous();
+        Tensor a_c = self_p.contiguous();
+        Tensor b_c = other_p.contiguous();
         PT_DISPATCH_COMPLEX_TYPES(result_dtype, "mul_complex", [&] {
             const scalar_t* ap = a_c.data_ptr<scalar_t>();
             const scalar_t* bp = b_c.data_ptr<scalar_t>();
@@ -718,18 +790,18 @@ inline Tensor mul(const Tensor& self, const Tensor& other) {
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t n = result.numel();
 
-        if (self.sizes() == other.sizes() && self.is_contiguous() && other.is_contiguous()) {
-            const scalar_t* a = self.data_ptr<scalar_t>();
-            const scalar_t* b = other.data_ptr<scalar_t>();
-    
+        if (self_p.sizes() == other_p.sizes() && self_p.is_contiguous() && other_p.is_contiguous()) {
+            const scalar_t* a = self_p.data_ptr<scalar_t>();
+            const scalar_t* b = other_p.data_ptr<scalar_t>();
+
             for (int64_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
         } else {
-            const scalar_t* a = self.data_ptr<scalar_t>();
-            const scalar_t* b = other.data_ptr<scalar_t>();
-    
+            const scalar_t* a = self_p.data_ptr<scalar_t>();
+            const scalar_t* b = other_p.data_ptr<scalar_t>();
+
             for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self.sizes(), self.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other.sizes(), other.strides());
+                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
+                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
                 out[i] = a[idx_a] * b[idx_b];
             }
         }
@@ -764,10 +836,14 @@ inline Tensor div(const Tensor& self, const Tensor& other) {
     }
 
     Tensor result = empty(result_shape, TensorOptions().dtype(result_dtype).device(self.device()));
+    // A02: true division of integral inputs used to read the int32/int64 buffers as float
+    // (garbage; Long buffers were half-read). Convert operands to the result dtype first.
+    const Tensor self_p = detail::cast_to(self, result_dtype);
+    const Tensor other_p = detail::cast_to(other, result_dtype);
 
     if (c10::isComplexType(result_dtype)) {
-        Tensor a_c = self.contiguous();
-        Tensor b_c = other.contiguous();
+        Tensor a_c = self_p.contiguous();
+        Tensor b_c = other_p.contiguous();
         PT_DISPATCH_COMPLEX_TYPES(result_dtype, "div_complex", [&] {
             const scalar_t* ap = a_c.data_ptr<scalar_t>();
             const scalar_t* bp = b_c.data_ptr<scalar_t>();
@@ -790,18 +866,18 @@ inline Tensor div(const Tensor& self, const Tensor& other) {
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t n = result.numel();
 
-        if (self.sizes() == other.sizes() && self.is_contiguous() && other.is_contiguous()) {
-            const scalar_t* a = self.data_ptr<scalar_t>();
-            const scalar_t* b = other.data_ptr<scalar_t>();
-    
+        if (self_p.sizes() == other_p.sizes() && self_p.is_contiguous() && other_p.is_contiguous()) {
+            const scalar_t* a = self_p.data_ptr<scalar_t>();
+            const scalar_t* b = other_p.data_ptr<scalar_t>();
+
             for (int64_t i = 0; i < n; ++i) out[i] = a[i] / b[i];
         } else {
-            const scalar_t* a = self.data_ptr<scalar_t>();
-            const scalar_t* b = other.data_ptr<scalar_t>();
-    
+            const scalar_t* a = self_p.data_ptr<scalar_t>();
+            const scalar_t* b = other_p.data_ptr<scalar_t>();
+
             for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self.sizes(), self.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other.sizes(), other.strides());
+                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
+                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
                 out[i] = a[idx_a] / b[idx_b];
             }
         }
@@ -827,6 +903,13 @@ inline Tensor add(const Tensor& self, Scalar other, Scalar alpha = 1) {
         return result;
     }
 
+    // A02: an integral tensor plus a floating-point scalar computes in Float (PyTorch:
+    // Long + 2.5 -> Float [3.5, ...]); previously 2.5 was truncated to 2 and the result stayed Long.
+    if (detail::scalar_op_dtype(self, other) != self.dtype() ||
+        detail::scalar_op_dtype(self, alpha) != self.dtype()) {
+        return add(self.to(c10::ScalarType::Float), other, alpha);
+    }
+
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
     double val = other.toDouble() * alpha.toDouble();
@@ -847,7 +930,11 @@ inline Tensor add(const Tensor& self, Scalar other, Scalar alpha = 1) {
     PT_DISPATCH_ALL_TYPES(input.dtype(), "add_scalar", [&] {
         const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        scalar_t scalar_val = static_cast<scalar_t>(val);
+        // A02: integral scalars are combined in int64 (exact beyond 2^53; an out-of-range
+        // value wraps like PyTorch instead of an undefined double->uint8 conversion).
+        scalar_t scalar_val = (!other.isFloatingPoint() && !alpha.isFloatingPoint())
+            ? static_cast<scalar_t>(other.toLong() * alpha.toLong())
+            : static_cast<scalar_t>(val);
         int64_t n = input.numel();
 
         for (int64_t i = 0; i < n; ++i) out[i] = in[i] + scalar_val;
@@ -857,7 +944,11 @@ inline Tensor add(const Tensor& self, Scalar other, Scalar alpha = 1) {
 }
 
 inline Tensor sub(const Tensor& self, Scalar other, Scalar alpha = 1) {
-    return add(self, Scalar(-other.toDouble()), alpha);
+    // A02: negate within the scalar's own category; negating through double made an integer
+    // scalar floating, which (with the wrapped-number rule) would turn Long - 1 into Float.
+    Scalar neg = other.isFloatingPoint() ? Scalar(-other.toDouble())
+                                         : Scalar(static_cast<int64_t>(-other.toLong()));
+    return add(self, neg, alpha);
 }
 
 inline Tensor mul(const Tensor& self, Scalar other) {
@@ -874,6 +965,11 @@ inline Tensor mul(const Tensor& self, Scalar other) {
             (tuda::VecF::load(in+i) * vval).store(out+i);
         for (; i < n; ++i) out[i] = in[i] * fval;
         return result;
+    }
+
+    // A02: Long * 0.5 -> Float (PyTorch); previously 0.5 was truncated to 0 -> all zeros.
+    if (detail::scalar_op_dtype(self, other) != self.dtype()) {
+        return mul(self.to(c10::ScalarType::Float), other);
     }
 
     Tensor input = self.is_contiguous() ? self : self.contiguous();
@@ -905,6 +1001,11 @@ inline Tensor mul(const Tensor& self, Scalar other) {
 }
 
 inline Tensor div(const Tensor& self, Scalar other) {
+    // A02: true division of an integral tensor returns Float (PyTorch: Long / 2 -> [0.5, 1, 1.5]).
+    // Previously 1/2 = 0.5 was truncated to an integer multiplier 0, so x_int / 2 gave zeros.
+    if (c10::isIntegralType(self.dtype(), true)) {
+        return mul(self.to(c10::ScalarType::Float), Scalar(1.0 / other.toDouble()));
+    }
     return mul(self, Scalar(1.0 / other.toDouble()));
 }
 
@@ -928,15 +1029,22 @@ inline Tensor pow(const Tensor& self, Scalar exponent) {
 
 inline Tensor pow(const Tensor& self, const Tensor& exponent) {
     auto result_shape = detail::broadcast_shapes(self.sizes(), exponent.sizes());
-    Tensor result = empty(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
+    // A02: PyTorch promotes base/exponent to a common dtype. The exponent used to be read
+    // through the base's scalar_t (OOB for a narrower exponent dtype), and the same-shape
+    // branch read both buffers linearly, ignoring strides (wrong values for transposed/sliced
+    // views, OOB for zero-stride expanded tensors).
+    c10::ScalarType result_dtype = c10::promoteTypes(self.dtype(), exponent.dtype());
+    const Tensor self_p = detail::cast_to(self, result_dtype);
+    const Tensor exp_p = detail::cast_to(exponent, result_dtype);
+    Tensor result = empty(result_shape, TensorOptions().dtype(result_dtype).device(self.device()));
 
-    PT_DISPATCH_FLOATING_TYPES(self.dtype(), "pow_tensor", [&] {
+    PT_DISPATCH_FLOATING_TYPES(result_dtype, "pow_tensor", [&] {
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        const scalar_t* base = self.data_ptr<scalar_t>();
-        const scalar_t* exp = exponent.data_ptr<scalar_t>();
+        const scalar_t* base = self_p.data_ptr<scalar_t>();
+        const scalar_t* exp = exp_p.data_ptr<scalar_t>();
         int64_t n = result.numel();
 
-        if (self.sizes() == exponent.sizes()) {
+        if (self_p.sizes() == exp_p.sizes() && self_p.is_contiguous() && exp_p.is_contiguous()) {
             for (int64_t i = 0; i < n; ++i) {
                 out[i] = static_cast<scalar_t>(std::pow(
                     static_cast<double>(base[i]),
@@ -945,8 +1053,8 @@ inline Tensor pow(const Tensor& self, const Tensor& exponent) {
             }
         } else {
             for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self.sizes(), self.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), exponent.sizes(), exponent.strides());
+                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
+                int64_t idx_b = detail::broadcast_index(i, result.sizes(), exp_p.sizes(), exp_p.strides());
                 out[i] = static_cast<scalar_t>(std::pow(
                     static_cast<double>(base[idx_a]),
                     static_cast<double>(exp[idx_b])
@@ -959,8 +1067,22 @@ inline Tensor pow(const Tensor& self, const Tensor& exponent) {
 }
 
 // In-place operations
+//
+// A02: an in-place binary op with a broadcast `other` or a different dtype is computed
+// out-of-place (the out-of-place op promotes and broadcasts) and written back only when the
+// result has self's shape and may be cast to self's dtype — PyTorch semantics
+// (x.add_(bias[N]) works; Long.add_(Float) is refused). Previously:
+//   * the trusted fast path ran axpy over self.numel() elements of `other` WITHOUT a shape
+//     check (x[4,4].add_(b[4]) read 12 floats past b: heap out-of-bounds read);
+//   * the Float fast path did not check other's dtype (a Double buffer was read as float);
+//   * the generic path read `other` through self's scalar_t (narrower other -> OOB read).
+// The same-shape same-dtype fast paths are unchanged.
 inline Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
-    // FAST PATH: trusted tensors skip all checks
+    if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
+        return detail::assign_inplace_result(self, add(self, other, alpha), "add_");
+    }
+
+    // FAST PATH: trusted tensors (float32/contiguous/CPU); shape & dtype checked above.
     if (self.is_trusted() && other.is_trusted()) {
         hot::axpy_inplace(self.mutable_data_ptr<float>(),
                           static_cast<float>(alpha.toDouble()),
@@ -968,7 +1090,9 @@ inline Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
         return self;
     }
 
-    PT_CHECK_MSG(self.sizes() == other.sizes(), "In-place operation requires same shapes");
+    PT_CHECK_MSG(!(c10::isIntegralType(self.dtype(), true) && alpha.isFloatingPoint() &&
+                   alpha.toDouble() != std::trunc(alpha.toDouble())),
+        "add_: for integral input tensors, alpha must be an integer, got ", alpha.toDouble());
 
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous() && other.is_contiguous()) {
         float* data = self.mutable_data_ptr<float>();
@@ -1011,14 +1135,17 @@ inline Tensor& sub_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
 }
 
 inline Tensor& mul_(Tensor& self, const Tensor& other) {
-    // FAST PATH: trusted tensors skip all checks
+    // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
+    if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
+        return detail::assign_inplace_result(self, mul(self, other), "mul_");
+    }
+
+    // FAST PATH: trusted tensors (float32/contiguous/CPU); shape & dtype checked above.
     if (self.is_trusted() && other.is_trusted()) {
         hot::mul_loop(self.data_ptr<float>(), other.data_ptr<float>(),
                       self.mutable_data_ptr<float>(), self.numel());
         return self;
     }
-
-    PT_CHECK_MSG(self.sizes() == other.sizes(), "In-place operation requires same shapes");
 
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous() && other.is_contiguous()) {
         float* data = self.mutable_data_ptr<float>();
@@ -1049,7 +1176,14 @@ inline Tensor& mul_(Tensor& self, const Tensor& other) {
 }
 
 inline Tensor& div_(Tensor& self, const Tensor& other) {
-    PT_CHECK_MSG(self.sizes() == other.sizes(), "In-place operation requires same shapes");
+    // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
+    if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
+        return detail::assign_inplace_result(self, div(self, other), "div_");
+    }
+    // True division of an integral self yields Float, which cannot be stored in place.
+    PT_CHECK_MSG(!c10::isIntegralType(self.dtype(), true),
+        "div_: result type Float can't be cast to the desired output type ",
+        c10::toString(self.dtype()));
 
     // Generic path: ensure contiguous for sequential data[i] access
     Tensor self_c = self.is_contiguous() ? self : self.contiguous();
@@ -1084,6 +1218,12 @@ inline Tensor& add_(Tensor& self, Scalar other, Scalar alpha = 1) {
         return self;
     }
 
+    // A02: in-place keeps self's dtype; Long += 2.5 used to add a silently truncated 2.
+    PT_CHECK_MSG(detail::scalar_op_dtype(self, other) == self.dtype() &&
+                 detail::scalar_op_dtype(self, alpha) == self.dtype(),
+        "add_: result type Float can't be cast to the desired output type ",
+        c10::toString(self.dtype()));
+
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
         float* data = self.mutable_data_ptr<float>();
         float val = static_cast<float>(other.toDouble() * alpha.toDouble());
@@ -1096,9 +1236,20 @@ inline Tensor& add_(Tensor& self, Scalar other, Scalar alpha = 1) {
         return self;
     }
 
+    // A02: a non-contiguous self was updated linearly (data[i] over numel) — wrong elements
+    // for transposed/sliced views and past the storage for expanded ones. Update a contiguous
+    // copy and write it back through the strides.
+    if (!self.is_contiguous()) {
+        Tensor tmp = add(self, other, alpha);
+        self.copy_(tmp);
+        return self;
+    }
+
     PT_DISPATCH_ALL_TYPES(self.dtype(), "add_scalar_", [&] {
         scalar_t* data = self.mutable_data_ptr<scalar_t>();
-        scalar_t val = static_cast<scalar_t>(other.toDouble() * alpha.toDouble());
+        scalar_t val = (!other.isFloatingPoint() && !alpha.isFloatingPoint())
+            ? static_cast<scalar_t>(other.toLong() * alpha.toLong())
+            : static_cast<scalar_t>(other.toDouble() * alpha.toDouble());
         int64_t n = self.numel();
 
         for (int64_t i = 0; i < n; ++i) data[i] += val;
@@ -1108,7 +1259,10 @@ inline Tensor& add_(Tensor& self, Scalar other, Scalar alpha = 1) {
 }
 
 inline Tensor& sub_(Tensor& self, Scalar other, Scalar alpha = 1) {
-    return add_(self, Scalar(-other.toDouble()), alpha);
+    // A02: negate within the scalar's category (see sub()).
+    Scalar neg = other.isFloatingPoint() ? Scalar(-other.toDouble())
+                                         : Scalar(static_cast<int64_t>(-other.toLong()));
+    return add_(self, neg, alpha);
 }
 
 inline Tensor& mul_(Tensor& self, Scalar other) {
@@ -1119,6 +1273,11 @@ inline Tensor& mul_(Tensor& self, Scalar other) {
         return self;
     }
 
+    // A02: in-place keeps self's dtype; Long *= 0.5 used to multiply by a truncated 0.
+    PT_CHECK_MSG(detail::scalar_op_dtype(self, other) == self.dtype(),
+        "mul_: result type Float can't be cast to the desired output type ",
+        c10::toString(self.dtype()));
+
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
         float* data = self.mutable_data_ptr<float>();
         float val = static_cast<float>(other.toDouble());
@@ -1128,6 +1287,13 @@ inline Tensor& mul_(Tensor& self, Scalar other) {
         for (; i + W <= n; i += W)
             (tuda::VecF::load(data+i) * vval).store(data+i);
         for (; i < n; ++i) data[i] *= val;
+        return self;
+    }
+
+    // A02: non-contiguous self was updated linearly (see add_(Scalar)).
+    if (!self.is_contiguous()) {
+        Tensor tmp = mul(self, other);
+        self.copy_(tmp);
         return self;
     }
 
@@ -1143,6 +1309,11 @@ inline Tensor& mul_(Tensor& self, Scalar other) {
 }
 
 inline Tensor& div_(Tensor& self, Scalar other) {
+    // A02: true division of an integral tensor yields Float, which cannot be stored in place
+    // (previously Long /= 2 multiplied by a truncated 0 and zeroed the tensor).
+    PT_CHECK_MSG(!c10::isIntegralType(self.dtype(), true),
+        "div_: result type Float can't be cast to the desired output type ",
+        c10::toString(self.dtype()));
     return mul_(self, Scalar(1.0 / other.toDouble()));
 }
 
@@ -1150,10 +1321,39 @@ inline Tensor& div_(Tensor& self, Scalar other) {
 // Fused operations (for optimizer efficiency)
 // ============================================================================
 
+namespace detail {
+// A02: shared operand preparation for addcmul_/addcdiv_. The generic kernels read tensor1 /
+// tensor2 linearly through self's scalar_t and wrote self linearly: a non-contiguous operand
+// gave wrong values (OOB for a zero-stride expanded one), an operand of a narrower dtype was
+// read past its buffer, and a non-contiguous self was updated in the wrong order. Operands
+// are cast to self's dtype (after PyTorch's castability rule) and made contiguous.
+inline void prepare_pointwise_operands(const char* op, const Tensor& self,
+                                       const Tensor& tensor1, const Tensor& tensor2,
+                                       Tensor& t1c, Tensor& t2c) {
+    const c10::ScalarType rt = c10::promoteTypes(self.dtype(),
+                                                 c10::promoteTypes(tensor1.dtype(), tensor2.dtype()));
+    PT_CHECK_MSG(c10::canCast(rt, self.dtype()),
+        op, ": result type ", c10::toString(rt), " can't be cast to the desired output type ",
+        c10::toString(self.dtype()));
+    t1c = cast_to(tensor1, self.dtype());
+    t2c = cast_to(tensor2, self.dtype());
+    if (!t1c.is_contiguous()) t1c = t1c.contiguous();
+    if (!t2c.is_contiguous()) t2c = t2c.contiguous();
+}
+} // namespace detail
+
 // addcmul_: self += value * tensor1 * tensor2
-inline Tensor& addcmul_(Tensor& self, const Tensor& tensor1, const Tensor& tensor2, Scalar value) {
-    PT_CHECK_MSG(self.sizes() == tensor1.sizes() && self.sizes() == tensor2.sizes(),
+inline Tensor& addcmul_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) {
+    PT_CHECK_MSG(self.sizes() == tensor1_in.sizes() && self.sizes() == tensor2_in.sizes(),
                  "addcmul_ requires all tensors to have the same shape");
+    Tensor tensor1, tensor2;
+    detail::prepare_pointwise_operands("addcmul_", self, tensor1_in, tensor2_in, tensor1, tensor2);
+    if (!self.is_contiguous()) {
+        Tensor tmp = self.contiguous();
+        addcmul_(tmp, tensor1, tensor2, value);
+        self.copy_(tmp);
+        return self;
+    }
 
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous() &&
         tensor1.is_contiguous() && tensor2.is_contiguous()) {
@@ -1186,14 +1386,25 @@ inline Tensor& addcmul_(Tensor& self, const Tensor& tensor1, const Tensor& tenso
 
 // addcmul: self + value * tensor1 * tensor2 (non-inplace)
 inline Tensor addcmul(const Tensor& self, const Tensor& tensor1, const Tensor& tensor2, Scalar value = 1) {
-    Tensor result = self.clone();
+    // A02: the out-of-place result has the promoted dtype (PyTorch: f32 + f64*f64 -> f64).
+    const c10::ScalarType rt = c10::promoteTypes(self.dtype(),
+                                                 c10::promoteTypes(tensor1.dtype(), tensor2.dtype()));
+    Tensor result = (self.dtype() == rt) ? self.clone() : self.to(rt);
     return addcmul_(result, tensor1, tensor2, value);
 }
 
 // addcdiv_: self += value * tensor1 / tensor2 (inplace)
-inline Tensor& addcdiv_(Tensor& self, const Tensor& tensor1, const Tensor& tensor2, Scalar value) {
-    PT_CHECK_MSG(self.sizes() == tensor1.sizes() && self.sizes() == tensor2.sizes(),
+inline Tensor& addcdiv_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) {
+    PT_CHECK_MSG(self.sizes() == tensor1_in.sizes() && self.sizes() == tensor2_in.sizes(),
                  "addcdiv_ requires all tensors to have the same shape");
+    Tensor tensor1, tensor2;
+    detail::prepare_pointwise_operands("addcdiv_", self, tensor1_in, tensor2_in, tensor1, tensor2);
+    if (!self.is_contiguous()) {
+        Tensor tmp = self.contiguous();
+        addcdiv_(tmp, tensor1, tensor2, value);
+        self.copy_(tmp);
+        return self;
+    }
 
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous() &&
         tensor1.is_contiguous() && tensor2.is_contiguous()) {
@@ -1226,61 +1437,67 @@ inline Tensor& addcdiv_(Tensor& self, const Tensor& tensor1, const Tensor& tenso
 
 // addcdiv: self + value * tensor1 / tensor2 (non-inplace)
 inline Tensor addcdiv(const Tensor& self, const Tensor& tensor1, const Tensor& tensor2, Scalar value = 1) {
-    Tensor result = self.clone();
+    // A02: the out-of-place result has the promoted dtype (PyTorch: f32 + f64/f64 -> f64).
+    const c10::ScalarType rt = c10::promoteTypes(self.dtype(),
+                                                 c10::promoteTypes(tensor1.dtype(), tensor2.dtype()));
+    Tensor result = (self.dtype() == rt) ? self.clone() : self.to(rt);
     return addcdiv_(result, tensor1, tensor2, value);
 }
 
-// Element-wise maximum
-inline Tensor maximum(const Tensor& self, const Tensor& other) {
-    PT_CHECK_MSG(self.sizes() == other.sizes(), "maximum requires same shapes");
-    Tensor result = empty_like(self);
-
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "maximum", [&] {
-        const scalar_t* a = self.data_ptr<scalar_t>();
-        const scalar_t* b = other.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        int64_t n = self.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            out[i] = a[i] > b[i] ? a[i] : b[i];
-        }
-    });
-
-    return result;
+// Element-wise maximum / minimum.
+// A02: PyTorch broadcasts and promotes. Previously a same-shape check was the only guard and
+// both buffers were read linearly through self's scalar_t: wrong values for transposed/sliced
+// views, out-of-bounds reads for zero-stride expanded tensors or a narrower-dtype `other`.
+// (NaN handling is unchanged: `a > b ? a : b`, i.e. not NaN-propagating like PyTorch.)
+#define A02_DEFINE_MINMAX(name, op)                                                            \
+inline Tensor name(const Tensor& self, const Tensor& other) {                                   \
+    auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
+    c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                         \
+    const Tensor a_t = detail::cast_to(self, rt);                                                \
+    const Tensor b_t = detail::cast_to(other, rt);                                               \
+    Tensor result = empty(result_shape, TensorOptions().dtype(rt).device(self.device()));       \
+    PT_DISPATCH_ALL_TYPES(rt, #name, [&] {                                                       \
+        const scalar_t* a = a_t.data_ptr<scalar_t>();                                            \
+        const scalar_t* b = b_t.data_ptr<scalar_t>();                                            \
+        scalar_t* out = result.mutable_data_ptr<scalar_t>();                                     \
+        int64_t n = result.numel();                                                              \
+        if (a_t.sizes() == b_t.sizes() && a_t.is_contiguous() && b_t.is_contiguous()) {         \
+            for (int64_t i = 0; i < n; ++i) out[i] = (a[i] op b[i]) ? a[i] : b[i];              \
+        } else {                                                                                 \
+            for (int64_t i = 0; i < n; ++i) {                                                    \
+                const scalar_t x = a[detail::broadcast_index(i, result.sizes(), a_t.sizes(), a_t.strides())]; \
+                const scalar_t y = b[detail::broadcast_index(i, result.sizes(), b_t.sizes(), b_t.strides())]; \
+                out[i] = (x op y) ? x : y;                                                       \
+            }                                                                                    \
+        }                                                                                        \
+    });                                                                                          \
+    return result;                                                                               \
 }
 
-// Element-wise minimum
-inline Tensor minimum(const Tensor& self, const Tensor& other) {
-    PT_CHECK_MSG(self.sizes() == other.sizes(), "minimum requires same shapes");
-    Tensor result = empty_like(self);
-
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "minimum", [&] {
-        const scalar_t* a = self.data_ptr<scalar_t>();
-        const scalar_t* b = other.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        int64_t n = self.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            out[i] = a[i] < b[i] ? a[i] : b[i];
-        }
-    });
-
-    return result;
-}
+A02_DEFINE_MINMAX(maximum, >)
+A02_DEFINE_MINMAX(minimum, <)
+#undef A02_DEFINE_MINMAX
 
 // ============================================================================
 // Comparison Operations
 // ============================================================================
 
+// A02: both operands are compared in their promoted dtype (PyTorch); `other` used to be read
+// through self's scalar_t (Int vs Float compared bit patterns; a narrower other was read past
+// its buffer). A floating Scalar against an integral tensor is compared in double
+// (PyTorch: Long.lt(2.5) -> [T, T, F]); it used to be truncated to 2.
 #define DEFINE_COMPARISON_OP(name, op) \
 inline Tensor name(const Tensor& self, const Tensor& other) { \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes()); \
     Tensor result = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Bool).device(self.device())); \
+    const c10::ScalarType ct = c10::promoteTypes(self.dtype(), other.dtype()); \
     \
     /* Ensure contiguous for sequential data[i] access */ \
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous(); \
-    Tensor other_c = other.is_contiguous() ? other : other.contiguous(); \
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), #name, [&] { \
+    Tensor self_c = detail::cast_to(self, ct); \
+    Tensor other_c = detail::cast_to(other, ct); \
+    if (!self_c.is_contiguous()) self_c = self_c.contiguous(); \
+    if (!other_c.is_contiguous()) other_c = other_c.contiguous(); \
+    PT_DISPATCH_ALL_TYPES(ct, #name, [&] { \
         bool* out = result.mutable_data_ptr<bool>(); \
         const scalar_t* a = self_c.data_ptr<scalar_t>(); \
         const scalar_t* b = other_c.data_ptr<scalar_t>(); \
@@ -1306,14 +1523,19 @@ inline Tensor name(const Tensor& self, Scalar other) { \
     \
     /* Ensure contiguous for sequential data[i] access */ \
     Tensor self_c = self.is_contiguous() ? self : self.contiguous(); \
+    const bool compare_in_double = c10::isIntegralType(self_c.dtype(), true) && other.isFloatingPoint(); \
     PT_DISPATCH_ALL_TYPES(self_c.dtype(), #name "_scalar", [&] { \
         bool* out = result.mutable_data_ptr<bool>(); \
         const scalar_t* a = self_c.data_ptr<scalar_t>(); \
-        scalar_t val = other.to<scalar_t>(); \
         int64_t n = self_c.numel(); \
-        \
-        for (int64_t i = 0; i < n; ++i) { \
-            out[i] = a[i] op val; \
+        if (compare_in_double) { \
+            const double dval = other.toDouble(); \
+            for (int64_t i = 0; i < n; ++i) out[i] = static_cast<double>(a[i]) op dval; \
+        } else { \
+            scalar_t val = other.to<scalar_t>(); \
+            for (int64_t i = 0; i < n; ++i) { \
+                out[i] = a[i] op val; \
+            } \
         } \
     }); \
     return result; \
@@ -1332,35 +1554,34 @@ DEFINE_COMPARISON_OP(ge, >=)
 // Modular Arithmetic Operations
 // ============================================================================
 
-inline Tensor fmod(const Tensor& self, const Tensor& other) {
-    Tensor a = self.contiguous();
-    Tensor b = other.contiguous();
-    Tensor result = empty(a.sizes(), TensorOptions().dtype(a.dtype()).device(a.device()));
-    PT_DISPATCH_FLOATING_TYPES(a.dtype(), "fmod", [&] {
-        const scalar_t* ap = a.data_ptr<scalar_t>();
-        const scalar_t* bp = b.data_ptr<scalar_t>();
-        scalar_t* rp = result.mutable_data_ptr<scalar_t>();
-        for (int64_t i = 0; i < a.numel(); ++i) {
-            rp[i] = std::fmod(ap[i], bp[i]);
-        }
-    });
-    return result;
+// A02: fmod / remainder broadcast and promote (PyTorch). Previously the result took self's
+// shape and `other` was read linearly for self.numel() elements through self's scalar_t:
+// fmod(x[4], y[1]) read 3 floats past y (heap out-of-bounds read); a different dtype was
+// reinterpreted.
+#define A02_DEFINE_MODULO(name, expr)                                                          \
+inline Tensor name(const Tensor& self, const Tensor& other) {                                   \
+    auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
+    c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                         \
+    const Tensor a_t = detail::cast_to(self, rt);                                                \
+    const Tensor b_t = detail::cast_to(other, rt);                                               \
+    Tensor result = empty(result_shape, TensorOptions().dtype(rt).device(self.device()));       \
+    PT_DISPATCH_FLOATING_TYPES(rt, #name, [&] {                                                  \
+        const scalar_t* ap = a_t.data_ptr<scalar_t>();                                           \
+        const scalar_t* bp = b_t.data_ptr<scalar_t>();                                           \
+        scalar_t* rp = result.mutable_data_ptr<scalar_t>();                                      \
+        int64_t n = result.numel();                                                              \
+        for (int64_t i = 0; i < n; ++i) {                                                        \
+            const scalar_t x = ap[detail::broadcast_index(i, result.sizes(), a_t.sizes(), a_t.strides())]; \
+            const scalar_t y = bp[detail::broadcast_index(i, result.sizes(), b_t.sizes(), b_t.strides())]; \
+            rp[i] = (expr);                                                                      \
+        }                                                                                        \
+    });                                                                                          \
+    return result;                                                                               \
 }
 
-inline Tensor remainder(const Tensor& self, const Tensor& other) {
-    Tensor a = self.contiguous();
-    Tensor b = other.contiguous();
-    Tensor result = empty(a.sizes(), TensorOptions().dtype(a.dtype()).device(a.device()));
-    PT_DISPATCH_FLOATING_TYPES(a.dtype(), "remainder", [&] {
-        const scalar_t* ap = a.data_ptr<scalar_t>();
-        const scalar_t* bp = b.data_ptr<scalar_t>();
-        scalar_t* rp = result.mutable_data_ptr<scalar_t>();
-        for (int64_t i = 0; i < a.numel(); ++i) {
-            rp[i] = ap[i] - std::floor(ap[i] / bp[i]) * bp[i];
-        }
-    });
-    return result;
-}
+A02_DEFINE_MODULO(fmod, std::fmod(x, y))
+A02_DEFINE_MODULO(remainder, x - std::floor(x / y) * y)
+#undef A02_DEFINE_MODULO
 
 } // namespace native
 } // namespace at

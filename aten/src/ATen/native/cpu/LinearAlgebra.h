@@ -31,8 +31,19 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
     }
 #endif
 
-    // FAST PATH: both trusted (float32, contiguous, CPU) — skip all checks
+    // FAST PATH: both trusted (float32, contiguous, CPU).
+    // A02 fix: trusted only promises dtype/contiguity/device — NOT shape. Since at::empty()
+    // marks every Float CPU tensor trusted, this is the *normal* mm path, so an unchecked
+    // shape mismatch (self.size(1) != other.size(0), or a non-2D operand) read past B's
+    // storage (OOB read) or produced silently wrong results. Validate shape here too; the
+    // checks are a handful of integer compares, negligible next to the GEMM.
     if (self.is_trusted() && other.is_trusted()) {
+        PT_CHECK_MSG(self.dim() == 2 && other.dim() == 2,
+            "mm requires 2D tensors, got ", self.dim(), "D and ", other.dim(), "D");
+        PT_CHECK_MSG(self.size(1) == other.size(0),
+            "mm: mat1 and mat2 shapes cannot be multiplied (",
+            self.size(0), "x", self.size(1), " and ",
+            other.size(0), "x", other.size(1), ")");
         int64_t M = self.size(0), K = self.size(1), N = other.size(1);
         Tensor result = at::empty({M, N});
         hot::sgemm(M, K, N, 1.0f, self.data_ptr<float>(), K,
@@ -47,6 +58,12 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
         "mm: mat1 and mat2 shapes cannot be multiplied (",
         self.size(0), "x", self.size(1), " and ",
         other.size(0), "x", other.size(1), ")");
+    // A02 fix: the non-float fallback reads both operands as promoteTypes(self,other); a
+    // narrower operand (e.g. Float self, Double other) was then read through a wider pointer
+    // (OOB read). PyTorch requires matching dtypes for mm — enforce that.
+    PT_CHECK_MSG(self.dtype() == other.dtype(),
+        "mm: expected both operands to have the same dtype, got ",
+        c10::toString(self.dtype()), " and ", c10::toString(other.dtype()));
 
     int64_t M = self.size(0);
     int64_t K = self.size(1);
@@ -129,8 +146,15 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
 // ============================================================================
 
 inline Tensor mv(const Tensor& self, const Tensor& vec) {
-    // FAST PATH: trusted tensors skip all checks and contiguous()
+    // FAST PATH: trusted tensors skip contiguous().
+    // A02 fix: trusted does not promise shape. Validate matrix/vector rank and the inner
+    // dimension here too, otherwise a mismatched vector length read past vec's storage
+    // (OOB read) — and this is the normal path since at::empty() marks Float CPU trusted.
     if (self.is_trusted() && vec.is_trusted()) {
+        PT_CHECK_MSG(self.dim() == 2, "mv requires matrix to be 2D");
+        PT_CHECK_MSG(vec.dim() == 1, "mv requires vector to be 1D");
+        PT_CHECK_MSG(self.size(1) == vec.size(0),
+            "mv: matrix and vector shapes cannot be multiplied");
         int64_t M = self.size(0), N = self.size(1);
         Tensor result = at::zeros({M});
         hot::sgemv(M, N, 1.0f, self.data_ptr<float>(), N, vec.data_ptr<float>(),
@@ -142,6 +166,11 @@ inline Tensor mv(const Tensor& self, const Tensor& vec) {
     PT_CHECK_MSG(vec.dim() == 1, "mv requires vector to be 1D");
     PT_CHECK_MSG(self.size(1) == vec.size(0),
         "mv: matrix and vector shapes cannot be multiplied");
+    // A02 fix: non-float fallback reads both operands as promoteTypes — reject dtype mismatch
+    // (PyTorch requires matching dtypes for mv) to avoid reading a narrow operand as wide.
+    PT_CHECK_MSG(self.dtype() == vec.dtype(),
+        "mv: expected matrix and vector to have the same dtype, got ",
+        c10::toString(self.dtype()), " and ", c10::toString(vec.dtype()));
 
     // Make tensors contiguous for correct memory access
     Tensor A = self.contiguous();
@@ -187,6 +216,11 @@ inline Tensor bmm(const Tensor& self, const Tensor& other) {
         "bmm: batch dimensions must match");
     PT_CHECK_MSG(self.size(2) == other.size(1),
         "bmm: matrix dimensions cannot be multiplied");
+    // A02: both operands are read as promoteTypes(...) below; a narrower operand was read
+    // through the wider pointer (OOB read). PyTorch requires equal dtypes for bmm.
+    PT_CHECK_MSG(self.dtype() == other.dtype(),
+        "bmm: expected scalar type ", c10::toString(self.dtype()), " but found ",
+        c10::toString(other.dtype()));
 
     // Make tensors contiguous for correct memory access
     Tensor A = self.contiguous();
@@ -246,6 +280,10 @@ inline Tensor dot(const Tensor& self, const Tensor& other) {
     PT_CHECK_MSG(other.dim() == 1, "dot requires 1D tensors");
     PT_CHECK_MSG(self.size(0) == other.size(0),
         "dot: vectors must have same size");
+    // A02: see bmm — PyTorch requires equal dtypes for dot.
+    PT_CHECK_MSG(self.dtype() == other.dtype(),
+        "dot : expected both vectors to have same dtype, but found ",
+        c10::toString(self.dtype()), " and ", c10::toString(other.dtype()));
 
     // Make tensors contiguous for correct memory access
     Tensor a = self.contiguous();
@@ -279,6 +317,11 @@ inline Tensor dot(const Tensor& self, const Tensor& other) {
 inline Tensor matmul(const Tensor& self, const Tensor& other) {
     int64_t dim_self = self.dim();
     int64_t dim_other = other.dim();
+    // A02: PyTorch requires equal dtypes for every matmul form (its own kernels below read
+    // both operands through one scalar_t).
+    PT_CHECK_MSG(self.dtype() == other.dtype(),
+        "matmul: expected m1 and m2 to have the same dtype, but got: ",
+        c10::toString(self.dtype()), " != ", c10::toString(other.dtype()));
 
     // Vector @ Vector -> scalar
     if (dim_self == 1 && dim_other == 1) {
@@ -416,14 +459,15 @@ inline Tensor outer(const Tensor& self, const Tensor& other) {
     PT_CHECK_MSG(self.dim() == 1, "outer requires 1D tensors");
     PT_CHECK_MSG(other.dim() == 1, "outer requires 1D tensors");
 
-    // Make tensors contiguous for correct memory access
-    Tensor a = self.contiguous();
-    Tensor b = other.contiguous();
+    // A02: outer promotes (PyTorch: f32 (x) f64 -> f64). Both vectors used to be read through
+    // the promoted scalar_t — a narrower one past its buffer (OOB read). Cast each first.
+    c10::ScalarType result_dtype = c10::promoteTypes(self.dtype(), other.dtype());
+    Tensor a = self.dtype() == result_dtype ? self.contiguous() : self.to(result_dtype);
+    Tensor b = other.dtype() == result_dtype ? other.contiguous() : other.to(result_dtype);
 
     int64_t M = a.size(0);
     int64_t N = b.size(0);
 
-    c10::ScalarType result_dtype = c10::promoteTypes(a.dtype(), b.dtype());
     Tensor result = empty({M, N}, TensorOptions().dtype(result_dtype).device(a.device()));
 
     PT_DISPATCH_ALL_TYPES(result_dtype, "outer", [&] {
@@ -461,6 +505,13 @@ inline Tensor addmm(
     int64_t N = mat2.size(1);
 
     PT_CHECK_MSG(K == mat2.size(0), "addmm: mat1 and mat2 shapes cannot be multiplied");
+    // A02: the kernel path is chosen by self's dtype and both mats are then read through that
+    // scalar_t (Double self + Float mats read the mats as double: OOB read). PyTorch requires
+    // one dtype for self, mat1 and mat2.
+    PT_CHECK_MSG(self.dtype() == mat1.dtype() && self.dtype() == mat2.dtype(),
+        "addmm: self and mat2 must have the same dtype, but got ",
+        c10::toString(self.dtype()), ", ", c10::toString(mat1.dtype()), " and ",
+        c10::toString(mat2.dtype()));
 
     // Broadcast self to result shape
     Tensor result = self.expand({M, N}).clone();
@@ -591,6 +642,68 @@ inline EinsumParsed parse_einsum(const std::string& equation) {
     return result;
 }
 
+// A02: validate operands against the parsed equation before any fast path. Previously a
+// subscript/rank mismatch was not checked ("ij->j" on a 3-D tensor summed dim 0 of it), label
+// sizes were silently overwritten by the last operand, and operands of different dtypes were
+// read through one scalar_t (OOB read for a narrower one). PyTorch rejects all of these.
+inline void validate_einsum(const EinsumParsed& p, const std::vector<Tensor>& tensors) {
+    for (size_t k = 1; k < tensors.size(); ++k) {
+        PT_CHECK_MSG(tensors[k].dtype() == tensors[0].dtype(),
+            "einsum: expected scalar type ", c10::toString(tensors[0].dtype()),
+            " but found ", c10::toString(tensors[k].dtype()));
+    }
+    std::map<char, int64_t> size_of;
+    for (size_t k = 0; k < tensors.size(); ++k) {
+        const std::string& sub = p.input_subscripts[k];
+        if (sub.find('.') != std::string::npos) continue;   // ellipsis: checked by einsum_impl
+        PT_CHECK_MSG(static_cast<int64_t>(sub.size()) == tensors[k].dim(),
+            "einsum: the number of subscripts in operand ", k, " (", sub.size(),
+            ") does not match its number of dimensions (", tensors[k].dim(), ")");
+        for (size_t i = 0; i < sub.size(); ++i) {
+            const int64_t s = tensors[k].size(static_cast<int64_t>(i));
+            auto it = size_of.find(sub[i]);
+            if (it == size_of.end()) { size_of[sub[i]] = s; continue; }
+            PT_CHECK_MSG(it->second == s || it->second == 1 || s == 1,
+                "einsum: subscript '", sub[i], "' has size ", s, " in operand ", k,
+                " which does not broadcast with the previously seen size ", it->second);
+        }
+    }
+}
+
+// A02: the hand-written two-operand path below is only correct for a plain contraction:
+// no ellipsis, no repeated label inside a subscript, every label shared by both operands is
+// contracted (not in the output), every non-shared label is kept in the output, and shared
+// labels have equal sizes. Anything else (batch labels like "bij,bkj->bik", a free label that
+// must be summed like "ij,jk->k" or "ij,jk->", repeats, broadcasting) previously produced
+// wrong shapes/values; it is now routed to the full implementation (einsum_impl).
+inline bool two_operand_simple_contraction(const EinsumParsed& p, const Tensor& a, const Tensor& b) {
+    const std::string& s0 = p.input_subscripts[0];
+    const std::string& s1 = p.input_subscripts[1];
+    const std::string& out = p.output_subscript;
+    if (s0.find('.') != std::string::npos || s1.find('.') != std::string::npos ||
+        out.find('.') != std::string::npos) return false;
+    auto has_repeat = [](std::string s) {
+        std::sort(s.begin(), s.end());
+        return std::adjacent_find(s.begin(), s.end()) != s.end();
+    };
+    if (has_repeat(s0) || has_repeat(s1) || has_repeat(out)) return false;
+    for (size_t i = 0; i < s0.size(); ++i) {
+        const char c = s0[i];
+        const size_t j = s1.find(c);
+        const bool in_out = out.find(c) != std::string::npos;
+        if (j != std::string::npos) {
+            if (in_out) return false;                                    // batch/elementwise label
+            if (a.size(static_cast<int64_t>(i)) != b.size(static_cast<int64_t>(j))) return false;
+        } else if (!in_out) {
+            return false;                                                // free label to be summed
+        }
+    }
+    for (char c : s1) {
+        if (s0.find(c) == std::string::npos && out.find(c) == std::string::npos) return false;
+    }
+    return true;
+}
+
 } // namespace einsum_detail
 
 // Forward declaration of the full-featured einsum implementation
@@ -602,6 +715,7 @@ inline Tensor einsum(const std::string& equation, const std::vector<Tensor>& ten
     PT_CHECK_MSG(parsed.input_subscripts.size() == tensors.size(),
         "einsum: number of subscripts (", parsed.input_subscripts.size(),
         ") does not match number of tensors (", tensors.size(), ")");
+    einsum_detail::validate_einsum(parsed, tensors);   // A02
 
     // === OPTIMIZED PATHS ===
 
@@ -678,7 +792,8 @@ inline Tensor einsum(const std::string& equation, const std::vector<Tensor>& ten
     // For two operands: permute both so contraction dims are at end/beginning,
     // reshape to 2D, mm, reshape back, permute to output order
 
-    if (tensors.size() == 2) {
+    if (tensors.size() == 2 &&
+        einsum_detail::two_operand_simple_contraction(parsed, tensors[0], tensors[1])) {
         const auto& sub0 = parsed.input_subscripts[0];
         const auto& sub1 = parsed.input_subscripts[1];
         const auto& out = parsed.output_subscript;
@@ -933,6 +1048,14 @@ inline Tensor inverse(const Tensor& self) {
 inline Tensor solve(const Tensor& A, const Tensor& b) {
     PT_CHECK_MSG(A.dim() == 2, "solve requires 2D matrix A");
     PT_CHECK_MSG(A.size(0) == A.size(1), "solve requires square matrix A");
+    // A02: b was read through A's scalar_t (Float b under a Double A: OOB read); PyTorch
+    // requires equal dtypes. A >2-D b was silently read with the wrong layout — only the
+    // unbatched forms (vector / matrix) are implemented here.
+    PT_CHECK_MSG(A.dtype() == b.dtype(),
+        "linalg.solve: Expected A and B to have the same dtype, but found A of type ",
+        c10::toString(A.dtype()), " and B of type ", c10::toString(b.dtype()), " instead");
+    PT_CHECK_MSG(b.dim() == 1 || b.dim() == 2,
+        "solve: batched B is not supported (expected a 1-D or 2-D B, got ", b.dim(), "-D)");
 
     int64_t n = A.size(0);
     bool is_vector = (b.dim() == 1);
@@ -1239,9 +1362,15 @@ inline Tensor matrix_norm(const Tensor& self, double ord = 2.0) {
 // Least Squares (lstsq) — solve min ||Ax - b||_2 via QR
 // ============================================================================
 
+inline Tensor pinverse(const Tensor& self, double rcond);   // defined below (used by lstsq)
+
 inline Tensor lstsq(const Tensor& A, const Tensor& b) {
     PT_CHECK_MSG(A.dim() == 2, "lstsq: A must be 2D");
     PT_CHECK_MSG(b.dim() == 1 || b.dim() == 2, "lstsq: b must be 1D or 2D");
+    // A02: b was read through A's scalar_t (OOB read for a narrower b).
+    PT_CHECK_MSG(A.dtype() == b.dtype(),
+        "lstsq: expected A and B to have the same dtype, got ",
+        c10::toString(A.dtype()), " and ", c10::toString(b.dtype()));
 
     int64_t m = A.size(0);
     int64_t n = A.size(1);
@@ -1250,6 +1379,18 @@ inline Tensor lstsq(const Tensor& A, const Tensor& b) {
     PT_CHECK_MSG(b2.size(0) == m, "lstsq: dimension mismatch");
 
     int64_t nrhs = b2.size(1);
+
+    // A02: degenerate and under-determined systems (PyTorch returns the minimum-norm
+    // solution). The QR back-substitution below reads n rows of the m-row R / Q^T b, so for
+    // n > m it read past both buffers, and an empty A dereferenced a null R.
+    if (m == 0 || n == 0) {
+        Tensor x = zeros({n, nrhs}, TensorOptions().dtype(A.dtype()));
+        return b_is_1d ? x.squeeze(1) : x;
+    }
+    if (n > m) {
+        Tensor x = mm(pinverse(A, 1e-15), b2.contiguous());   // minimum-norm solution
+        return b_is_1d ? x.squeeze(1) : x;
+    }
 
     // QR decomposition: A = Q @ R
     auto qr_r_ = qr(A);
@@ -1261,9 +1402,13 @@ inline Tensor lstsq(const Tensor& A, const Tensor& b) {
     // Back-substitution: Rx = Qt_b (only first n rows)
     Tensor x = zeros({n, nrhs}, TensorOptions().dtype(A.dtype()));
 
+    // A02: keep the contiguous copies alive — `R.contiguous().data_ptr()` took a pointer into a
+    // temporary that is destroyed at the end of the statement whenever R is non-contiguous.
+    const Tensor R_c = R.contiguous();
+    const Tensor rhs_c = Qt_b.contiguous();
     PT_DISPATCH_FLOATING_TYPES(A.dtype(), "lstsq", [&] {
-        const scalar_t* R_data = R.contiguous().data_ptr<scalar_t>();
-        const scalar_t* rhs_data = Qt_b.contiguous().data_ptr<scalar_t>();
+        const scalar_t* R_data = R_c.data_ptr<scalar_t>();
+        const scalar_t* rhs_data = rhs_c.data_ptr<scalar_t>();
         scalar_t* x_data = x.mutable_data_ptr<scalar_t>();
         int64_t R_cols = R.size(1); // n
 
@@ -1487,6 +1632,11 @@ inline SVDResult svd(const Tensor& self, bool full_matrices = true) {
 
 inline Tensor pinverse(const Tensor& self, double rcond = 1e-15) {
     PT_CHECK_MSG(self.dim() == 2, "pinverse requires 2D tensor");
+    // A02: an empty matrix has an empty pseudo-inverse of the transposed shape (PyTorch:
+    // pinv([0,3]) -> [3,0]); the SVD path read S[0] of a 0-element S (null dereference).
+    if (self.size(0) == 0 || self.size(1) == 0) {
+        return zeros({self.size(1), self.size(0)}, TensorOptions().dtype(self.dtype()));
+    }
 
     auto svd_r_ = svd(self, false);
     Tensor U = svd_r_.U; Tensor S = svd_r_.S; Tensor Vh = svd_r_.Vh;
@@ -1723,6 +1873,11 @@ inline SVDResult lanczos_svd(const Tensor& self, int64_t k,
     PT_CHECK_MSG(k > 0 && k <= min_mn,
         "lanczos_svd: k must be in [1, min(m,n)], got k=", k,
         " for matrix [", m, ", ", n, "]");
+    // A02: with max_iter < k the Lanczos basis had fewer than k vectors (max_iter == 0 gave a
+    // [0, n] V_storage whose null data pointer was then written: V_data[0*n + i]); fewer than
+    // k triplets were returned silently otherwise.
+    PT_CHECK_MSG(max_iter >= k,
+        "lanczos_svd: max_iter (", max_iter, ") must be >= k (", k, ")");
 
     Tensor A = self.contiguous();
 

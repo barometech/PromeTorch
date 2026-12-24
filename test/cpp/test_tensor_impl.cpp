@@ -420,3 +420,22 @@ TEST(TensorImplTest, ContiguityCheck) {
     TensorImpl transposed(std::move(storage), ScalarType::Float, {4, 3}, {1, 4});
     EXPECT_FALSE(transposed.is_contiguous());
 }
+
+// A02 / R14: byte-size arithmetic must be checked before allocation.
+// Base 1fe1c4a: (2^62+1) floats -> nbytes wraps to 4 -> a 4-byte buffer with numel 2^62+1
+// is returned (heap overflow on first write); a negative size is first sent to the
+// allocator as a ~2^64-byte request.
+TEST(TensorImplFactoryTest, MakeTensorImplRejectsByteSizeOverflow) {
+    const int64_t huge = (int64_t(1) << 62) + 1;
+    EXPECT_ANY_THROW(make_tensor_impl({huge}, ScalarType::Float, kCPU));
+    EXPECT_ANY_THROW(make_tensor_impl({int64_t(1) << 61, 8}, ScalarType::Double, kCPU));
+}
+
+TEST(TensorImplFactoryTest, MakeTensorImplRejectsNegativeSizeBeforeAllocating) {
+    try {
+        make_tensor_impl({-1, 4}, ScalarType::Float, kCPU);
+        FAIL() << "negative size accepted";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("negative"), std::string::npos) << e.what();
+    }
+}

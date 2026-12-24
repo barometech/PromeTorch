@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 #include "c10/core/ScalarType.h"
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 using namespace c10;
 
@@ -209,4 +212,46 @@ TEST(ComplexTest, Division) {
     Complex128 q = a / b;
     EXPECT_DOUBLE_EQ(q.re, 1.0);
     EXPECT_DOUBLE_EQ(q.im, 2.0);
+}
+
+// A02: promotion table must match PyTorch 2.6 (reference: logs/A02/torch26_reference.log).
+// Base 1fe1c4a: u8+i8 -> i8 (200 + -1 wraps), bool+u8 -> bool, half+bf16 -> bf16.
+TEST(A02PromoteTypes, MatchesPyTorchTable) {
+    EXPECT_EQ(promoteTypes(ScalarType::Byte, ScalarType::Char), ScalarType::Short);
+    EXPECT_EQ(promoteTypes(ScalarType::Char, ScalarType::Byte), ScalarType::Short);
+    EXPECT_EQ(promoteTypes(ScalarType::Bool, ScalarType::Byte), ScalarType::Byte);
+    EXPECT_EQ(promoteTypes(ScalarType::Byte, ScalarType::Bool), ScalarType::Byte);
+    EXPECT_EQ(promoteTypes(ScalarType::Half, ScalarType::BFloat16), ScalarType::Float);
+    EXPECT_EQ(promoteTypes(ScalarType::BFloat16, ScalarType::Half), ScalarType::Float);
+    // unchanged rows
+    EXPECT_EQ(promoteTypes(ScalarType::Byte, ScalarType::Short), ScalarType::Short);
+    EXPECT_EQ(promoteTypes(ScalarType::Bool, ScalarType::Float), ScalarType::Float);
+    EXPECT_EQ(promoteTypes(ScalarType::Int, ScalarType::Float), ScalarType::Float);
+}
+
+TEST(A02PromoteTypes, CanCastRefusesCategoryNarrowing) {
+    EXPECT_FALSE(canCast(ScalarType::Float, ScalarType::Long));
+    EXPECT_FALSE(canCast(ScalarType::ComplexFloat, ScalarType::Double));
+    EXPECT_FALSE(canCast(ScalarType::Int, ScalarType::Bool));
+    EXPECT_TRUE(canCast(ScalarType::Double, ScalarType::Float));
+    EXPECT_TRUE(canCast(ScalarType::Long, ScalarType::Float));
+    EXPECT_TRUE(canCast(ScalarType::Bool, ScalarType::Int));
+}
+
+// A02: NaN must survive float -> Half/BFloat16. Base: Half(NaN) == +Inf; a NaN with a
+// low-16-bit-only payload became +Inf in BFloat16.
+TEST(A02HalfBFloat16, NaNIsPreserved) {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_TRUE(std::isnan(static_cast<float>(Half(qnan))));
+    EXPECT_TRUE(std::isnan(static_cast<float>(BFloat16(qnan))));
+    uint32_t lowbits = 0x7F800001u;   // NaN, payload only in the low mantissa bits
+    float lownan;
+    std::memcpy(&lownan, &lowbits, sizeof lownan);
+    EXPECT_TRUE(std::isnan(static_cast<float>(Half(lownan))));
+    EXPECT_TRUE(std::isnan(static_cast<float>(BFloat16(lownan))));
+    BFloat16 assigned;
+    assigned = lownan;
+    EXPECT_TRUE(std::isnan(static_cast<float>(assigned)));
+    // Inf stays Inf
+    EXPECT_TRUE(std::isinf(static_cast<float>(Half(std::numeric_limits<float>::infinity()))));
 }

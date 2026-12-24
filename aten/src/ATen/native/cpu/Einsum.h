@@ -218,12 +218,14 @@ inline Parsed parse(const std::string& eq_in,
         for (int64_t k = 0; k < ell_width; ++k) {
             out.output.push_back(ellipsis_label(ell_width - 1 - k));
         }
+        // A02 fix: count EVERY occurrence, including repeats inside one operand (PyTorch/numpy
+        // rule: implicit output = labels appearing exactly once in the whole equation). Counting
+        // once per operand made einsum("ii", A) return the diagonal instead of the trace.
         std::map<Label, int> count; // sorted by label value -> alphabetic
         for (const auto& labs : out.inputs) {
-            std::unordered_set<Label> seen_in_op;
             for (Label L : labs) {
                 if (L < 0) continue; // ellipsis handled above
-                if (seen_in_op.insert(L).second) count[L]++;
+                count[L]++;
             }
         }
         for (auto& kv : count) {
@@ -442,6 +444,13 @@ inline Tensor einsum_impl(const std::string& equation,
                           const std::vector<Tensor>& operands) {
     using namespace einsum_full;
     PT_CHECK_MSG(!operands.empty(), "einsum: requires at least one operand");
+    // A02: operands are combined through one scalar_t in bmm/mm (a narrower operand was read
+    // past its buffer). PyTorch requires one dtype for all einsum operands.
+    for (size_t k = 1; k < operands.size(); ++k) {
+        PT_CHECK_MSG(operands[k].dtype() == operands[0].dtype(),
+            "einsum: expected scalar type ", c10::toString(operands[0].dtype()),
+            " but found ", c10::toString(operands[k].dtype()));
+    }
 
     // Gather shapes.
     std::vector<std::vector<int64_t>> shapes;

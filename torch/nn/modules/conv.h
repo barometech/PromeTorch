@@ -462,6 +462,12 @@ public:
 #endif
 
         // CPU im2col + GEMM implementation
+        // A02: this kernel reads raw float32 pointers. Since Tensor::to(Half/BFloat16) works,
+        // the CPU autocast preamble above hands it Half tensors, which were read as float
+        // (heap out-of-bounds read of the 2-byte buffers); Double was silently misread.
+        PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float && W.dtype() == c10::ScalarType::Float,
+            "Conv2d: the CPU kernel supports float32 only, got input ", c10::toString(input.dtype()),
+            " and weight ", c10::toString(W.dtype()));
         Tensor inp = input.is_contiguous() ? input : input.contiguous();
         Tensor weight = W.is_contiguous() ? W : W.contiguous();
 
