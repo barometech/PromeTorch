@@ -3,17 +3,87 @@
 #include "torch/csrc/autograd/node.h"
 #include "torch/csrc/autograd/autograd_meta.h"
 #include "aten/src/ATen/ATen.h"
+#include "torch/csrc/autograd/functions/grad_ops.h"
 #ifdef PT_USE_CUDA
 #include "aten/src/ATen/cuda/CUDAOps.h"
 #include "aten/src/ATen/cuda/CUDADispatch.h"
 #endif
 #include <cmath>
+#include <type_traits>
 
 namespace torch {
 namespace autograd {
 
 using at::Tensor;
 using at::Scalar;
+
+// ============================================================================
+// Elementwise kernels for activation forward/backward (float and double)
+// ============================================================================
+// The activation kernels read tensors through raw pointers. They used to
+// (a) reinterpret any dtype as float — Float64 inputs gave garbage values and
+// gradients (audit A03 / A05-018) — and (b) read the saved input in storage
+// order although it can be a non-contiguous view (relu(x.t()),
+// relu(x.narrow(1, ...)) of a chunked tensor), pairing gradient and input
+// elements wrongly (audit A03). These helpers read dense copies and dispatch
+// over Float/Double (any other dtype raises); CUDA tensors are computed on a
+// host copy, as the kernels did before. For float the arithmetic is unchanged.
+namespace detail {
+
+template <typename T>
+constexpr T pick(float f, double d) {
+    return std::is_same<T, float>::value ? static_cast<T>(f) : static_cast<T>(d);
+}
+
+template <typename F>
+inline Tensor pointwise_forward(const Tensor& self, const char* name, F f) {
+    Tensor x = self;
+#ifdef PT_USE_CUDA
+    const bool on_cuda = self.is_cuda();
+    if (on_cuda) x = at::to_cpu(self);
+#endif
+    x = x.contiguous();
+    Tensor out = at::empty(x.sizes(), at::TensorOptions().dtype(x.dtype()));
+    const int64_t n = x.numel();
+    PT_DISPATCH_FLOATING_TYPES(x.dtype(), name, [&] {
+        const scalar_t* xd = x.data_ptr<scalar_t>();
+        scalar_t* od = out.mutable_data_ptr<scalar_t>();
+        for (int64_t i = 0; i < n; ++i) od[i] = f(xd[i]);
+    });
+#ifdef PT_USE_CUDA
+    if (on_cuda) out = at::to_cuda(out);
+#endif
+    return out;
+}
+
+// out[i] = f(x[i], g[i]); the gradient is converted to the input's dtype.
+template <typename F>
+inline Tensor pointwise_backward(const Tensor& self, const Tensor& grad, const char* name, F f) {
+    Tensor x = self;
+    Tensor g = grad;
+#ifdef PT_USE_CUDA
+    const bool on_cuda = self.is_cuda() || grad.is_cuda();
+    if (self.is_cuda()) x = at::to_cpu(self);
+    if (grad.is_cuda()) g = at::to_cpu(grad);
+#endif
+    x = x.contiguous();
+    if (g.dtype() != x.dtype()) g = g.to(x.dtype());
+    g = g.contiguous();
+    Tensor out = at::empty(x.sizes(), at::TensorOptions().dtype(x.dtype()));
+    const int64_t n = x.numel();
+    PT_DISPATCH_FLOATING_TYPES(x.dtype(), name, [&] {
+        const scalar_t* xd = x.data_ptr<scalar_t>();
+        const scalar_t* gd = g.data_ptr<scalar_t>();
+        scalar_t* od = out.mutable_data_ptr<scalar_t>();
+        for (int64_t i = 0; i < n; ++i) od[i] = f(xd[i], gd[i]);
+    });
+#ifdef PT_USE_CUDA
+    if (on_cuda) out = at::to_cuda(out);
+#endif
+    return out;
+}
+
+} // namespace detail
 
 // ============================================================================
 // Unary Operation Backward Functions
@@ -23,9 +93,10 @@ using at::Scalar;
 struct NegBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
-        return {grad.defined() ? grad.neg() : Tensor()};
+        return {grad.defined() ? dbl::neg(grad) : Tensor()};
     }
     std::string name() const override { return "NegBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Abs: d/dx[|x|] = sign(x)
@@ -39,11 +110,11 @@ struct AbsBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.mul(self_.sign());
-        self_ = Tensor();  // Release saved tensor
+        auto result = dbl::mul(grad, self_.sign());  // sign(x): zero derivative a.e.
         return {result};
     }
     std::string name() const override { return "AbsBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Sqrt: d/dx[sqrt(x)] = 1 / (2 * sqrt(x))
@@ -58,11 +129,11 @@ struct SqrtBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // grad / (2 * sqrt(x)) = grad / (2 * result)
-        auto result = grad.div(result_.mul(Scalar(2.0)));
-        result_ = Tensor();  // Release saved tensor
+        auto result = dbl::div(grad, dbl::mul(saved_output(result_), Scalar(2.0)));
         return {result};
     }
     std::string name() const override { return "SqrtBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Rsqrt: d/dx[1/sqrt(x)] = -1 / (2 * x^(3/2)) = -0.5 * rsqrt(x)^3
@@ -77,12 +148,13 @@ struct RsqrtBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // -0.5 * grad * result^3
-        auto result_cubed = result_.mul(result_).mul(result_);
-        auto result = grad.mul(result_cubed).mul(Scalar(-0.5));
-        result_ = Tensor();  // Release saved tensor
+        Tensor r = saved_output(result_);
+        auto result_cubed = dbl::mul(dbl::mul(r, r), r);
+        auto result = dbl::mul(dbl::mul(grad, result_cubed), Scalar(-0.5));
         return {result};
     }
     std::string name() const override { return "RsqrtBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Square: d/dx[x^2] = 2x
@@ -96,11 +168,11 @@ struct SquareBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.mul(self_).mul(Scalar(2.0));
-        self_ = Tensor();  // Release saved tensor
+        auto result = dbl::mul(dbl::mul(grad, self_), Scalar(2.0));
         return {result};
     }
     std::string name() const override { return "SquareBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Exp: d/dx[exp(x)] = exp(x)
@@ -114,11 +186,11 @@ struct ExpBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.mul(result_);
-        result_ = Tensor();  // Release saved tensor
+        auto result = dbl::mul(grad, saved_output(result_));
         return {result};
     }
     std::string name() const override { return "ExpBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Log: d/dx[log(x)] = 1/x
@@ -132,11 +204,11 @@ struct LogBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.div(self_);
-        self_ = Tensor();  // Release saved tensor
+        auto result = dbl::div(grad, self_);
         return {result};
     }
     std::string name() const override { return "LogBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Log2: d/dx[log2(x)] = 1/(x * ln(2))
@@ -151,11 +223,11 @@ struct Log2Backward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.div(self_.mul(Scalar(LN2)));
-        self_ = Tensor();  // Release saved tensor
+        auto result = dbl::div(grad, dbl::mul(self_, Scalar(LN2)));
         return {result};
     }
     std::string name() const override { return "Log2Backward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Log10: d/dx[log10(x)] = 1/(x * ln(10))
@@ -170,11 +242,11 @@ struct Log10Backward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.div(self_.mul(Scalar(LN10)));
-        self_ = Tensor();  // Release saved tensor
+        auto result = dbl::div(grad, dbl::mul(self_, Scalar(LN10)));
         return {result};
     }
     std::string name() const override { return "Log10Backward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Sin: d/dx[sin(x)] = cos(x)
@@ -188,11 +260,11 @@ struct SinBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.mul(self_.cos());
-        self_ = Tensor();  // Release saved tensor
+        auto result = dbl::mul(grad, dbl::cos(self_));
         return {result};
     }
     std::string name() const override { return "SinBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Cos: d/dx[cos(x)] = -sin(x)
@@ -206,11 +278,11 @@ struct CosBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        auto result = grad.mul(self_.sin().neg());
-        self_ = Tensor();  // Release saved tensor
+        auto result = dbl::mul(grad, dbl::neg(dbl::sin(self_)));
         return {result};
     }
     std::string name() const override { return "CosBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Tan: d/dx[tan(x)] = sec^2(x) = 1 + tan^2(x)
@@ -225,12 +297,12 @@ struct TanBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // 1 + tan^2(x)
-        auto sec_squared = result_.square().add(Scalar(1.0));
-        auto result = grad.mul(sec_squared);
-        result_ = Tensor();  // Release saved tensor
+        auto sec_squared = dbl::add(dbl::square(saved_output(result_)), Scalar(1.0));
+        auto result = dbl::mul(grad, sec_squared);
         return {result};
     }
     std::string name() const override { return "TanBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Tanh: d/dx[tanh(x)] = 1 - tanh^2(x)
@@ -246,12 +318,12 @@ struct TanhBackward : public Node {
         if (!grad.defined()) return {Tensor()};
         // 1 - tanh^2(x) = -(tanh^2(x)) + 1
         // Use tensor ops that auto-dispatch to CUDA
-        auto one_minus_tanh_sq = result_.square().neg().add(Scalar(1.0));
-        auto result = grad.mul(one_minus_tanh_sq);
-        result_ = Tensor();  // Release saved tensor
+        auto one_minus_tanh_sq = dbl::add(dbl::neg(dbl::square(saved_output(result_))), Scalar(1.0));
+        auto result = dbl::mul(grad, one_minus_tanh_sq);
         return {result};
     }
     std::string name() const override { return "TanhBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Sigmoid: d/dx[sigmoid(x)] = sigmoid(x) * (1 - sigmoid(x))
@@ -267,12 +339,13 @@ struct SigmoidBackward : public Node {
         if (!grad.defined()) return {Tensor()};
         // sigmoid(x) * (1 - sigmoid(x))
         // Use tensor ops: (1 - result_) = -result_ + 1
-        auto one_minus = result_.neg().add(Scalar(1.0));
-        auto result = grad.mul(result_).mul(one_minus);
-        result_ = Tensor();  // Release saved tensor
+        Tensor r = saved_output(result_);
+        auto one_minus = dbl::add(dbl::neg(r), Scalar(1.0));
+        auto result = dbl::mul(dbl::mul(grad, r), one_minus);
         return {result};
     }
     std::string name() const override { return "SigmoidBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ReLU: d/dx[relu(x)] = x > 0 ? 1 : 0
@@ -287,42 +360,23 @@ struct ReluBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
+        if (dbl::on()) {
+            // create_graph: grad * mask keeps the derivative w.r.t. grad;
+            // d/dx of the step function is zero a.e.
+            Tensor mask = detail::pointwise_forward(self_, "relu_mask", [](auto x) {
+                using T = decltype(x);
+                return x > T(0) ? T(1) : T(0);
+            });
+            return {dbl::mul(grad, mask)};
+        }
         // grad * (self > 0)
-        // Work on CPU for safety, then move back if needed
-        bool was_cuda = false;
-#ifdef PT_USE_CUDA
-        was_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (was_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        // grad * (self > 0)
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            result_data[i] = (self_data[i] > 0.0f) ? grad_data[i] : 0.0f;
-        }
-
-#ifdef PT_USE_CUDA
-        if (was_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();  // Release saved tensor
-        return {result};
+        return {detail::pointwise_backward(self_, grad, "relu_backward", [](auto x, auto g) {
+            using T = decltype(x);
+            return x > T(0) ? g : T(0);
+        })};
     }
     std::string name() const override { return "ReluBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Reciprocal: d/dx[1/x] = -1/x^2
@@ -337,11 +391,11 @@ struct ReciprocalBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
         // -grad * result^2
-        auto result = grad.mul(result_.square()).neg();
-        result_ = Tensor();  // Release saved tensor
+        auto result = dbl::neg(dbl::mul(grad, dbl::square(saved_output(result_))));
         return {result};
     }
     std::string name() const override { return "ReciprocalBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -362,38 +416,11 @@ struct LeakyReluBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        bool is_cuda = false;
-#ifdef PT_USE_CUDA
-        is_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-        float slope = static_cast<float>(negative_slope_);
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            result_data[i] = grad_data[i] * (self_data[i] > 0.0f ? 1.0f : slope);
-        }
-
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();
-        return {result};
+        const double slope = negative_slope_;
+        return {detail::pointwise_backward(self_, grad, "leaky_relu_backward", [slope](auto x, auto g) {
+            using T = decltype(x);
+            return g * (x > T(0) ? T(1) : static_cast<T>(slope));
+        })};
     }
     std::string name() const override { return "LeakyReluBackward"; }
 };
@@ -412,42 +439,11 @@ struct ELUBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        bool is_cuda = false;
-#ifdef PT_USE_CUDA
-        is_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-        float a = static_cast<float>(alpha_);
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            if (self_data[i] > 0.0f) {
-                result_data[i] = grad_data[i];
-            } else {
-                result_data[i] = grad_data[i] * a * std::exp(self_data[i]);
-            }
-        }
-
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();
-        return {result};
+        const double alpha = alpha_;
+        return {detail::pointwise_backward(self_, grad, "elu_backward", [alpha](auto x, auto g) {
+            using T = decltype(x);
+            return x > T(0) ? g : g * static_cast<T>(alpha) * std::exp(x);
+        })};
     }
     std::string name() const override { return "ELUBackward"; }
 };
@@ -466,41 +462,12 @@ struct SELUBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        bool is_cuda = false;
-#ifdef PT_USE_CUDA
-        is_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            if (self_data[i] > 0.0f) {
-                result_data[i] = grad_data[i] * SELU_SCALE;
-            } else {
-                result_data[i] = grad_data[i] * SELU_SCALE * SELU_ALPHA * std::exp(self_data[i]);
-            }
-        }
-
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();
-        return {result};
+        return {detail::pointwise_backward(self_, grad, "selu_backward", [](auto x, auto g) {
+            using T = decltype(x);
+            const T scale = detail::pick<T>(SELU_SCALE, 1.0507009873554804934193349852946);
+            const T alpha = detail::pick<T>(SELU_ALPHA, 1.6732632423543772848170429916717);
+            return x > T(0) ? g * scale : g * scale * alpha * std::exp(x);
+        })};
     }
     std::string name() const override { return "SELUBackward"; }
 };
@@ -518,43 +485,15 @@ struct MishBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        bool is_cuda = false;
-#ifdef PT_USE_CUDA
-        is_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            float x = self_data[i];
-            float sp = std::log(1.0f + std::exp(x));  // softplus(x)
-            float tanh_sp = std::tanh(sp);
-            float sig = 1.0f / (1.0f + std::exp(-x));  // sigmoid(x)
+        return {detail::pointwise_backward(self_, grad, "mish_backward", [](auto x, auto g) {
+            using T = decltype(x);
+            T sp = std::log(T(1) + std::exp(x));  // softplus(x)
+            T tanh_sp = std::tanh(sp);
+            T sig = T(1) / (T(1) + std::exp(-x));  // sigmoid(x)
             // d/dx = tanh(sp) + x * sig * (1 - tanh^2(sp))
-            float dmish = tanh_sp + x * sig * (1.0f - tanh_sp * tanh_sp);
-            result_data[i] = grad_data[i] * dmish;
-        }
-
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();
-        return {result};
+            T dmish = tanh_sp + x * sig * (T(1) - tanh_sp * tanh_sp);
+            return g * dmish;
+        })};
     }
     std::string name() const override { return "MishBackward"; }
 };
@@ -574,40 +513,11 @@ struct HardtanhBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        bool is_cuda = false;
-#ifdef PT_USE_CUDA
-        is_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-        float min_v = static_cast<float>(min_val_);
-        float max_v = static_cast<float>(max_val_);
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            result_data[i] = (self_data[i] >= min_v && self_data[i] <= max_v)
-                ? grad_data[i] : 0.0f;
-        }
-
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();
-        return {result};
+        const double lo = min_val_, hi = max_val_;
+        return {detail::pointwise_backward(self_, grad, "hardtanh_backward", [lo, hi](auto x, auto g) {
+            using T = decltype(x);
+            return (x >= static_cast<T>(lo) && x <= static_cast<T>(hi)) ? g : T(0);
+        })};
     }
     std::string name() const override { return "HardtanhBackward"; }
 };
@@ -624,38 +534,10 @@ struct HardsigmoidBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        bool is_cuda = false;
-#ifdef PT_USE_CUDA
-        is_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            float x = self_data[i];
-            result_data[i] = (x > -3.0f && x < 3.0f) ? grad_data[i] / 6.0f : 0.0f;
-        }
-
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();
-        return {result};
+        return {detail::pointwise_backward(self_, grad, "hardsigmoid_backward", [](auto x, auto g) {
+            using T = decltype(x);
+            return (x > T(-3) && x < T(3)) ? g / T(6) : T(0);
+        })};
     }
     std::string name() const override { return "HardsigmoidBackward"; }
 };
@@ -672,44 +554,12 @@ struct HardswishBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        bool is_cuda = false;
-#ifdef PT_USE_CUDA
-        is_cuda = self_.is_cuda();
-#endif
-
-        Tensor self_cpu = self_;
-        Tensor grad_cpu = grad;
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            self_cpu = at::to_cpu(self_);
-            grad_cpu = at::to_cpu(grad);
-        }
-#endif
-
-        Tensor result = at::empty(grad_cpu.sizes(), grad_cpu.dtype());
-        const float* self_data = self_cpu.data_ptr<float>();
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        float* result_data = result.mutable_data_ptr<float>();
-
-        for (int64_t i = 0; i < result.numel(); ++i) {
-            float x = self_data[i];
-            if (x <= -3.0f) {
-                result_data[i] = 0.0f;
-            } else if (x >= 3.0f) {
-                result_data[i] = grad_data[i];
-            } else {
-                result_data[i] = grad_data[i] * (2.0f * x + 3.0f) / 6.0f;
-            }
-        }
-
-#ifdef PT_USE_CUDA
-        if (is_cuda) {
-            result = at::to_cuda(result);
-        }
-#endif
-
-        self_ = Tensor();
-        return {result};
+        return {detail::pointwise_backward(self_, grad, "hardswish_backward", [](auto x, auto g) {
+            using T = decltype(x);
+            if (x <= T(-3)) return T(0);
+            if (x >= T(3)) return g;
+            return g * (T(2) * x + T(3)) / T(6);
+        })};
     }
     std::string name() const override { return "HardswishBackward"; }
 };
@@ -735,42 +585,30 @@ struct GeluBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        Tensor self_contig = self_.is_contiguous() ? self_ : self_.contiguous();
-        Tensor grad_contig = grad.is_contiguous() ? grad : grad.contiguous();
-        Tensor grad_input = at::empty(self_contig.sizes());
-
-        const float* g = grad_contig.data_ptr<float>();
-        const float* x = self_contig.data_ptr<float>();
-        float* out = grad_input.mutable_data_ptr<float>();
-        int64_t n = self_contig.numel();
-
         if (approximate_) {
             // Tanh approximation: GELU(x) = 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))
             // d/dx = 0.5*(1+t) + 0.5*x*(1-t^2) * sqrt(2/pi) * (1 + 3*0.044715*x^2)
             // where t = tanh(sqrt(2/pi)*(x + 0.044715*x^3))
-            constexpr float sqrt_2_over_pi = 0.7978845608028654f;
-            for (int64_t i = 0; i < n; ++i) {
-                float xi = x[i];
-                float inner = sqrt_2_over_pi * (xi + 0.044715f * xi * xi * xi);
-                float t = std::tanh(inner);
-                float dtanh = 1.0f - t * t;
-                float dinner = sqrt_2_over_pi * (1.0f + 3.0f * 0.044715f * xi * xi);
-                out[i] = g[i] * (0.5f * (1.0f + t) + 0.5f * xi * dtanh * dinner);
-            }
-        } else {
-            // Exact: d/dx = 0.5*(1 + erf(x/sqrt(2))) + x * exp(-x^2/2) / sqrt(2*pi)
-            constexpr float sqrt_half = 0.7071067811865476f;
-            constexpr float inv_sqrt_2pi = 0.3989422804014327f;
-            for (int64_t i = 0; i < n; ++i) {
-                float xi = x[i];
-                float cdf = 0.5f * (1.0f + std::erf(xi * sqrt_half));
-                float pdf = inv_sqrt_2pi * std::exp(-0.5f * xi * xi);
-                out[i] = g[i] * (cdf + xi * pdf);
-            }
+            return {detail::pointwise_backward(self_, grad, "gelu_tanh_backward", [](auto xi, auto g) {
+                using T = decltype(xi);
+                const T sqrt_2_over_pi = detail::pick<T>(0.7978845608028654f, 0.7978845608028654);
+                const T c = detail::pick<T>(0.044715f, 0.044715);
+                T inner = sqrt_2_over_pi * (xi + c * xi * xi * xi);
+                T t = std::tanh(inner);
+                T dtanh = T(1) - t * t;
+                T dinner = sqrt_2_over_pi * (T(1) + T(3) * c * xi * xi);
+                return g * (T(0.5) * (T(1) + t) + T(0.5) * xi * dtanh * dinner);
+            })};
         }
-
-        self_ = Tensor();
-        return {grad_input};
+        // Exact: d/dx = 0.5*(1 + erf(x/sqrt(2))) + x * exp(-x^2/2) / sqrt(2*pi)
+        return {detail::pointwise_backward(self_, grad, "gelu_backward", [](auto xi, auto g) {
+            using T = decltype(xi);
+            const T sqrt_half = detail::pick<T>(0.7071067811865476f, 0.7071067811865476);
+            const T inv_sqrt_2pi = detail::pick<T>(0.3989422804014327f, 0.3989422804014327);
+            T cdf = T(0.5) * (T(1) + std::erf(xi * sqrt_half));
+            T pdf = inv_sqrt_2pi * std::exp(T(-0.5) * xi * xi);
+            return g * (cdf + xi * pdf);
+        })};
     }
     std::string name() const override { return "GeluBackward"; }
 };
@@ -797,28 +635,15 @@ struct SoftplusBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        Tensor self_contig = self_.is_contiguous() ? self_ : self_.contiguous();
-        Tensor grad_contig = grad.is_contiguous() ? grad : grad.contiguous();
-        Tensor grad_input = at::empty(self_contig.sizes());
-
-        const float* g = grad_contig.data_ptr<float>();
-        const float* x = self_contig.data_ptr<float>();
-        float* out = grad_input.mutable_data_ptr<float>();
-        int64_t n = self_contig.numel();
-        float beta = static_cast<float>(beta_);
-        float threshold = static_cast<float>(threshold_);
-
-        for (int64_t i = 0; i < n; ++i) {
-            if (x[i] * beta > threshold) {
-                out[i] = g[i];  // Linear region: gradient = 1
-            } else {
-                float sig = 1.0f / (1.0f + std::exp(-beta * x[i]));
-                out[i] = g[i] * sig;
-            }
-        }
-
-        self_ = Tensor();
-        return {grad_input};
+        const double beta_d = beta_, threshold_d = threshold_;
+        return {detail::pointwise_backward(self_, grad, "softplus_backward",
+                                           [beta_d, threshold_d](auto x, auto g) {
+            using T = decltype(x);
+            const T beta = static_cast<T>(beta_d);
+            if (x * beta > static_cast<T>(threshold_d)) return g;  // linear region: gradient = 1
+            T sig = T(1) / (T(1) + std::exp(-beta * x));
+            return g * sig;
+        })};
     }
     std::string name() const override { return "SoftplusBackward"; }
 };
@@ -841,9 +666,12 @@ struct AddBackward : public Node {
         if (!grad.defined()) return {Tensor(), Tensor()};
 
         Tensor grad_self = grad;
-        Tensor grad_other = grad.mul(alpha_);
+        Tensor grad_other = dbl::mul(grad, alpha_);
 
         // Handle broadcasting: sum over broadcasted dimensions
+        if (dbl::on()) {
+            return {dbl::reduce_to(grad_self, self_sizes_), dbl::reduce_to(grad_other, other_sizes_)};
+        }
         grad_self = maybe_reduce(grad_self, self_sizes_);
         grad_other = maybe_reduce(grad_other, other_sizes_);
 
@@ -851,6 +679,7 @@ struct AddBackward : public Node {
     }
 
     std::string name() const override { return "AddBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     // Reduce gradient if input was broadcast
@@ -894,8 +723,11 @@ struct SubBackward : public Node {
         if (!grad.defined()) return {Tensor(), Tensor()};
 
         Tensor grad_self = grad;
-        Tensor grad_other = grad.mul(Scalar(-alpha_.toDouble()));
+        Tensor grad_other = dbl::mul(grad, Scalar(-alpha_.toDouble()));
 
+        if (dbl::on()) {
+            return {dbl::reduce_to(grad_self, self_sizes_), dbl::reduce_to(grad_other, other_sizes_)};
+        }
         grad_self = maybe_reduce(grad_self, self_sizes_);
         grad_other = maybe_reduce(grad_other, other_sizes_);
 
@@ -903,6 +735,7 @@ struct SubBackward : public Node {
     }
 
     std::string name() const override { return "SubBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     Tensor maybe_reduce(const Tensor& grad, const std::vector<int64_t>& original_shape) {
@@ -940,6 +773,10 @@ struct MulBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor(), Tensor()};
 
+        if (dbl::on()) {
+            return {dbl::reduce_to(dbl::mul(grad, other_), self_.sizes().vec()),
+                    dbl::reduce_to(dbl::mul(grad, self_), other_.sizes().vec())};
+        }
         Tensor grad_self = grad.mul(other_);
         Tensor grad_other = grad.mul(self_);
 
@@ -947,14 +784,12 @@ struct MulBackward : public Node {
         grad_self = maybe_reduce(grad_self, self_.sizes().vec());
         grad_other = maybe_reduce(grad_other, other_.sizes().vec());
 
-        // Release saved tensors
-        self_ = Tensor();
-        other_ = Tensor();
 
         return {grad_self, grad_other};
     }
 
     std::string name() const override { return "MulBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     Tensor maybe_reduce(const Tensor& grad, const std::vector<int64_t>& original_shape) {
@@ -992,20 +827,23 @@ struct DivBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor(), Tensor()};
 
+        if (dbl::on()) {
+            Tensor gs = dbl::div(grad, other_);
+            Tensor go = dbl::neg(dbl::div(dbl::mul(grad, self_), dbl::square(other_)));
+            return {dbl::reduce_to(gs, self_.sizes().vec()), dbl::reduce_to(go, other_.sizes().vec())};
+        }
         Tensor grad_self = grad.div(other_);
         Tensor grad_other = grad.mul(self_).div(other_.square()).neg();
 
         grad_self = maybe_reduce(grad_self, self_.sizes().vec());
         grad_other = maybe_reduce(grad_other, other_.sizes().vec());
 
-        // Release saved tensors
-        self_ = Tensor();
-        other_ = Tensor();
 
         return {grad_self, grad_other};
     }
 
     std::string name() const override { return "DivBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     Tensor maybe_reduce(const Tensor& grad, const std::vector<int64_t>& original_shape) {
@@ -1045,6 +883,12 @@ struct PowBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor(), Tensor()};
 
+        if (dbl::on()) {
+            Tensor res = saved_output(result_);
+            Tensor gs = dbl::div(dbl::mul(dbl::mul(grad, exponent_), res), self_);
+            Tensor ge = dbl::mul(dbl::mul(grad, res), dbl::log(self_));
+            return {dbl::reduce_to(gs, self_.sizes().vec()), dbl::reduce_to(ge, exponent_.sizes().vec())};
+        }
         // d/da = b * a^(b-1) = b * result / a
         Tensor grad_self = grad.mul(exponent_).mul(result_).div(self_);
 
@@ -1054,15 +898,12 @@ struct PowBackward : public Node {
         grad_self = maybe_reduce(grad_self, self_.sizes().vec());
         grad_exponent = maybe_reduce(grad_exponent, exponent_.sizes().vec());
 
-        // Release saved tensors
-        self_ = Tensor();
-        exponent_ = Tensor();
-        result_ = Tensor();
 
         return {grad_self, grad_exponent};
     }
 
     std::string name() const override { return "PowBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     Tensor maybe_reduce(const Tensor& grad, const std::vector<int64_t>& original_shape) {
@@ -1099,15 +940,15 @@ struct PowScalarBackward : public Node {
 
         double exp_val = exponent_.toDouble();
         // n * a^(n-1)
-        Tensor grad_self = grad.mul(Scalar(exp_val)).mul(self_.pow(Scalar(exp_val - 1.0)));
+        Tensor grad_self = dbl::mul(dbl::mul(grad, Scalar(exp_val)),
+                                    dbl::pow(self_, Scalar(exp_val - 1.0)));
 
-        // Release saved tensor
-        self_ = Tensor();
 
         return {grad_self};
     }
 
     std::string name() const override { return "PowScalarBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -1120,6 +961,7 @@ struct AddScalarBackward : public Node {
         return {grads[0]};
     }
     std::string name() const override { return "AddScalarBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Mul scalar: d/da[a * s] = s
@@ -1131,9 +973,10 @@ struct MulScalarBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.mul(scalar_)};
+        return {dbl::mul(grad, scalar_)};
     }
     std::string name() const override { return "MulScalarBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // Div scalar: d/da[a / s] = 1/s
@@ -1145,9 +988,10 @@ struct DivScalarBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        return {grad.div(scalar_)};
+        return {dbl::div(grad, scalar_)};
     }
     std::string name() const override { return "DivScalarBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -1159,6 +1003,7 @@ struct CloneBackward : public Node {
         return {grads[0]};
     }
     std::string name() const override { return "CloneBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -1192,8 +1037,6 @@ struct LogSoftmaxBackward : public Node {
         // grad_input = grad - softmax * sum_grad
         Tensor grad_input = grad.sub(softmax_.mul(sum_grad));
 
-        // Release saved tensor
-        softmax_ = Tensor();
 
         return {grad_input};
     }
@@ -1253,7 +1096,6 @@ struct CrossEntropyBackward : public Node {
                 softmax_.data_ptr<float>(), tgt_cu.data_ptr<float>(),
                 grad_input_cu.mutable_data_ptr<float>(),
                 scale_cu, total_cu, num_classes_, ignore_index_, nullptr);
-            softmax_ = Tensor(); targets_ = Tensor();
             return {grad_input_cu};
         }
 #endif
@@ -1318,9 +1160,6 @@ struct CrossEntropyBackward : public Node {
         }
 #endif
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        softmax_ = Tensor();
-        targets_ = Tensor();
 
         return {grad_input};
     }
@@ -1363,7 +1202,6 @@ struct PrecomputedGradBackward : public Node {
             result = grad_.mul(upstream);
         }
 
-        grad_ = Tensor();  // Release saved tensor
         return {result};
     }
 
@@ -1404,7 +1242,6 @@ struct SiLUBackward : public Node {
                 grad.data_ptr<float>(), input_.data_ptr<float>(),
                 sigmoid_.data_ptr<float>(), gi.mutable_data_ptr<float>(),
                 input_.numel(), nullptr);
-            input_ = Tensor(); sigmoid_ = Tensor();
             return {gi};
         }
 #endif
@@ -1421,19 +1258,25 @@ struct SiLUBackward : public Node {
         }
 #endif
 
-        Tensor grad_input = at::empty(input_cpu.sizes());
-        const float* grad_data = grad_cpu.data_ptr<float>();
-        const float* in_data = input_cpu.data_ptr<float>();
-        const float* sig_data = sigmoid_cpu.data_ptr<float>();
-        float* result_data = grad_input.mutable_data_ptr<float>();
-
+        // float/double (other dtypes raise); dense reads of all three operands
+        input_cpu = input_cpu.contiguous();
+        sigmoid_cpu = sigmoid_cpu.contiguous();
+        if (grad_cpu.dtype() != input_cpu.dtype()) grad_cpu = grad_cpu.to(input_cpu.dtype());
+        grad_cpu = grad_cpu.contiguous();
+        Tensor grad_input = at::empty(input_cpu.sizes(), at::TensorOptions().dtype(input_cpu.dtype()));
         int64_t numel = input_cpu.numel();
-        for (int64_t i = 0; i < numel; ++i) {
-            float sig = sig_data[i];
-            float x = in_data[i];
-            // dy/dx = sigmoid(x) * (1 + x * (1 - sigmoid(x)))
-            result_data[i] = grad_data[i] * sig * (1.0f + x * (1.0f - sig));
-        }
+        PT_DISPATCH_FLOATING_TYPES(input_cpu.dtype(), "silu_backward", [&] {
+            const scalar_t* grad_data = grad_cpu.data_ptr<scalar_t>();
+            const scalar_t* in_data = input_cpu.data_ptr<scalar_t>();
+            const scalar_t* sig_data = sigmoid_cpu.data_ptr<scalar_t>();
+            scalar_t* result_data = grad_input.mutable_data_ptr<scalar_t>();
+            for (int64_t i = 0; i < numel; ++i) {
+                scalar_t sig = sig_data[i];
+                scalar_t x = in_data[i];
+                // dy/dx = sigmoid(x) * (1 + x * (1 - sigmoid(x)))
+                result_data[i] = grad_data[i] * sig * (scalar_t(1) + x * (scalar_t(1) - sig));
+            }
+        });
 
 #ifdef PT_USE_CUDA
         if (is_cuda) {
@@ -1441,9 +1284,6 @@ struct SiLUBackward : public Node {
         }
 #endif
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        input_ = Tensor();
-        sigmoid_ = Tensor();
 
         return {grad_input};
     }
@@ -1501,7 +1341,6 @@ struct RMSNormBackward : public Node {
                 grad_input_cu.mutable_data_ptr<float>(),
                 grad_w_cu.mutable_data_ptr<float>(), outer, Dn, nullptr);
             meta_cu->grad_ = grad_w_cu.getIntrusivePtr();
-            input_ = Tensor(); weight_ = Tensor(); inv_rms_ = Tensor();
             return {grad_input_cu};
         }
 #endif
@@ -1579,10 +1418,6 @@ struct RMSNormBackward : public Node {
 #endif
         meta->grad_ = grad_weight.getIntrusivePtr();
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        input_ = Tensor();
-        weight_ = Tensor();
-        inv_rms_ = Tensor();
 
         return {grad_input};
     }
@@ -1668,8 +1503,6 @@ struct ParallelScanBackward : public Node {
             }
             if (input_requires_grad_) result.push_back(grad_x_cu);
             if (gate_logits_requires_grad_) result.push_back(grad_gl_cu);
-            input_ = Tensor(); gates_ = Tensor(); gate_logits_ = Tensor();
-            base_decay_ = Tensor(); hidden_ = Tensor();
             return result;
         }
         if (fused_) {
@@ -1760,12 +1593,6 @@ struct ParallelScanBackward : public Node {
         if (input_requires_grad_) result.push_back(grad_x);
         if (gate_logits_requires_grad_) result.push_back(grad_gate_logits);
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        input_ = Tensor();
-        gates_ = Tensor();
-        gate_logits_ = Tensor();
-        base_decay_ = Tensor();
-        hidden_ = Tensor();
 
         return result;
     }
@@ -1818,7 +1645,6 @@ struct RotaryEmbeddingBackward : public Node {
                 grad.data_ptr<float>(), cos_cu.data_ptr<float>(),
                 sin_cu.data_ptr<float>(), gi_cu.mutable_data_ptr<float>(),
                 Bc, seq_len_, Dc, dim_, nullptr);
-            cos_cache_ = Tensor(); sin_cache_ = Tensor();
             return {gi_cu};
         }
 #endif
@@ -1871,9 +1697,6 @@ struct RotaryEmbeddingBackward : public Node {
         }
 #endif
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        cos_cache_ = Tensor();
-        sin_cache_ = Tensor();
 
         return {grad_input};
     }
@@ -1919,9 +1742,6 @@ struct MulTensorBackward : public Node {
             result.push_back(grad.mul(self_));
         }
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        self_ = Tensor();
-        other_ = Tensor();
 
         return result;
     }
@@ -1988,7 +1808,6 @@ struct EmbeddingBackward : public Node {
                 gw_cu.mutable_data_ptr<float>(), N_cu, embedding_dim_,
                 num_embeddings_, padding_idx_, has_padding_idx_ ? 1 : 0, nullptr);
             meta_cu->grad_ = gw_cu.getIntrusivePtr();
-            indices_ = Tensor(); weight_ = Tensor();
             return {};
         }
 #endif
@@ -2048,9 +1867,6 @@ struct EmbeddingBackward : public Node {
         // Set the gradient back to the weight tensor via metadata
         meta->grad_ = grad_weight.getIntrusivePtr();
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        indices_ = Tensor();
-        weight_ = Tensor();
 
         // Return empty - we've accumulated directly into weight.grad()
         return {};
@@ -2073,15 +1889,21 @@ struct ClampBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
-        // Gradient passes through where input was NOT clamped
-        Tensor mask = self_.ge(Scalar(min_val_)).mul(self_.le(Scalar(max_val_)));
-        // mask is Bool tensor — need to convert to float
-        Tensor mask_float = mask.to(self_.dtype());
-        auto result = grad.mul(mask_float);
-        self_ = Tensor();
+        // Gradient passes through where input was NOT clamped.
+        // The comparisons return Bool tensors; neither Bool*Bool mul nor
+        // Bool->float to() is dispatched ("Unsupported dtype: Bool"), so the
+        // float mask is built with where(cond, 1, 0).
+        auto opts = at::TensorOptions().dtype(self_.dtype()).device(self_.device());
+        Tensor one = at::ones(self_.sizes().vec(), opts);
+        Tensor zero = at::zeros(self_.sizes().vec(), opts);
+        Tensor lo = at::native::where(self_.ge(Scalar(min_val_)), one, zero);
+        Tensor hi = at::native::where(self_.le(Scalar(max_val_)), one, zero);
+        Tensor mask_float = lo.mul(hi);
+        auto result = dbl::mul(grad, mask_float);  // mask: zero derivative a.e.
         return {result};
     }
     std::string name() const override { return "ClampBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -2095,9 +1917,11 @@ struct TriuBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
+        if (dbl::on()) return {triu_autograd(grad, diagonal_)};
         return {at::native::triu(grad, diagonal_)};
     }
     std::string name() const override { return "TriuBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -2111,9 +1935,11 @@ struct TrilBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
+        if (dbl::on()) return {tril_autograd(grad, diagonal_)};
         return {at::native::tril(grad, diagonal_)};
     }
     std::string name() const override { return "TrilBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -2133,9 +1959,11 @@ struct DiagBackward : public Node {
         // If input was 2D, backward is diag() (1D -> 2D would give wrong shape)
         // If input was 1D, backward is diag() of grad
         // diag is its own adjoint: diag(diag(x)) extracts and embeds
+        if (dbl::on()) return {diag_autograd(grad, diagonal_)};
         return {at::native::diag(grad, diagonal_)};
     }
     std::string name() const override { return "DiagBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 } // namespace autograd

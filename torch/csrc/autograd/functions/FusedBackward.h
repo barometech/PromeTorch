@@ -2,6 +2,7 @@
 
 #include "torch/csrc/autograd/node.h"
 #include "aten/src/ATen/ATen.h"
+#include "torch/csrc/autograd/functions/grad_ops.h"
 #include "aten/src/ATen/native/cpu/PromeBLAS.h"
 #include "aten/src/ATen/native/cpu/hot_loops.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
@@ -44,6 +45,14 @@ struct FusedLinearBackward : public Node {
             return {Tensor(), Tensor(), Tensor()};
         }
 
+        if (dbl::on()) {
+            // create_graph: same formulas with graph-recording ops
+            Tensor gi = dbl::mm(grad, weight_);            // [M,N]@[N,K]
+            Tensor gw = dbl::mm(dbl::t(grad), input_);     // [N,M]@[M,K]
+            Tensor gb = has_bias_ ? dbl::sum(grad, 0, false) : Tensor();
+            return {gi, gw, gb};
+        }
+
         // Saved tensors from Linear forward are ALWAYS contiguous:
         //   input_ comes from user (must be contiguous for mm)
         //   weight_ comes from at::empty (always contiguous)
@@ -76,14 +85,12 @@ struct FusedLinearBackward : public Node {
             at::native::hot::col_sum(grad_data, grad_bias.mutable_data_ptr<float>(), M, N);
         }
 
-        // Release saved tensors
-        input_ = Tensor();
-        weight_ = Tensor();
 
         return {grad_input, grad_weight, grad_bias};
     }
 
     std::string name() const override { return "FusedLinearBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -124,6 +131,21 @@ struct FusedLinearReluBackward : public Node {
             return {Tensor(), Tensor(), Tensor()};
         }
 
+        if (dbl::on()) {
+            // create_graph: grad_relu = grad * (output > 0) with a constant mask
+            // (zero derivative a.e.), then the Linear formulas, graph-recording.
+            Tensor out_c = output_.contiguous();
+            Tensor mask = at::empty(out_c.sizes().vec());
+            const float* o = out_c.data_ptr<float>();
+            float* mk = mask.mutable_data_ptr<float>();
+            for (int64_t i = 0; i < mask.numel(); ++i) mk[i] = o[i] > 0.0f ? 1.0f : 0.0f;
+            Tensor gr = dbl::mul(grad, mask);
+            Tensor gi = dbl::mm(gr, weight_);
+            Tensor gw = dbl::mm(dbl::t(gr), input_);
+            Tensor gb = has_bias_ ? dbl::sum(gr, 0, false) : Tensor();
+            return {gi, gw, gb};
+        }
+
         // All saved tensors are contiguous by construction (from Linear forward).
         // Skip .contiguous() — eliminates 4 branch + potential malloc+memcpy.
         const int64_t M = input_.size(0);
@@ -161,15 +183,12 @@ struct FusedLinearReluBackward : public Node {
             at::native::hot::col_sum(gr_data, grad_bias.mutable_data_ptr<float>(), M, N);
         }
 
-        // Release saved tensors
-        input_ = Tensor();
-        weight_ = Tensor();
-        output_ = Tensor();
 
         return {grad_input, grad_weight, grad_bias};
     }
 
     std::string name() const override { return "FusedLinearReluBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -393,10 +412,6 @@ struct LowRankLinearBackward : public Node {
             at::native::hot::col_sum(grad_data, grad_bias.mutable_data_ptr<float>(), M, N);
         }
 
-        input_ = Tensor();
-        A_ = Tensor();
-        B_ = Tensor();
-        temp_ = Tensor();
 
         return {grad_input, grad_A, grad_B, grad_bias};
     }

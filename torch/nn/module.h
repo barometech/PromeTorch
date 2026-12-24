@@ -58,7 +58,16 @@ class Module : public std::enable_shared_from_this<Module> {
 public:
     Module() : training_(true), name_("Module") {}
     explicit Module(const std::string& name) : training_(true), name_(name) {}
-    virtual ~Module() = default;
+    // The tensor-level hooks installed by register_backward_hook() capture this
+    // module by raw pointer and live on the parameter tensors, which can
+    // outlive the module (a graph built before the module was destroyed): a
+    // later backward handed the user hook a dangling Module& (audit A03).
+    // They are disarmed here.
+    virtual ~Module() {
+        for (auto& kv : backward_hook_handles_) {
+            for (auto& gh : kv.second) torch::autograd::remove_hook(gh);
+        }
+    }
 
     // ========================================================================
     // Forward Pass
@@ -594,7 +603,11 @@ public:
                 });
             handles.push_back(std::move(h));
         }
-        // Recurse into submodules so one call covers the whole tree
+        // Recurse into submodules so one call covers the whole tree. Their
+        // handles are kept: remove_backward_hook() must remove them too (it
+        // used to drop them, so the hook kept firing for every submodule
+        // parameter after removal — audit A03).
+        std::vector<std::pair<std::weak_ptr<Module>, HookHandle>> sub_handles;
         for (auto& sm_name : submodule_order_) {
             auto& sm = submodules_[sm_name];
             if (!sm) continue;
@@ -604,17 +617,26 @@ public:
                     if (!*shared_hook) return Tensor();
                     return (*shared_hook)(m, p, g);
                 });
-            (void)sub_handle;  // lifetime owned by submodule; we key by id
+            sub_handles.emplace_back(std::weak_ptr<Module>(sm), sub_handle);
         }
         backward_hook_handles_[id] = std::move(handles);
+        backward_hook_sub_handles_[id] = std::move(sub_handles);
         return HookHandle(id);
     }
 
     void remove_backward_hook(const HookHandle& h) {
         auto it = backward_hook_handles_.find(h.id);
-        if (it == backward_hook_handles_.end()) return;
-        for (auto& gh : it->second) torch::autograd::remove_hook(gh);
-        backward_hook_handles_.erase(it);
+        if (it != backward_hook_handles_.end()) {
+            for (auto& gh : it->second) torch::autograd::remove_hook(gh);
+            backward_hook_handles_.erase(it);
+        }
+        auto sit = backward_hook_sub_handles_.find(h.id);
+        if (sit != backward_hook_sub_handles_.end()) {
+            for (auto& sub : sit->second) {
+                if (auto sm = sub.first.lock()) sm->remove_backward_hook(sub.second);
+            }
+            backward_hook_sub_handles_.erase(sit);
+        }
     }
 
     // ========================================================================
@@ -655,6 +677,8 @@ protected:
     std::map<int64_t, ForwardHookWithReturn> forward_hooks_with_return_;
     // id -> list of underlying tensor-level grad hooks (for removal)
     std::map<int64_t, std::vector<torch::autograd::GradHookHandle>> backward_hook_handles_;
+    // id -> the hooks the same call registered on submodules (for removal)
+    std::map<int64_t, std::vector<std::pair<std::weak_ptr<Module>, HookHandle>>> backward_hook_sub_handles_;
     inline static std::atomic<int64_t> next_hook_id_{0};
 };
 

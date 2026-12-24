@@ -119,18 +119,48 @@ void init_autograd_bindings(py::module& m) {
     }, py::arg("tensor"), py::arg("grad_tensor") = py::none(),
        py::arg("retain_graph") = false, py::arg("create_graph") = false);
 
-    // grad function (compute gradients without accumulating)
-    m.def("grad", [](const at::Tensor& output, const std::vector<at::Tensor>& inputs,
-                     py::object grad_outputs, bool retain_graph, bool create_graph) {
+    // grad function (compute gradients without accumulating into .grad)
+    // torch.autograd.grad-compatible: outputs/inputs may be a Tensor or a
+    // sequence, grad_outputs may contain None, retain_graph defaults to
+    // create_graph, allow_unused -> None for inputs not reached from outputs.
+    // Returns a tuple with None for undefined gradients (an undefined C++
+    // tensor cannot be converted to a Python Tensor).
+    m.def("grad", [](py::object outputs, py::object inputs, py::object grad_outputs,
+                     py::object retain_graph, bool create_graph, bool allow_unused) {
+        auto to_tensors = [](py::object o, const char* what) {
+            std::vector<at::Tensor> v;
+            if (py::isinstance<at::Tensor>(o)) {
+                v.push_back(o.cast<at::Tensor>());
+                return v;
+            }
+            for (auto item : o) {
+                if (item.is_none()) {
+                    throw py::type_error(std::string("grad: ") + what + " must not contain None");
+                }
+                v.push_back(item.cast<at::Tensor>());
+            }
+            return v;
+        };
+        std::vector<at::Tensor> outs = to_tensors(outputs, "outputs");
+        std::vector<at::Tensor> ins = to_tensors(inputs, "inputs");
         std::vector<at::Tensor> grad_out;
         if (!grad_outputs.is_none()) {
             if (py::isinstance<at::Tensor>(grad_outputs)) {
                 grad_out.push_back(grad_outputs.cast<at::Tensor>());
             } else {
-                grad_out = grad_outputs.cast<std::vector<at::Tensor>>();
+                for (auto item : grad_outputs) {
+                    grad_out.push_back(item.is_none() ? at::Tensor() : item.cast<at::Tensor>());
+                }
             }
         }
-        return torch::autograd::grad({output}, inputs, grad_out, retain_graph, create_graph);
+        const bool retain = retain_graph.is_none() ? create_graph : retain_graph.cast<bool>();
+        auto result = torch::autograd::grad(outs, ins, grad_out, retain, create_graph, allow_unused);
+        py::tuple out(result.size());
+        for (size_t i = 0; i < result.size(); ++i) {
+            out[i] = result[i].defined() ? py::cast(result[i]) : py::none();
+        }
+        return out;
     }, py::arg("outputs"), py::arg("inputs"), py::arg("grad_outputs") = py::none(),
-       py::arg("retain_graph") = false, py::arg("create_graph") = false);
+       py::arg("retain_graph") = py::none(), py::arg("create_graph") = false,
+       py::arg("allow_unused") = false);
 }

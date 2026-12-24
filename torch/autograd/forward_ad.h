@@ -11,11 +11,13 @@
 //   * jvp(f, primal, tangent) — Jacobian-vector product
 //
 // IMPLEMENTATION:
-//   Tangents are stored on a side-map keyed by TensorImpl*. When ops in this
-//   namespace (add/sub/mul/div/mm/matmul/relu/sigmoid/tanh/exp/log/softmax/
-//   linear) run, they query the side-map for input tangents, compute the
-//   primal via at::native::*, then compute the output tangent via the op's
-//   JVP rule and register it.
+//   Tangents are stored on a side-map keyed by TensorImpl* (plus a weak
+//   reference that detects a dead tensor whose address got reused). When ops
+//   in this namespace (add/sub/mul/div/mm/matmul/relu/sigmoid/tanh/exp/log/
+//   softmax/linear) run, they query the side-map for input tangents, compute
+//   the primal via at::native::*, then compute the output tangent via the op's
+//   JVP rule and register it. DualLevels (and therefore tangents) are per
+//   thread: a level opened in one thread is not visible in another.
 //
 // LIMITATION (documented):
 //   The user-supplied callable `f` passed to jvp() MUST use the wrapped ops
@@ -39,9 +41,12 @@
 #include "c10/macros/Macros.h"
 
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace torch {
 namespace autograd {
@@ -52,28 +57,48 @@ using at::Tensor;
 // ============================================================================
 // Side-map: TensorImpl* -> tangent Tensor, scoped to a stack of DualLevels
 // ============================================================================
+// Audit A03 / R22 fixes:
+//   * Each entry keeps a weak_ptr to the TensorImpl it was registered for. A
+//     raw address alone made a NEW tensor that happened to be allocated at the
+//     address of a dead dual tensor inherit the dead tensor's tangent.
+//   * The level stack is per thread (like GradMode): with one process-wide
+//     stack, two threads' DualLevels interleaved, one thread's tangents landed
+//     in (and were popped with) the other thread's level.
+//   * Levels are identified by a unique id and popped by id, so a level that is
+//     destroyed out of LIFO order is still removed (it used to stay "active"
+//     forever and make_dual() outside any scope silently succeeded).
 namespace detail {
 
 struct TangentMap {
-    // One map per active level. level 0 = bottom, top() = current.
-    std::vector<std::unordered_map<c10::TensorImpl*, Tensor>> levels_;
-    std::mutex mutex_;
+    struct Entry {
+        std::weak_ptr<c10::TensorImpl> owner;  // identity check for the raw key
+        Tensor tangent;
+    };
+    struct Level {
+        uint64_t id;
+        std::unordered_map<c10::TensorImpl*, Entry> map;
+    };
+    // Active levels of THIS thread; back() = current.
+    std::vector<Level> levels_;
+    uint64_t next_id_ = 1;
 
     static TangentMap& instance() {
-        static TangentMap inst;
+        static thread_local TangentMap inst;
         return inst;
     }
 
-    int push() {
-        std::lock_guard<std::mutex> g(mutex_);
-        levels_.emplace_back();
-        return static_cast<int>(levels_.size()) - 1;
+    uint64_t push() {
+        levels_.push_back(Level{next_id_++, {}});
+        return levels_.back().id;
     }
 
-    void pop(int level) {
-        std::lock_guard<std::mutex> g(mutex_);
-        if (!levels_.empty() && static_cast<int>(levels_.size()) - 1 == level) {
-            levels_.pop_back();
+    void pop(uint64_t level_id) {
+        for (auto it = levels_.end(); it != levels_.begin();) {
+            --it;
+            if (it->id == level_id) {
+                levels_.erase(it);
+                return;
+            }
         }
     }
 
@@ -83,27 +108,32 @@ struct TangentMap {
 
     bool has_active_level() const { return !levels_.empty(); }
 
-    void set(c10::TensorImpl* impl, const Tensor& tangent) {
-        if (!impl) return;
-        std::lock_guard<std::mutex> g(mutex_);
-        if (levels_.empty()) return;
-        levels_.back()[impl] = tangent;
+    void set(const Tensor& t, const Tensor& tangent) {
+        if (!t.defined() || levels_.empty()) return;
+        levels_.back().map[t.unsafeGetTensorImpl()] =
+            Entry{std::weak_ptr<c10::TensorImpl>(t.getIntrusivePtr()), tangent};
+    }
+
+    const Entry* find_live(c10::TensorImpl* impl) {
+        if (!impl || levels_.empty()) return nullptr;
+        auto& top = levels_.back().map;
+        auto it = top.find(impl);
+        if (it == top.end()) return nullptr;
+        auto owner = it->second.owner.lock();
+        if (!owner || owner.get() != impl) {
+            top.erase(it);  // registered tensor is dead: its address was reused
+            return nullptr;
+        }
+        return &it->second;
     }
 
     Tensor get(c10::TensorImpl* impl) {
-        if (!impl) return Tensor();
-        std::lock_guard<std::mutex> g(mutex_);
-        if (levels_.empty()) return Tensor();
-        auto& top = levels_.back();
-        auto it = top.find(impl);
-        return it == top.end() ? Tensor() : it->second;
+        const Entry* e = find_live(impl);
+        return e ? e->tangent : Tensor();
     }
 
     bool has(c10::TensorImpl* impl) {
-        if (!impl) return false;
-        std::lock_guard<std::mutex> g(mutex_);
-        if (levels_.empty()) return false;
-        return levels_.back().count(impl) > 0;
+        return find_live(impl) != nullptr;
     }
 };
 
@@ -131,25 +161,34 @@ inline bool any_has_tangent(std::initializer_list<const Tensor*> ts) {
 
 // Register a tangent on out (only if a level is active and any input had one).
 inline Tensor& attach_tangent(Tensor& out, const Tensor& tangent) {
-    TangentMap::instance().set(out.unsafeGetTensorImpl(), tangent);
+    TangentMap::instance().set(out, tangent);
     return out;
 }
 
 } // namespace detail
 
 // ============================================================================
-// DualLevel — RAII scope for a forward-AD context
+// DualLevel — RAII scope for a forward-AD context (per thread)
 // ============================================================================
 class DualLevel {
 public:
     DualLevel() { level_ = detail::TangentMap::instance().push(); }
-    ~DualLevel() { detail::TangentMap::instance().pop(level_); }
-    int level() const { return level_; }
+    ~DualLevel() { exit(); }
+    // Pops the level (idempotent). Needed by bindings whose scope end is an
+    // explicit call (Python __exit__) rather than a C++ destructor.
+    void exit() {
+        if (active_) {
+            detail::TangentMap::instance().pop(level_);
+            active_ = false;
+        }
+    }
+    uint64_t level() const { return level_; }
 
     DualLevel(const DualLevel&) = delete;
     DualLevel& operator=(const DualLevel&) = delete;
 private:
-    int level_;
+    uint64_t level_;
+    bool active_ = true;
 };
 
 // ============================================================================
@@ -162,7 +201,7 @@ inline Tensor make_dual(const Tensor& primal, const Tensor& tangent) {
                  "make_dual: primal and tangent must have matching shapes");
     PT_CHECK_MSG(detail::TangentMap::instance().has_active_level(),
                  "make_dual: must be called inside a DualLevel scope");
-    detail::TangentMap::instance().set(primal.unsafeGetTensorImpl(), tangent);
+    detail::TangentMap::instance().set(primal, tangent);
     return primal;
 }
 
@@ -411,6 +450,14 @@ inline Tensor jvp(std::function<Tensor(Tensor)> f,
     DualLevel lvl;
     Tensor x = make_dual(primal, tangent);
     Tensor y = f(x);
+    // An output without a tangent means f used ops that do not propagate
+    // forward-mode tangents (only the ops of this namespace do). unpack_dual()
+    // reports a zero tangent for such a tensor, which here would be a silently
+    // wrong JVP (audit A03, R22): refuse, like the Python binding.
+    PT_CHECK_MSG(detail::TangentMap::instance().has(y.unsafeGetTensorImpl()),
+                 "jvp: the output of f carries no forward-mode tangent; f must be built "
+                 "from torch::autograd::forward_ad ops (ordinary Tensor ops do not "
+                 "propagate tangents)");
     auto unpacked = unpack_dual(y);
     return unpacked.tangent;  // == df/dx . v
 }

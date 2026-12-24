@@ -2,6 +2,7 @@
 
 #include "torch/csrc/autograd/node.h"
 #include "aten/src/ATen/ATen.h"
+#include "torch/csrc/autograd/functions/grad_ops.h"
 
 namespace torch {
 namespace autograd {
@@ -31,20 +32,19 @@ struct MmBackward : public Node {
         auto& grad = grads[0];  // grad_C [M, N]
         if (!grad.defined()) return {Tensor(), Tensor()};
 
+        if (dbl::on()) return {dbl::mm(grad, dbl::t(other_)), dbl::mm(dbl::t(self_), grad)};
         // grad_A = grad_C @ B^T
         Tensor grad_self = grad.mm(other_.t());
 
         // grad_B = A^T @ grad_C
         Tensor grad_other = self_.t().mm(grad);
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        self_ = Tensor();
-        other_ = Tensor();
 
         return {grad_self, grad_other};
     }
 
     std::string name() const override { return "MmBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -70,20 +70,22 @@ struct MvBackward : public Node {
         auto& grad = grads[0];  // grad_y [M]
         if (!grad.defined()) return {Tensor(), Tensor()};
 
+        if (dbl::on()) {
+            return {dbl::mm(dbl::unsqueeze(grad, 1), dbl::unsqueeze(vec_, 0)),
+                    dbl::mv(dbl::t(self_), grad)};
+        }
         // grad_A = outer(grad_y, x) [M, N]
         Tensor grad_self = at::native::outer(grad, vec_);
 
         // grad_x = A^T @ grad_y [N]
         Tensor grad_vec = self_.t().mv(grad);
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        self_ = Tensor();
-        vec_ = Tensor();
 
         return {grad_self, grad_vec};
     }
 
     std::string name() const override { return "MvBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -109,6 +111,10 @@ struct BmmBackward : public Node {
         auto& grad = grads[0];  // grad_C [B, M, N]
         if (!grad.defined()) return {Tensor(), Tensor()};
 
+        if (dbl::on()) {
+            return {dbl::bmm(grad, dbl::transpose(other_, 1, 2)),
+                    dbl::bmm(dbl::transpose(self_, 1, 2), grad)};
+        }
         // grad_A = grad_C @ B^T (B transposed along last two dims)
         // B^T shape: [B, N, K]
         Tensor other_t = other_.transpose(1, 2);
@@ -119,14 +125,12 @@ struct BmmBackward : public Node {
         Tensor self_t = self_.transpose(1, 2);
         Tensor grad_other = self_t.bmm(grad);
 
-        // CRITICAL: Release saved tensors to prevent memory leak!
-        self_ = Tensor();
-        other_ = Tensor();
 
         return {grad_self, grad_other};
     }
 
     std::string name() const override { return "BmmBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -152,6 +156,8 @@ struct DotBackward : public Node {
         auto& grad = grads[0];  // scalar
         if (!grad.defined()) return {Tensor(), Tensor()};
 
+        // create_graph: item() would cut the graph of grad
+        if (dbl::on()) return {dbl::mul(other_, grad), dbl::mul(self_, grad)};
         double grad_val = grad.item().toDouble();
 
         // grad_a = grad_c * b
@@ -160,14 +166,12 @@ struct DotBackward : public Node {
         // grad_b = grad_c * a
         Tensor grad_other = self_.mul(at::Scalar(grad_val));
 
-        // Release saved tensors
-        self_ = Tensor();
-        other_ = Tensor();
 
         return {grad_self, grad_other};
     }
 
     std::string name() const override { return "DotBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -195,6 +199,7 @@ struct MatmulBackward : public Node {
 
         variable_list result;
 
+        if (dbl::on() && self_dim_ <= 2 && other_dim_ <= 2) return differentiable_backward(grad);
         // Dispatch based on input dimensions
         // (same logic as forward matmul)
 
@@ -228,16 +233,29 @@ struct MatmulBackward : public Node {
             result = {Tensor(), Tensor()};
         }
 
-        // Release saved tensors
-        self_ = Tensor();
-        other_ = Tensor();
 
         return result;
     }
 
     std::string name() const override { return "MatmulBackward"; }
 
+    // create_graph support for the 1-D/2-D cases (batched: kUnsupported ->
+    // explicit error on double backward).
+    DoubleBackward double_backward() const override {
+        return (self_dim_ <= 2 && other_dim_ <= 2) ? DoubleBackward::kSupported
+                                                   : DoubleBackward::kUnsupported;
+    }
+
 private:
+    variable_list differentiable_backward(const Tensor& grad) {
+        if (self_dim_ == 1 && other_dim_ == 1) return {dbl::mul(other_, grad), dbl::mul(self_, grad)};
+        if (self_dim_ == 2 && other_dim_ == 1)
+            return {dbl::mm(dbl::unsqueeze(grad, 1), dbl::unsqueeze(other_, 0)), dbl::mv(dbl::t(self_), grad)};
+        if (self_dim_ == 1 && other_dim_ == 2)
+            return {dbl::mv(other_, grad), dbl::mm(dbl::unsqueeze(self_, 1), dbl::unsqueeze(grad, 0))};
+        return {dbl::mm(grad, dbl::t(other_)), dbl::mm(dbl::t(self_), grad)};
+    }
+
     variable_list dot_backward(const Tensor& grad) {
         double grad_val = grad.item().toDouble();
         return {other_.mul(at::Scalar(grad_val)), self_.mul(at::Scalar(grad_val))};
@@ -372,9 +390,6 @@ struct OuterBackward : public Node {
         // grad_b[j] = sum_i(grad_C[i,j] * a[i]) = grad_C^T @ a = a^T @ grad_C
         Tensor grad_other = grad.t().mv(self_);
 
-        // Release saved tensors
-        self_ = Tensor();
-        other_ = Tensor();
 
         return {grad_self, grad_other};
     }
@@ -432,10 +447,6 @@ struct AddmmBackward : public Node {
         // grad_B = alpha * A^T @ grad_C
         Tensor grad_mat2 = mat1_.t().mm(grad).mul(alpha_);
 
-        // Release saved tensors
-        self_ = Tensor();
-        mat1_ = Tensor();
-        mat2_ = Tensor();
 
         return {grad_self, grad_mat1, grad_mat2};
     }
@@ -461,10 +472,11 @@ struct TransposeBackward : public Node {
         if (!grad.defined()) return {Tensor()};
 
         // Transpose back
-        return {grad.transpose(dim0_, dim1_)};
+        return {dbl::transpose(grad, dim0_, dim1_)};
     }
 
     std::string name() const override { return "TransposeBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 };
 
 // ============================================================================
@@ -569,7 +581,6 @@ struct InverseBackward : public Node {
         Tensor inv_t = result_.t();
         Tensor result = inv_t.mm(grad).mm(inv_t).neg();
 
-        result_ = Tensor();
         return {result};
     }
 
@@ -604,8 +615,6 @@ struct DetBackward : public Node {
         Tensor inv_t = at::native::inverse(self_).t();
         Tensor result = inv_t.mul(at::Scalar(grad_val * det_val));
 
-        self_ = Tensor();
-        det_val_ = Tensor();
         return {result};
     }
 
@@ -649,7 +658,6 @@ struct CholeskyBackward : public Node {
         // Symmetrize
         result = result.add(result.t()).mul(at::Scalar(0.5));
 
-        L_ = Tensor();
         return {result};
     }
 
@@ -672,11 +680,14 @@ struct TraceBackward : public Node {
 
         double g = grad.item().toDouble();
         int64_t n = std::min(rows_, cols_);
-        Tensor result = at::zeros({rows_, cols_});
-        float* data = result.mutable_data_ptr<float>();
-        for (int64_t i = 0; i < n; ++i) {
-            data[i * cols_ + i] = static_cast<float>(g);
-        }
+        // in the gradient's dtype (was always Float, audit A03 / A05-018)
+        Tensor result = at::zeros({rows_, cols_}, at::TensorOptions().dtype(grad.dtype()));
+        PT_DISPATCH_FLOATING_TYPES(result.dtype(), "trace_backward", [&] {
+            scalar_t* data = result.mutable_data_ptr<scalar_t>();
+            for (int64_t i = 0; i < n; ++i) {
+                data[i * cols_ + i] = static_cast<scalar_t>(g);
+            }
+        });
         return {result};
     }
 

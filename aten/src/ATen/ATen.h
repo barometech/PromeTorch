@@ -39,6 +39,7 @@
 #include "torch/csrc/autograd/node_pool.h"
 #include "torch/csrc/autograd/autograd_meta.h"
 #include "torch/csrc/autograd/autograd.h"  // for Node::add_input_metadata definition
+#include "torch/csrc/autograd/functions/grad_ops.h"
 
 // ---------------------------------------------------------------------------
 // Lightweight backward nodes for Tensor::add/sub/mul/div
@@ -60,6 +61,10 @@ struct TensorAddBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {at::Tensor(), at::Tensor()};
+        if (dbl::on()) {
+            return {dbl::reduce_to(grad, self_sizes_),
+                    dbl::reduce_to(dbl::mul(grad, alpha_), other_sizes_)};
+        }
         at::Tensor grad_self = grad;
         at::Tensor grad_other = at::native::mul(grad, alpha_);
         grad_self = reduce_grad(grad_self, self_sizes_);
@@ -68,6 +73,7 @@ struct TensorAddBackward : public Node {
     }
 
     std::string name() const override { return "TensorAddBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     at::Tensor reduce_grad(const at::Tensor& grad, const std::vector<int64_t>& shape) {
@@ -94,6 +100,10 @@ struct TensorSubBackward : public Node {
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {at::Tensor(), at::Tensor()};
+        if (dbl::on()) {
+            return {dbl::reduce_to(grad, self_sizes_),
+                    dbl::reduce_to(dbl::mul(grad, at::Scalar(-alpha_.toDouble())), other_sizes_)};
+        }
         at::Tensor grad_self = grad;
         at::Tensor neg_alpha = at::native::mul(grad, at::Scalar(-alpha_.toDouble()));
         at::Tensor grad_other = neg_alpha;
@@ -103,6 +113,7 @@ struct TensorSubBackward : public Node {
     }
 
     std::string name() const override { return "TensorSubBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     at::Tensor reduce_grad(const at::Tensor& grad, const std::vector<int64_t>& shape) {
@@ -127,15 +138,25 @@ struct TensorMulBackward : public Node {
         : saved_self_(self), saved_other_(other),
           self_sizes_(self.sizes().vec()), other_sizes_(other.sizes().vec()) {}
 
+    void release_saved_tensors() override {
+        saved_self_ = at::Tensor();
+        saved_other_ = at::Tensor();
+    }
+
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {at::Tensor(), at::Tensor()};
+        if (dbl::on()) {
+            return {dbl::reduce_to(dbl::mul(grad, saved_other_), self_sizes_),
+                    dbl::reduce_to(dbl::mul(grad, saved_self_), other_sizes_)};
+        }
         at::Tensor grad_self = reduce_grad(at::native::mul(grad, saved_other_), self_sizes_);
         at::Tensor grad_other = reduce_grad(at::native::mul(grad, saved_self_), other_sizes_);
         return {grad_self, grad_other};
     }
 
     std::string name() const override { return "TensorMulBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     at::Tensor reduce_grad(const at::Tensor& grad, const std::vector<int64_t>& shape) {
@@ -160,9 +181,19 @@ struct TensorDivBackward : public Node {
         : saved_self_(self), saved_other_(other),
           self_sizes_(self.sizes().vec()), other_sizes_(other.sizes().vec()) {}
 
+    void release_saved_tensors() override {
+        saved_self_ = at::Tensor();
+        saved_other_ = at::Tensor();
+    }
+
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
         if (!grad.defined()) return {at::Tensor(), at::Tensor()};
+        if (dbl::on()) {
+            at::Tensor gs = dbl::div(grad, saved_other_);
+            at::Tensor go = dbl::neg(dbl::div(dbl::mul(grad, saved_self_), dbl::square(saved_other_)));
+            return {dbl::reduce_to(gs, self_sizes_), dbl::reduce_to(go, other_sizes_)};
+        }
         at::Tensor grad_self = reduce_grad(at::native::div(grad, saved_other_), self_sizes_);
         at::Tensor other_sq = at::native::mul(saved_other_, saved_other_);
         at::Tensor grad_other = reduce_grad(at::native::mul(
@@ -172,6 +203,7 @@ struct TensorDivBackward : public Node {
     }
 
     std::string name() const override { return "TensorDivBackward"; }
+    DoubleBackward double_backward() const override { return DoubleBackward::kSupported; }
 
 private:
     at::Tensor reduce_grad(const at::Tensor& grad, const std::vector<int64_t>& shape) {

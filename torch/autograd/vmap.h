@@ -10,23 +10,34 @@
 // Example:
 //   auto y = torch::autograd::vmap([](at::Tensor x){ return x.mul(2); }, x);
 //
+// Semantics (torch.vmap-compatible for the loop-able subset):
+//   * f receives x.select(in_dim, i): the batch axis is MOVED (movedim), the
+//     order of every other axis is preserved. The previous implementation
+//     swapped axes (transpose(0, in_dim)), which reversed the non-batch axes
+//     for rank >= 3 / in_dim >= 2 and silently fed f transposed slices
+//     (audit A03, R18).
+//   * the batch axis of the result is placed at out_dim by movedim as well.
+//   * f is called serially, in batch order 0..B-1, on the calling thread
+//     (f may capture state, use autograd, throw; the Python binding holds the
+//     GIL). Exceptions from f propagate to the caller. The former automatic
+//     OpenMP parallel loop contradicted this contract: an exception escaping
+//     the parallel region called std::terminate, stateful f raced, and grad
+//     mode (thread-local) differed on worker threads.
+//   * autograd: slicing, stacking and axis moves are recorded, so gradients
+//     flow from the vmap result back to the inputs (grad-of-vmap).
+//   * a zero-length batch axis is rejected (output shape cannot be inferred).
+//
 // Notes:
 //   * CPU-only path (Elbrus-friendly), no CUDA dependency.
-//   * Optional OpenMP parallelism over the batch axis when _OPENMP is defined
-//     and f is thread-safe.  By default we run serially because the user's f
-//     may capture state we cannot reason about.
 // ============================================================================
 
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/native/cpu/ShapeOps.h"
+#include "torch/csrc/autograd/autograd.h"
 #include "c10/macros/Macros.h"
 
 #include <functional>
 #include <vector>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace torch {
 namespace autograd {
@@ -41,24 +52,44 @@ inline int64_t vmap_normalize_dim(int64_t dim, int64_t ndim, const char* what) {
     return d;
 }
 
-// Move `from` axis to position 0 by transposing.
-inline at::Tensor move_dim_to_front(const at::Tensor& t, int64_t from) {
-    if (from == 0) return t;
-    return at::native::transpose(t, 0, from);
+// torch.movedim(t, from, to) for a single axis: adjacent transposes keep the
+// relative order of all other axes. Every step is an autograd-recorded view.
+inline at::Tensor vmap_movedim(const at::Tensor& t, int64_t from, int64_t to) {
+    at::Tensor r = t;
+    if (from < to) {
+        for (int64_t d = from; d < to; ++d) r = transpose_autograd(r, d, d + 1);
+    } else {
+        for (int64_t d = from; d > to; --d) r = transpose_autograd(r, d, d - 1);
+    }
+    return r;
 }
 
-// Move axis 0 of `t` to position `to` (in the output's coordinate system).
+// Move `from` axis to position 0 (movedim semantics).
+inline at::Tensor move_dim_to_front(const at::Tensor& t, int64_t from) {
+    if (from == 0) return t;
+    return vmap_movedim(t, from, 0);
+}
+
+// Move axis 0 of `t` to position `to` (in the output's coordinate system,
+// negative values count from the end of the output).
 inline at::Tensor move_front_to_dim(const at::Tensor& t, int64_t to) {
-    if (to == 0) return t;
     int64_t ndim = t.dim();
     int64_t d = to < 0 ? to + ndim : to;
     PT_CHECK_MSG(d >= 0 && d < ndim,
         "vmap: out_dim ", to, " out of range for output with ", ndim, " dims");
-    // Transpose 0 <-> d. For >2 dims this is not the same as a full roll, but
-    // it correctly places the batch axis at position d when the user only
-    // cares about which axis carries the batch.  For a true "roll" semantic
-    // see torch.movedim — left as a future enhancement.
-    return at::native::transpose(t, 0, d);
+    if (d == 0) return t;
+    return vmap_movedim(t, 0, d);
+}
+
+// Stack along a new leading axis; records autograd when any slice needs it.
+inline at::Tensor vmap_stack_front(const std::vector<at::Tensor>& outs) {
+    bool needs_grad = false;
+    for (const auto& o : outs) needs_grad = needs_grad || compute_requires_grad(o);
+    if (!needs_grad) return at::native::stack(outs, /*dim=*/0);
+    std::vector<at::Tensor> parts;
+    parts.reserve(outs.size());
+    for (const auto& o : outs) parts.push_back(unsqueeze_autograd(o, 0));
+    return cat_autograd(parts, 0);
 }
 
 } // namespace detail
@@ -77,41 +108,27 @@ inline at::Tensor vmap(std::function<at::Tensor(at::Tensor)> f,
     int64_t ndim = input.dim();
     int64_t in_d = detail::vmap_normalize_dim(in_dim, ndim, "in_dim");
     int64_t batch = input.size(in_d);
-    PT_CHECK_MSG(batch >= 0, "vmap: negative batch size");
+    PT_CHECK_MSG(batch > 0,
+        "vmap: input had zero-length batch dim, cannot infer output shape");
 
     // Move batch dim to front for uniform slicing.
     at::Tensor x = detail::move_dim_to_front(input, in_d);
 
     std::vector<at::Tensor> outs(static_cast<size_t>(batch));
-
-#if defined(_OPENMP)
-    // Each iteration calls user f on an independent slice; parallelize when
-    // the user opted in to OpenMP.  We don't enforce thread-safety of f —
-    // if f is not safe, the user can simply not link OpenMP.
-    #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < batch; ++i) {
-        at::Tensor slice = x.select(0, i);
+        at::Tensor slice = select_autograd(x, 0, i);
         outs[static_cast<size_t>(i)] = f(slice);
     }
-#else
-    for (int64_t i = 0; i < batch; ++i) {
-        at::Tensor slice = x.select(0, i);
-        outs[static_cast<size_t>(i)] = f(slice);
-    }
-#endif
 
-    PT_CHECK_MSG(!outs.empty(),
-        "vmap: input had zero-length batch dim, cannot infer output shape");
     for (size_t i = 0; i < outs.size(); ++i) {
         PT_CHECK_MSG(outs[i].defined(),
             "vmap: f returned undefined tensor at batch index ", i);
-        PT_CHECK_MSG(outs[i].dim() == outs[0].dim(),
-            "vmap: f returned tensors with mismatched dim at index ", i,
-            ": expected ", outs[0].dim(), ", got ", outs[i].dim());
+        PT_CHECK_MSG(outs[i].sizes() == outs[0].sizes(),
+            "vmap: f returned tensors with mismatched shapes at index ", i);
     }
 
     // Stack along axis 0, then move that axis to out_dim.
-    at::Tensor stacked = at::native::stack(outs, /*dim=*/0);
+    at::Tensor stacked = detail::vmap_stack_front(outs);
     return detail::move_front_to_dim(stacked, out_dim);
 }
 
@@ -152,39 +169,27 @@ inline at::Tensor vmap(std::function<at::Tensor(std::vector<at::Tensor>)> f,
         fronted.push_back(detail::move_dim_to_front(t, d));
     }
 
-    PT_CHECK_MSG(batch >= 0, "vmap: could not determine batch size");
+    PT_CHECK_MSG(batch > 0,
+        "vmap: inputs had zero-length batch dim, cannot infer output shape");
 
     std::vector<at::Tensor> outs(static_cast<size_t>(batch));
-
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < batch; ++i) {
         std::vector<at::Tensor> slices;
         slices.reserve(fronted.size());
         for (const auto& tf : fronted) {
-            slices.push_back(tf.select(0, i));
+            slices.push_back(select_autograd(tf, 0, i));
         }
         outs[static_cast<size_t>(i)] = f(std::move(slices));
     }
-#else
-    for (int64_t i = 0; i < batch; ++i) {
-        std::vector<at::Tensor> slices;
-        slices.reserve(fronted.size());
-        for (const auto& tf : fronted) {
-            slices.push_back(tf.select(0, i));
-        }
-        outs[static_cast<size_t>(i)] = f(std::move(slices));
-    }
-#endif
 
     for (size_t i = 0; i < outs.size(); ++i) {
         PT_CHECK_MSG(outs[i].defined(),
             "vmap: f returned undefined tensor at batch index ", i);
-        PT_CHECK_MSG(outs[i].dim() == outs[0].dim(),
-            "vmap: f returned tensors with mismatched dim at index ", i);
+        PT_CHECK_MSG(outs[i].sizes() == outs[0].sizes(),
+            "vmap: f returned tensors with mismatched shapes at index ", i);
     }
 
-    at::Tensor stacked = at::native::stack(outs, /*dim=*/0);
+    at::Tensor stacked = detail::vmap_stack_front(outs);
     return detail::move_front_to_dim(stacked, out_dim);
 }
 
