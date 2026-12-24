@@ -1,10 +1,15 @@
 #pragma once
 
 #include "aten/src/ATen/ATen.h"
+#include <algorithm>
 #include <vector>
 #include <memory>
 #include <optional>
 #include <functional>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <string>
 
 namespace torch {
 namespace data {
@@ -257,21 +262,29 @@ random_split(
     double train_ratio,
     bool shuffle = true
 ) {
+    // NaN fails this check as well; a ratio outside [0, 1] used to build
+    // iterators past the end of `indices` (out-of-bounds read).
+    if (!(train_ratio >= 0.0 && train_ratio <= 1.0)) {
+        throw std::invalid_argument(
+            "random_split: train_ratio must be within [0, 1], got " + std::to_string(train_ratio));
+    }
     size_t total = dataset->size();
-    size_t train_size = static_cast<size_t>(total * train_ratio);
+    size_t train_size = std::min(total, static_cast<size_t>(total * train_ratio));
 
     std::vector<size_t> indices(total);
     for (size_t i = 0; i < total; ++i) {
         indices[i] = i;
     }
 
-    if (shuffle) {
-        // Simple Fisher-Yates shuffle
-        std::random_device rd;
-        std::mt19937 gen(rd());
+    if (shuffle && total > 1) {  // total == 0 used to start the loop at SIZE_MAX
+        // Fisher-Yates driven by the default generator: at::manual_seed() makes
+        // the split reproducible, so a resumed run re-creates the same train/val
+        // partition instead of leaking validation samples into training.
+        auto& gen = at::Generator::getDefault();
+        std::lock_guard<std::mutex> lock(gen.mutex());
         for (size_t i = total - 1; i > 0; --i) {
             std::uniform_int_distribution<size_t> dist(0, i);
-            std::swap(indices[i], indices[dist(gen)]);
+            std::swap(indices[i], indices[dist(gen.engine())]);
         }
     }
 

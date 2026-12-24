@@ -85,18 +85,14 @@ public:
         if (in_proj_weight && in_proj_weight->defined()) {
             Tensor w = in_proj_weight->data();
             float* data = w.mutable_data_ptr<float>();
-            for (int64_t i = 0; i < w.numel(); ++i) {
-                data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-            }
+            init::detail::uniform_fill(data, w.numel(), -bound, bound);
         }
 
         auto* out_proj_weight = get_parameter("out_proj.weight");
         if (out_proj_weight && out_proj_weight->defined()) {
             Tensor w = out_proj_weight->data();
             float* data = w.mutable_data_ptr<float>();
-            for (int64_t i = 0; i < w.numel(); ++i) {
-                data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-            }
+            init::detail::uniform_fill(data, w.numel(), -bound, bound);
         }
 
         if (bias_) {
@@ -503,12 +499,13 @@ private:
         float* data = result.mutable_data_ptr<float>();
         float scale = 1.0f / (1.0f - static_cast<float>(p));
 
-        std::random_device rd;
-        std::mt19937 gen(rd());
+        // default generator: controlled by at::manual_seed / get_rng_state
+        auto& gen = at::Generator::getDefault();
+        std::lock_guard<std::mutex> rng_lock(gen.mutex());
         std::bernoulli_distribution dist(1.0 - p);
 
         for (int64_t i = 0; i < result.numel(); ++i) {
-            if (dist(gen)) {
+            if (dist(gen.engine())) {
                 data[i] *= scale;
             } else {
                 data[i] = 0.0f;

@@ -78,9 +78,7 @@ public:
         if (weight && weight->defined()) {
             Tensor w = weight->data();
             float* data = w.mutable_data_ptr<float>();
-            for (int64_t i = 0; i < w.numel(); ++i) {
-                data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-            }
+            init::detail::uniform_fill(data, w.numel(), -bound, bound);
         }
 
         if (has_bias_) {
@@ -88,9 +86,7 @@ public:
             if (bias && bias->defined()) {
                 Tensor b = bias->data();
                 float* data = b.mutable_data_ptr<float>();
-                for (int64_t i = 0; i < b.numel(); ++i) {
-                    data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-                }
+                init::detail::uniform_fill(data, b.numel(), -bound, bound);
             }
         }
     }
@@ -316,9 +312,7 @@ public:
         if (weight && weight->defined()) {
             Tensor w = weight->data();
             float* data = w.mutable_data_ptr<float>();
-            for (int64_t i = 0; i < w.numel(); ++i) {
-                data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-            }
+            init::detail::uniform_fill(data, w.numel(), -bound, bound);
         }
 
         if (has_bias_) {
@@ -326,9 +320,7 @@ public:
             if (bias && bias->defined()) {
                 Tensor b = bias->data();
                 float* data = b.mutable_data_ptr<float>();
-                for (int64_t i = 0; i < b.numel(); ++i) {
-                    data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-                }
+                init::detail::uniform_fill(data, b.numel(), -bound, bound);
             }
         }
     }
@@ -451,9 +443,7 @@ private:
         if (weight && weight->defined()) {
             Tensor w = weight->data();
             float* data = w.mutable_data_ptr<float>();
-            for (int64_t i = 0; i < w.numel(); ++i) {
-                data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-            }
+            init::detail::uniform_fill(data, w.numel(), -bound, bound);
         }
 
         if (has_bias_) {
@@ -461,9 +451,7 @@ private:
             if (bias && bias->defined()) {
                 Tensor b = bias->data();
                 float* data = b.mutable_data_ptr<float>();
-                for (int64_t i = 0; i < b.numel(); ++i) {
-                    data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-                }
+                init::detail::uniform_fill(data, b.numel(), -bound, bound);
             }
         }
     }
@@ -589,17 +577,13 @@ public:
         auto* A_param = get_parameter("A");
         if (A_param && A_param->defined()) {
             float* data = A_param->data().mutable_data_ptr<float>();
-            for (int64_t i = 0; i < A_param->data().numel(); ++i) {
-                data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound_A);
-            }
+            init::detail::uniform_fill(data, A_param->data().numel(), -bound_A, bound_A);
         }
 
         auto* B_param = get_parameter("B");
         if (B_param && B_param->defined()) {
             float* data = B_param->data().mutable_data_ptr<float>();
-            for (int64_t i = 0; i < B_param->data().numel(); ++i) {
-                data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound_B);
-            }
+            init::detail::uniform_fill(data, B_param->data().numel(), -bound_B, bound_B);
         }
 
         if (has_bias_) {
@@ -607,9 +591,7 @@ public:
             auto* bias_param = get_parameter("bias");
             if (bias_param && bias_param->defined()) {
                 float* data = bias_param->data().mutable_data_ptr<float>();
-                for (int64_t i = 0; i < bias_param->data().numel(); ++i) {
-                    data[i] = static_cast<float>((2.0 * ::rand() / RAND_MAX - 1.0) * bound);
-                }
+                init::detail::uniform_fill(data, bias_param->data().numel(), -bound, bound);
             }
         }
     }

@@ -1753,10 +1753,9 @@ inline Tensor scaled_dot_product_attention_autograd(
     drop_mask = at::empty({B, H, N_q, N_k},
                           at::TensorOptions().dtype(c10::ScalarType::Float));
 
-    // Seed the dropout RNG deterministically per-call (OK for backward since we
-    // save the mask; seed value itself does not need to be persisted).
-    static std::random_device s_rd;
-    uint64_t seed = (uint64_t)s_rd() | ((uint64_t)s_rd() << 32);
+    // Per-call dropout seed drawn from the default generator (at::manual_seed
+    // controls it); the mask itself is saved for backward.
+    uint64_t seed = at::Generator::getDefault().random_u64();
 
     Tensor out_canonical = at::native::sdpa_forward_cpu_impl(
         qc, kc, vc, attn_mask, dropout_p, is_causal, softmax_scale,

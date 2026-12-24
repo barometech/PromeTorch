@@ -1,14 +1,29 @@
 #pragma once
 
+#include "aten/src/ATen/core/TensorFactory.h"  // at::Generator (default RNG)
+
 #include <vector>
 #include <random>
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace torch {
 namespace data {
+
+// Seeding of the random samplers below:
+//   * explicit `seed`: the sampler owns an engine seeded once; successive
+//     epochs continue that private stream (reproducible across runs);
+//   * no seed: every epoch (reset()) draws a fresh seed from
+//     at::Generator::getDefault() (PyTorch RandomSampler semantics), so
+//     at::manual_seed() controls the order and at::get_rng_state() /
+//     set_rng_state() capture it for checkpoint/resume. Construction itself
+//     consumes no random numbers.
 
 // ============================================================================
 // Sampler - Base class for all samplers
@@ -131,6 +146,10 @@ private:
 //
 // With replacement=true, samples indices randomly with replacement,
 // potentially sampling the same index multiple times.
+//
+// Without replacement and num_samples > size, consecutive independent
+// permutations of [0, size) are concatenated (PyTorch RandomSampler
+// semantics). Drawing num_samples > 0 indices from size == 0 is rejected.
 
 class RandomSampler : public Sampler {
 public:
@@ -143,22 +162,28 @@ public:
         : size_(size)
         , replacement_(replacement)
         , num_samples_(num_samples.value_or(size))
-        , gen_(seed.value_or(std::random_device{}()))
+        , explicit_seed_(seed.has_value())
+        , gen_(seed.value_or(0))
         , current_(0)
     {
-        if (!replacement) {
-            shuffle_indices();
+        if (size_ == 0 && num_samples_ > 0) {
+            throw std::invalid_argument(
+                "RandomSampler: cannot draw num_samples=" + std::to_string(num_samples_) +
+                " indices from an empty dataset");
+        }
+        if (explicit_seed_) {
+            begin_epoch();  // a seeded sampler is usable without reset() (legacy behaviour)
         }
     }
 
     void reset() override {
-        current_ = 0;
-        if (!replacement_) {
-            shuffle_indices();
-        }
+        begin_epoch();
     }
 
     std::optional<size_t> next() override {
+        if (!ready_) {
+            begin_epoch();  // next() used without a prior reset()/begin()
+        }
         if (current_ >= num_samples_) {
             return std::nullopt;
         }
@@ -168,7 +193,13 @@ public:
             ++current_;
             return dist(gen_);
         } else {
-            return indices_[current_++];
+            // num_samples > size: every `size` draws start a fresh permutation
+            const size_t pos = current_ % size_;
+            if (pos == 0 && current_ > 0) {
+                shuffle_indices();
+            }
+            ++current_;
+            return indices_[pos];
         }
     }
 
@@ -176,12 +207,24 @@ public:
         return num_samples_;
     }
 
-    // Set seed for reproducibility
+    // Set seed for reproducibility (switches the sampler to a private engine)
     void set_seed(uint64_t seed) {
+        explicit_seed_ = true;
         gen_.seed(seed);
     }
 
 private:
+    void begin_epoch() {
+        current_ = 0;
+        ready_ = true;
+        if (!explicit_seed_) {
+            gen_.seed(at::Generator::getDefault().random_u64());
+        }
+        if (!replacement_) {
+            shuffle_indices();
+        }
+    }
+
     void shuffle_indices() {
         indices_.resize(size_);
         for (size_t i = 0; i < size_; ++i) {
@@ -193,8 +236,10 @@ private:
     size_t size_;
     bool replacement_;
     size_t num_samples_;
+    bool explicit_seed_;
     std::mt19937_64 gen_;
     size_t current_;
+    bool ready_ = false;
     std::vector<size_t> indices_;
 };
 
@@ -210,18 +255,23 @@ public:
         std::optional<uint64_t> seed = std::nullopt
     )
         : indices_(std::move(indices))
-        , gen_(seed.value_or(std::random_device{}()))
+        , explicit_seed_(seed.has_value())
+        , gen_(seed.value_or(0))
         , current_(0)
     {
-        shuffle_indices();
+        if (explicit_seed_) {
+            begin_epoch();  // legacy: a seeded sampler is shuffled on construction
+        }
     }
 
     void reset() override {
-        current_ = 0;
-        shuffle_indices();
+        begin_epoch();
     }
 
     std::optional<size_t> next() override {
+        if (!ready_) {
+            begin_epoch();
+        }
         if (current_ >= indices_.size()) {
             return std::nullopt;
         }
@@ -233,6 +283,15 @@ public:
     }
 
 private:
+    void begin_epoch() {
+        current_ = 0;
+        ready_ = true;
+        if (!explicit_seed_) {
+            gen_.seed(at::Generator::getDefault().random_u64());
+        }
+        shuffle_indices();
+    }
+
     void shuffle_indices() {
         shuffled_ = indices_;
         std::shuffle(shuffled_.begin(), shuffled_.end(), gen_);
@@ -240,15 +299,23 @@ private:
 
     std::vector<size_t> indices_;
     std::vector<size_t> shuffled_;
+    bool explicit_seed_;
     std::mt19937_64 gen_;
     size_t current_;
+    bool ready_ = false;
 };
 
 // ============================================================================
 // WeightedRandomSampler - Sample with weights
 // ============================================================================
-// Samples indices according to specified weights (with replacement).
+// Samples indices according to specified weights.
 // Higher weight = higher probability of being sampled.
+//
+// Weights must be finite and non-negative with a positive sum (when
+// num_samples > 0). Without replacement, num_samples may not exceed the number
+// of positive weights; the draw is exact sequential weighted sampling without
+// replacement (exponential-race keys E_i / w_i, E_i ~ Exp(1), smallest first),
+// computed in O(n log n) whatever the weight skew.
 
 class WeightedRandomSampler : public Sampler {
 public:
@@ -261,31 +328,67 @@ public:
         : weights_(std::move(weights))
         , num_samples_(num_samples)
         , replacement_(replacement)
-        , gen_(seed.value_or(std::random_device{}()))
-        , dist_(weights_.begin(), weights_.end())
+        , explicit_seed_(seed.has_value())
+        , gen_(seed.value_or(0))
+        , dist_()
         , current_(0)
-    {}
+    {
+        size_t positive = 0;
+        double sum = 0.0;
+        for (double w : weights_) {
+            if (!std::isfinite(w) || w < 0.0) {
+                throw std::invalid_argument(
+                    "WeightedRandomSampler: weights must be finite and non-negative");
+            }
+            if (w > 0.0) ++positive;
+            sum += w;
+        }
+        if (num_samples_ > 0 && !(sum > 0.0)) {
+            throw std::invalid_argument(
+                "WeightedRandomSampler: the sum of weights must be positive");
+        }
+        if (!replacement_ && num_samples_ > positive) {
+            throw std::invalid_argument(
+                "WeightedRandomSampler: cannot draw num_samples=" + std::to_string(num_samples_) +
+                " indices without replacement from " + std::to_string(positive) +
+                " indices with a positive weight");
+        }
+        if (num_samples_ > 0) {
+            dist_ = std::discrete_distribution<size_t>(weights_.begin(), weights_.end());
+        }
+    }
 
     void reset() override {
         current_ = 0;
+        ready_ = true;
+        if (!explicit_seed_) {
+            gen_.seed(at::Generator::getDefault().random_u64());
+        }
         if (!replacement_) {
-            // For non-replacement, we need to pre-generate all samples
+            // Exponential race: index i "arrives" at E_i / w_i. The arrival
+            // order is distributed as sequential sampling proportional to the
+            // remaining weights, i.e. exact sampling without replacement.
+            std::exponential_distribution<double> expo(1.0);
+            std::vector<std::pair<double, size_t>> keys;
+            keys.reserve(weights_.size());
+            for (size_t i = 0; i < weights_.size(); ++i) {
+                if (weights_[i] > 0.0) {
+                    keys.emplace_back(expo(gen_) / weights_[i], i);
+                }
+            }
+            std::partial_sort(keys.begin(), keys.begin() + num_samples_, keys.end());
             sampled_indices_.clear();
             sampled_indices_.reserve(num_samples_);
-            std::vector<bool> selected(weights_.size(), false);
-
-            while (sampled_indices_.size() < num_samples_ &&
-                   sampled_indices_.size() < weights_.size()) {
-                size_t idx = dist_(gen_);
-                if (!selected[idx]) {
-                    selected[idx] = true;
-                    sampled_indices_.push_back(idx);
-                }
+            for (size_t k = 0; k < num_samples_; ++k) {
+                sampled_indices_.push_back(keys[k].second);
             }
         }
     }
 
     std::optional<size_t> next() override {
+        if (!ready_) {
+            reset();  // next() used without a prior reset()/begin()
+        }
         if (current_ >= num_samples_) {
             return std::nullopt;
         }
@@ -294,9 +397,6 @@ public:
             ++current_;
             return dist_(gen_);
         } else {
-            if (current_ >= sampled_indices_.size()) {
-                return std::nullopt;
-            }
             return sampled_indices_[current_++];
         }
     }
@@ -309,9 +409,11 @@ private:
     std::vector<double> weights_;
     size_t num_samples_;
     bool replacement_;
+    bool explicit_seed_;
     std::mt19937_64 gen_;
     std::discrete_distribution<size_t> dist_;
     size_t current_;
+    bool ready_ = false;
     std::vector<size_t> sampled_indices_;  // For non-replacement
 };
 
@@ -330,7 +432,15 @@ public:
         : sampler_(std::move(sampler))
         , batch_size_(batch_size)
         , drop_last_(drop_last)
-    {}
+    {
+        if (!sampler_) {
+            throw std::invalid_argument("BatchSampler: sampler must not be null");
+        }
+        if (batch_size_ == 0) {
+            throw std::invalid_argument(
+                "BatchSampler: batch_size should be a positive integer value, but got batch_size=0");
+        }
+    }
 
     // Reset for new epoch
     void reset() {

@@ -2,6 +2,7 @@
 
 #include "../module.h"
 #include "torch/csrc/autograd/autograd.h"
+#include <mutex>
 #include <random>
 
 namespace torch {
@@ -21,11 +22,10 @@ class Dropout : public Module {
 private:
     double p_;
     bool inplace_;
-    mutable std::mt19937 gen_;
 
 public:
     explicit Dropout(double p = 0.5, bool inplace = false)
-        : p_(p), inplace_(inplace), gen_(std::random_device{}()) {
+        : p_(p), inplace_(inplace) {
         if (p_ < 0.0 || p_ > 1.0) {
             throw std::invalid_argument(
                 "dropout probability has to be between 0 and 1, but got " + std::to_string(p_)
@@ -54,8 +54,13 @@ public:
         std::bernoulli_distribution dist(1.0 - p_);
         float scale = static_cast<float>(1.0 / (1.0 - p_));
 
-        for (int64_t i = 0; i < numel; ++i) {
-            mask_data[i] = dist(gen_) ? scale : 0.0f;
+        {
+            // default generator: controlled by at::manual_seed / get_rng_state
+            auto& rng = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(rng.mutex());
+            for (int64_t i = 0; i < numel; ++i) {
+                mask_data[i] = dist(rng.engine()) ? scale : 0.0f;
+            }
         }
 
 #ifdef PT_USE_CUDA
@@ -85,11 +90,10 @@ class Dropout1d : public Module {
 private:
     double p_;
     bool inplace_;
-    mutable std::mt19937 gen_;
 
 public:
     explicit Dropout1d(double p = 0.5, bool inplace = false)
-        : p_(p), inplace_(inplace), gen_(std::random_device{}()) {
+        : p_(p), inplace_(inplace) {
         if (p_ < 0.0 || p_ > 1.0) {
             throw std::invalid_argument(
                 "dropout probability has to be between 0 and 1, but got " + std::to_string(p_)
@@ -129,12 +133,17 @@ public:
         std::bernoulli_distribution dist(1.0 - p_);
         float scale = static_cast<float>(1.0 / (1.0 - p_));
 
-        for (int64_t b = 0; b < batch_size; ++b) {
-            for (int64_t c = 0; c < channels; ++c) {
-                float val = dist(gen_) ? scale : 0.0f;
-                int64_t channel_offset = (b * channels + c) * length;
-                for (int64_t l = 0; l < length; ++l) {
-                    mask_data[channel_offset + l] = val;
+        {
+            // default generator: controlled by at::manual_seed / get_rng_state
+            auto& rng = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(rng.mutex());
+            for (int64_t b = 0; b < batch_size; ++b) {
+                for (int64_t c = 0; c < channels; ++c) {
+                    float val = dist(rng.engine()) ? scale : 0.0f;
+                    int64_t channel_offset = (b * channels + c) * length;
+                    for (int64_t l = 0; l < length; ++l) {
+                        mask_data[channel_offset + l] = val;
+                    }
                 }
             }
         }
@@ -167,11 +176,10 @@ class Dropout2d : public Module {
 private:
     double p_;
     bool inplace_;
-    mutable std::mt19937 gen_;
 
 public:
     explicit Dropout2d(double p = 0.5, bool inplace = false)
-        : p_(p), inplace_(inplace), gen_(std::random_device{}()) {
+        : p_(p), inplace_(inplace) {
         if (p_ < 0.0 || p_ > 1.0) {
             throw std::invalid_argument(
                 "dropout probability has to be between 0 and 1, but got " + std::to_string(p_)
@@ -213,12 +221,17 @@ public:
         std::bernoulli_distribution dist(1.0 - p_);
         float scale = static_cast<float>(1.0 / (1.0 - p_));
 
-        for (int64_t b = 0; b < batch_size; ++b) {
-            for (int64_t c = 0; c < channels; ++c) {
-                float val = dist(gen_) ? scale : 0.0f;
-                int64_t channel_offset = (b * channels + c) * spatial_size;
-                for (int64_t s = 0; s < spatial_size; ++s) {
-                    mask_data[channel_offset + s] = val;
+        {
+            // default generator: controlled by at::manual_seed / get_rng_state
+            auto& rng = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(rng.mutex());
+            for (int64_t b = 0; b < batch_size; ++b) {
+                for (int64_t c = 0; c < channels; ++c) {
+                    float val = dist(rng.engine()) ? scale : 0.0f;
+                    int64_t channel_offset = (b * channels + c) * spatial_size;
+                    for (int64_t s = 0; s < spatial_size; ++s) {
+                        mask_data[channel_offset + s] = val;
+                    }
                 }
             }
         }
@@ -251,11 +264,10 @@ class Dropout3d : public Module {
 private:
     double p_;
     bool inplace_;
-    mutable std::mt19937 gen_;
 
 public:
     explicit Dropout3d(double p = 0.5, bool inplace = false)
-        : p_(p), inplace_(inplace), gen_(std::random_device{}()) {
+        : p_(p), inplace_(inplace) {
         if (p_ < 0.0 || p_ > 1.0) {
             throw std::invalid_argument(
                 "dropout probability has to be between 0 and 1, but got " + std::to_string(p_)
@@ -298,12 +310,17 @@ public:
         std::bernoulli_distribution dist(1.0 - p_);
         float scale = static_cast<float>(1.0 / (1.0 - p_));
 
-        for (int64_t b = 0; b < batch_size; ++b) {
-            for (int64_t c = 0; c < channels; ++c) {
-                float val = dist(gen_) ? scale : 0.0f;
-                int64_t channel_offset = (b * channels + c) * spatial_size;
-                for (int64_t s = 0; s < spatial_size; ++s) {
-                    mask_data[channel_offset + s] = val;
+        {
+            // default generator: controlled by at::manual_seed / get_rng_state
+            auto& rng = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(rng.mutex());
+            for (int64_t b = 0; b < batch_size; ++b) {
+                for (int64_t c = 0; c < channels; ++c) {
+                    float val = dist(rng.engine()) ? scale : 0.0f;
+                    int64_t channel_offset = (b * channels + c) * spatial_size;
+                    for (int64_t s = 0; s < spatial_size; ++s) {
+                        mask_data[channel_offset + s] = val;
+                    }
                 }
             }
         }
@@ -342,7 +359,6 @@ class AlphaDropout : public Module {
 private:
     double p_;
     bool inplace_;
-    mutable std::mt19937 gen_;
 
     // SELU parameters
     static constexpr double ALPHA = 1.6732632423543772848170429916717;
@@ -351,7 +367,7 @@ private:
 
 public:
     explicit AlphaDropout(double p = 0.5, bool inplace = false)
-        : p_(p), inplace_(inplace), gen_(std::random_device{}()) {
+        : p_(p), inplace_(inplace) {
         if (p_ < 0.0 || p_ > 1.0) {
             throw std::invalid_argument(
                 "dropout probability has to be between 0 and 1, but got " + std::to_string(p_)
@@ -380,11 +396,16 @@ public:
         float shift = static_cast<float>(b);
         float saturation = static_cast<float>(ALPHA_PRIME);
 
-        for (int64_t i = 0; i < numel; ++i) {
-            if (dist(gen_)) {
-                out_data[i] = scale * in_data[i] + shift;
-            } else {
-                out_data[i] = scale * saturation + shift;
+        {
+            // default generator: controlled by at::manual_seed / get_rng_state
+            auto& rng = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(rng.mutex());
+            for (int64_t i = 0; i < numel; ++i) {
+                if (dist(rng.engine())) {
+                    out_data[i] = scale * in_data[i] + shift;
+                } else {
+                    out_data[i] = scale * saturation + shift;
+                }
             }
         }
 
@@ -408,7 +429,6 @@ class FeatureAlphaDropout : public Module {
 private:
     double p_;
     bool inplace_;
-    mutable std::mt19937 gen_;
 
     static constexpr double ALPHA = 1.6732632423543772848170429916717;
     static constexpr double SCALE = 1.0507009873554804934193349852946;
@@ -416,7 +436,7 @@ private:
 
 public:
     explicit FeatureAlphaDropout(double p = 0.5, bool inplace = false)
-        : p_(p), inplace_(inplace), gen_(std::random_device{}()) {
+        : p_(p), inplace_(inplace) {
         if (p_ < 0.0 || p_ > 1.0) {
             throw std::invalid_argument(
                 "dropout probability has to be between 0 and 1, but got " + std::to_string(p_)
@@ -453,16 +473,21 @@ public:
         float shift = static_cast<float>(b);
         float saturation = static_cast<float>(ALPHA_PRIME);
 
-        for (int64_t b_idx = 0; b_idx < batch_size; ++b_idx) {
-            for (int64_t c = 0; c < channels; ++c) {
-                bool keep = dist(gen_);
-                int64_t channel_offset = (b_idx * channels + c) * feature_size;
+        {
+            // default generator: controlled by at::manual_seed / get_rng_state
+            auto& rng = at::Generator::getDefault();
+            std::lock_guard<std::mutex> rng_lock(rng.mutex());
+            for (int64_t b_idx = 0; b_idx < batch_size; ++b_idx) {
+                for (int64_t c = 0; c < channels; ++c) {
+                    bool keep = dist(rng.engine());
+                    int64_t channel_offset = (b_idx * channels + c) * feature_size;
 
-                for (int64_t f = 0; f < feature_size; ++f) {
-                    if (keep) {
-                        out_data[channel_offset + f] = scale * in_data[channel_offset + f] + shift;
-                    } else {
-                        out_data[channel_offset + f] = scale * saturation + shift;
+                    for (int64_t f = 0; f < feature_size; ++f) {
+                        if (keep) {
+                            out_data[channel_offset + f] = scale * in_data[channel_offset + f] + shift;
+                        } else {
+                            out_data[channel_offset + f] = scale * saturation + shift;
+                        }
                     }
                 }
             }

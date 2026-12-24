@@ -7,16 +7,51 @@
 #include <random>
 #include <chrono>
 #include <cstring>
+#include <locale>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 
 namespace at {
 
 // ============================================================================
 // Random Number Generator
 // ============================================================================
+// Reproducibility contract: every framework RNG consumer (at::rand/randn/
+// randint/randperm/multinomial, weight initialisation in torch::nn::init and
+// the built-in modules, dropout modules / F::dropout / attention dropout,
+// DataLoader shuffling and samplers without an explicit seed, random_split,
+// torch::data transforms) draws from Generator::getDefault(). Hence
+// at::manual_seed(s) makes all of them reproducible, and
+// get_rng_state()/set_rng_state() capture/restore their complete state
+// (checkpoint + resume continues the random stream exactly).
+// Samplers constructed with an explicit seed own a private engine instead;
+// DistributedSampler derives its permutation from (seed + epoch) only.
+// Streams are reproducible for a given standard library: distributions and
+// std::shuffle are implementation-defined, so libstdc++ and MSVC STL produce
+// different values for the same seed.
+// Thread safety: draws must hold mutex(); the helpers below do.
+
+class Generator;
+
+namespace detail {
+// Per-thread redirection of Generator::getDefault() (see GeneratorGuard).
+inline Generator*& generator_override() {
+    static thread_local Generator* current = nullptr;
+    return current;
+}
+} // namespace detail
 
 class PT_API Generator {
 public:
+    // The process-wide default generator, unless the calling thread installed
+    // another one with GeneratorGuard (DataLoader workers do this so that the
+    // random draws made while loading batch k do not depend on scheduling).
     static Generator& getDefault() {
+        if (Generator* g = detail::generator_override()) {
+            return *g;
+        }
         static Generator instance;
         return instance;
     }
@@ -27,19 +62,70 @@ public:
 
     explicit Generator(uint64_t seed) : gen_(seed) {}
 
+    Generator(const Generator&) = delete;
+    Generator& operator=(const Generator&) = delete;
+
     void manual_seed(uint64_t seed) {
+        std::lock_guard<std::mutex> lock(mutex_);
         gen_.seed(seed);
     }
 
+    // One uniformly distributed 64-bit value (thread-safe).
+    uint64_t random_u64() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return gen_();
+    }
+
     uint64_t seed() {
+        std::lock_guard<std::mutex> lock(mutex_);
         std::uniform_int_distribution<uint64_t> dist;
         return dist(gen_);
     }
 
+    // Raw engine access: hold mutex() for the whole sequence of draws.
     std::mt19937_64& engine() { return gen_; }
+    std::mutex& mutex() { return mutex_; }
+
+    // Complete engine state in the standard textual form of
+    // std::mersenne_twister_engine (identical on every conforming library).
+    std::string get_state() {
+        std::ostringstream os;
+        os.imbue(std::locale::classic());
+        std::lock_guard<std::mutex> lock(mutex_);
+        os << gen_;
+        return os.str();
+    }
+
+    void set_state(const std::string& state) {
+        std::istringstream is(state);
+        is.imbue(std::locale::classic());
+        std::mt19937_64 restored;
+        is >> restored;
+        if (is.fail() || !(is >> std::ws).eof()) {
+            throw std::invalid_argument("Generator::set_state: malformed generator state");
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        gen_ = restored;
+    }
 
 private:
+    std::mutex mutex_;
     std::mt19937_64 gen_;
+};
+
+// Makes `g` the generator returned by Generator::getDefault() on the calling
+// thread for the lifetime of the guard (restores the previous one after).
+class GeneratorGuard {
+public:
+    explicit GeneratorGuard(Generator& g) : prev_(detail::generator_override()) {
+        detail::generator_override() = &g;
+    }
+    ~GeneratorGuard() { detail::generator_override() = prev_; }
+    GeneratorGuard(const GeneratorGuard&) = delete;
+    GeneratorGuard& operator=(const GeneratorGuard&) = delete;
+
+private:
+    Generator* prev_;
 };
 
 // ============================================================================
@@ -88,6 +174,7 @@ template<typename T>
 void fill_uniform(Tensor& tensor, T low, T high, Generator& gen) {
     T* data = tensor.mutable_data_ptr<T>();
     int64_t n = tensor.numel();
+    std::lock_guard<std::mutex> lock(gen.mutex());
 
     if constexpr (std::is_floating_point_v<T>) {
         std::uniform_real_distribution<T> dist(low, high);
@@ -113,6 +200,7 @@ void fill_normal(Tensor& tensor, T mean, T std, Generator& gen) {
         static_cast<double>(std)
     );
 
+    std::lock_guard<std::mutex> lock(gen.mutex());
     for (int64_t i = 0; i < n; ++i) {
         data[i] = static_cast<T>(dist(gen.engine()));
     }
@@ -441,6 +529,7 @@ inline Tensor randint(
     // dtype, so randint(..., dtype=Float/Int) wrote 8 bytes per 4-byte element — a heap
     // out-of-bounds write of numel*4 bytes — and produced garbage values. The RNG is consumed
     // exactly as before (one draw per element), so Long results are unchanged.
+    std::lock_guard<std::mutex> lock(gen.mutex());
     PT_DISPATCH_ALL_TYPES(result.dtype(), "randint", [&] {
         scalar_t* data = result.mutable_data_ptr<scalar_t>();
         int64_t n = result.numel();
@@ -474,6 +563,7 @@ inline Tensor randperm(
     std::vector<int64_t> perm(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; ++i) perm[static_cast<size_t>(i)] = i;
     auto& gen = Generator::getDefault();
+    std::lock_guard<std::mutex> lock(gen.mutex());
 
     // Fisher-Yates shuffle
     for (int64_t i = n - 1; i > 0; --i) {
@@ -579,6 +669,27 @@ inline void manual_seed(uint64_t seed) {
     Generator::getDefault().manual_seed(seed);
 }
 
+// Complete state of the default generator as a 1-D uint8 (Byte) tensor, like
+// torch.get_rng_state(). Save it with the checkpoint; set_rng_state() restores
+// it so that a resumed run continues the random stream of the original run.
+inline Tensor get_rng_state() {
+    const std::string state = Generator::getDefault().get_state();
+    Tensor result = empty({static_cast<int64_t>(state.size())},
+                          TensorOptions().dtype(c10::ScalarType::Byte));
+    std::memcpy(result.mutable_data_ptr<uint8_t>(), state.data(), state.size());
+    return result;
+}
+
+inline void set_rng_state(const Tensor& state) {
+    PT_CHECK_MSG(state.defined() && state.is_cpu() && state.dim() == 1 &&
+                 state.dtype() == c10::ScalarType::Byte,
+                 "set_rng_state: expected a 1-D uint8 CPU tensor from get_rng_state()");
+    Tensor contiguous = state.contiguous();
+    const uint8_t* bytes = contiguous.data_ptr<uint8_t>();
+    Generator::getDefault().set_state(
+        std::string(reinterpret_cast<const char*>(bytes), static_cast<size_t>(contiguous.numel())));
+}
+
 // ============================================================================
 // Multinomial — sample from probability distribution
 // ============================================================================
@@ -612,6 +723,7 @@ inline Tensor multinomial(const Tensor& probs, int64_t num_samples, bool replace
         const scalar_t* p_data = p.data_ptr<scalar_t>();
         int64_t* out_data = result.mutable_data_ptr<int64_t>();
         auto& gen = Generator::getDefault();
+        std::lock_guard<std::mutex> rng_lock(gen.mutex());
         std::uniform_real_distribution<double> udist(0.0, 1.0);
 
         for (int64_t b = 0; b < batch; ++b) {
@@ -695,6 +807,9 @@ namespace torch {
     using at::tensor;
     using at::scalar_tensor;
     using at::manual_seed;
+    using at::get_rng_state;
+    using at::set_rng_state;
     using at::multinomial;
     using at::Generator;
+    using at::GeneratorGuard;
 }

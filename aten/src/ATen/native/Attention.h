@@ -280,9 +280,9 @@ inline Tensor scaled_dot_product_attention(
     kc = kc.contiguous();
     vc = vc.contiguous();
 
-    // Use a fresh seed for dropout each call (matches PyTorch stochastic bwd).
-    static std::random_device rd;
-    uint64_t seed = (uint64_t)rd() | ((uint64_t)rd() << 32);
+    // Fresh dropout seed each call, drawn from the default generator
+    // (at::manual_seed / get_rng_state control it, as in PyTorch).
+    uint64_t seed = Generator::getDefault().random_u64();
 
     Tensor out = sdpa_forward_cpu_impl(
         qc, kc, vc, attn_mask, dropout_p, is_causal, softmax_scale,
