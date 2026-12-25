@@ -192,7 +192,6 @@ public:
     size_t num_weights() const { return weights_.size(); }
     size_t num_ops()     const { return ops_.size();     }
 
-private:
     // Checks one record against the format and builds the module that executes it
     // (once, at load time: conv used to be constructed on every forward).
     static nn::ModulePtr prepare(const OpRecord& op, const std::vector<Tensor>& weights) {
@@ -219,7 +218,12 @@ private:
             case OP_CONV2D: {
                 need(p.size() == 12 && w.size() == (p[11] ? 2u : 1u), "record layout");
                 for (int i : {0, 1, 2, 3, 4, 5, 8, 9, 10}) need(p[i] > 0, "parameter must be positive");
-                need(p[6] >= 0 && p[7] >= 0, "negative padding");
+                // Padding past the dilated kernel only adds constant output; in a damaged file
+                // it is a request for gigabytes.
+                for (int d : {0, 1}) {
+                    need(p[6 + d] >= 0 && p[6 + d] <= static_cast<int64_t>(p[8 + d]) * (p[2 + d] - 1),
+                         "bad padding");
+                }
                 need(p[0] % p[10] == 0 && p[1] % p[10] == 0, "channels not divisible by groups");
                 shape_is(0, {p[1], p[0] / p[10], p[2], p[3]});
                 if (p[11]) shape_is(1, {p[1]});
@@ -252,6 +256,7 @@ private:
         }
     }
 
+private:
     Tensor run_op(const OpRecord& op, nn::Module* module, const Tensor& x) {
         if (module) return module->forward(x);
         switch (op.op_type) {
@@ -456,6 +461,9 @@ inline bool export_model(nn::Sequential& model,
         if (!mp) continue;
         detail::emit(weights, ops, mp.get());
     }
+
+    // What the executor would refuse to load is refused here, before the file exists.
+    for (const auto& op : ops) MobileExecutor::prepare(op, weights);
 
     std::ofstream f(path, std::ios::binary);
     if (!f) return false;

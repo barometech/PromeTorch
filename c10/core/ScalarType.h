@@ -910,6 +910,16 @@ inline bool canCast(ScalarType from, ScalarType to) {
         } \
     }()
 
+// ALL_TYPES_AND_BOOL — for kernels that only move or convert values (no arithmetic).
+#define PT_DISPATCH_ALL_TYPES_AND_BOOL(TYPE, NAME, ...) \
+    [&] { \
+        if ((TYPE) == ::c10::ScalarType::Bool) { \
+            using scalar_t = bool; \
+            return __VA_ARGS__(); \
+        } \
+        return PT_DISPATCH_ALL_TYPES(TYPE, NAME, __VA_ARGS__); \
+    }()
+
 // ALL_TYPES_HALF — opt-in extension that additionally covers Half / BFloat16.
 // Use in kernels that stick to operators explicitly defined on Half/BFloat16.
 #define PT_DISPATCH_ALL_TYPES_HALF(TYPE, NAME, ...) \

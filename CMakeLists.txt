@@ -1564,6 +1564,21 @@ if(PT_BUILD_TESTS)
     pt_gtest_discover(nn_modules_tests cpu)
 
     # JIT / PromePile / ONNX / MLIR / mobile: compiled result == eager, or an error
+    add_executable(elementary_tests
+        test/cpp/test_elementary.cpp
+    )
+    target_link_libraries(elementary_tests
+        PRIVATE
+        torch_nn
+        GTest::gtest
+        GTest::gtest_main
+        ${CMAKE_DL_LIBS}
+    )
+    if(PT_USE_OPENMP AND OpenMP_CXX_FOUND)
+        target_link_libraries(elementary_tests PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    pt_gtest_discover(elementary_tests cpu)
+
     add_executable(export_compile_tests
         test/cpp/test_export_compile.cpp
     )

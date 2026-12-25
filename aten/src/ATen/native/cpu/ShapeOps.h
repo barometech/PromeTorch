@@ -434,7 +434,7 @@ inline Tensor repeat(const Tensor& self, c10::IntArrayRef repeats) {
     Tensor result = empty(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
 
     // Copy data with tiling
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "repeat", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "repeat", [&] {
         const scalar_t* src = self.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -544,7 +544,7 @@ inline Tensor contiguous(const Tensor& self) {
     Tensor result = empty(original_sizes, TensorOptions().dtype(self_cpu.dtype()));
 
     // Copy data in contiguous order using ORIGINAL strides (not self_cpu strides!)
-    PT_DISPATCH_ALL_TYPES(self_cpu.dtype(), "contiguous", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_cpu.dtype(), "contiguous", [&] {
         const scalar_t* src = self_cpu.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -632,7 +632,7 @@ inline Tensor contiguous(const Tensor& self, c10::MemoryFormat memory_format) {
     result.unsafeGetTensorImpl()->set_sizes_and_strides(self.sizes(), new_strides);
 
     // Copy data from source using strided access
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "contiguous_channels_last", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "contiguous_channels_last", [&] {
         const scalar_t* src = self.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -814,7 +814,7 @@ inline Tensor cat(const std::vector<Tensor>& tensors, int64_t dim = 0) {
         // Use narrow to get view into result, then copy
         Tensor dst = result.narrow(dim, offset, t.size(dim));
 
-        PT_DISPATCH_ALL_TYPES(result.dtype(), "cat_copy", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(result.dtype(), "cat_copy", [&] {
             // Simple copy for contiguous case
             if (t.is_contiguous() && dst.is_contiguous()) {
                 const scalar_t* src_data = t.data_ptr<scalar_t>();
@@ -876,7 +876,7 @@ inline Tensor flip(const Tensor& self, c10::IntArrayRef dims) {
         flip_dim[dim] = true;
     }
 
-    PT_DISPATCH_ALL_TYPES(input.dtype(), "flip", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "flip", [&] {
         const scalar_t* src = input.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -929,7 +929,7 @@ inline Tensor roll(const Tensor& self, c10::IntArrayRef shifts, c10::IntArrayRef
         int64_t total = result.numel();
         auto sizes = result.sizes();
 
-        PT_DISPATCH_ALL_TYPES(result.dtype(), "roll", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(result.dtype(), "roll", [&] {
             const scalar_t* src = tmp.data_ptr<scalar_t>();
             scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -1028,7 +1028,7 @@ inline Tensor repeat_interleave(const Tensor& self, int64_t repeats, int64_t dim
     auto sizes = result.sizes();
     auto in_sizes = input.sizes();
 
-    PT_DISPATCH_ALL_TYPES(input.dtype(), "repeat_interleave", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "repeat_interleave", [&] {
         const scalar_t* src = input.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -1074,7 +1074,7 @@ inline std::tuple<Tensor, Tensor, Tensor> unique(
 
     Tensor result_unique, result_inverse, result_counts;
 
-    PT_DISPATCH_ALL_TYPES(input.dtype(), "unique", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "unique", [&] {
         const scalar_t* data = input.data_ptr<scalar_t>();
 
         // Collect unique values

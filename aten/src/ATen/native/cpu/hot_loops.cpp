@@ -669,7 +669,7 @@ DEFINE_HOT_UNARY(relu,       tuda::relu_vec(v),       (x < 0.0f ? 0.0f : x))
 DEFINE_HOT_UNARY(reciprocal, tuda::reciprocal_vec(v), 1.0f / x)
 DEFINE_HOT_UNARY(ceil,       tuda::ceil_vec(v),       std::ceil(x))
 DEFINE_HOT_UNARY(floor,      tuda::floor_vec(v),      std::floor(x))
-DEFINE_HOT_UNARY(round,      tuda::round_vec(v),      std::round(x))
+DEFINE_HOT_UNARY(round,      tuda::round_vec(v),      std::nearbyint(x))
 DEFINE_HOT_UNARY(sign,       tuda::sign_vec(v),       ((x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f)))
 
 #undef DEFINE_HOT_UNARY
@@ -1004,29 +1004,21 @@ void fused_sgd_multi(SGDParamPack* params, int num_params,
 void cross_entropy_fused(const float* logits, const int64_t* targets,
                          float* loss_out, float* grad_out,
                          int64_t batch, int64_t classes) {
-    // Clamp range: prevents Inf-Inf=NaN when logits contain Inf/-Inf.
-    // 88.0f is close to log(FLT_MAX); beyond that expf() overflows.
-    constexpr float CLAMP_MAX = 88.0f;
-    constexpr float CLAMP_MIN = -88.0f;
-
+    // exp() sees logit - max <= 0, so finite logits of any size cannot overflow. inf/NaN
+    // logits give a NaN loss like PyTorch (clamping to +-88 hid them and returned wrong
+    // losses for large finite logits).
     float total_loss = 0.0f;
     for (int64_t b = 0; b < batch; b++) {
         const float* row = logits + b * classes;
         float* grow = grad_out + b * classes;
         int64_t tgt = targets[b];
 
-        // Find max (with clamp to prevent Inf)
-        float mx = std::max(CLAMP_MIN, std::min(row[0], CLAMP_MAX));
-        for (int64_t c = 1; c < classes; c++) {
-            float v = std::max(CLAMP_MIN, std::min(row[c], CLAMP_MAX));
-            if (v > mx) mx = v;
-        }
+        const float mx = tuda::vec_max(row, classes);
 
         // Compute exp(logit - max) and sum_exp
         float sum_exp = 0;
         for (int64_t c = 0; c < classes; c++) {
-            float v = std::max(CLAMP_MIN, std::min(row[c], CLAMP_MAX));
-            grow[c] = expf(v - mx);
+            grow[c] = expf(row[c] - mx);
             sum_exp += grow[c];
         }
 
@@ -1039,8 +1031,7 @@ void cross_entropy_fused(const float* logits, const int64_t* targets,
         }
 
         // Loss: -log(softmax[tgt]) = -(logit[tgt] - max - log(sum_exp))
-        float logit_tgt = std::max(CLAMP_MIN, std::min(row[tgt], CLAMP_MAX));
-        total_loss += mx - logit_tgt + logf(sum_exp);
+        total_loss += mx - row[tgt] + logf(sum_exp);
     }
     *loss_out = total_loss / (float)batch;
 }

@@ -121,18 +121,16 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
         return result;
     }
 
-    PT_DISPATCH_FLOATING_TYPES(result_dtype, "mm", [&] {
+    PT_DISPATCH_ALL_TYPES(result_dtype, "mm", [&] {
         const scalar_t* A_data = A.data_ptr<scalar_t>();
         const scalar_t* B_data = B.data_ptr<scalar_t>();
         scalar_t* C = result.mutable_data_ptr<scalar_t>();
 
+        // i-k-j order: rows of B are read sequentially and the inner loop vectorizes.
         for (int64_t i = 0; i < M; ++i) {
-            for (int64_t j = 0; j < N; ++j) {
-                scalar_t sum = 0;
-                for (int64_t k = 0; k < K; ++k) {
-                    sum += A_data[i * K + k] * B_data[k * N + j];
-                }
-                C[i * N + j] = sum;
+            for (int64_t k = 0; k < K; ++k) {
+                const scalar_t a = A_data[i * K + k];
+                for (int64_t j = 0; j < N; ++j) C[i * N + j] += a * B_data[k * N + j];
             }
         }
     });
@@ -186,7 +184,7 @@ inline Tensor mv(const Tensor& self, const Tensor& vec) {
         hot::sgemv(M, N, 1.0f, A.data_ptr<float>(), N, x.data_ptr<float>(),
                    0.0f, result.mutable_data_ptr<float>());
     } else {
-        PT_DISPATCH_FLOATING_TYPES(result_dtype, "mv", [&] {
+        PT_DISPATCH_ALL_TYPES(result_dtype, "mv", [&] {
             const scalar_t* A_data = A.data_ptr<scalar_t>();
             const scalar_t* x_data = x.data_ptr<scalar_t>();
             scalar_t* y = result.mutable_data_ptr<scalar_t>();
@@ -246,7 +244,7 @@ inline Tensor bmm(const Tensor& self, const Tensor& other) {
                        0.0f, C + b * M * N, N);
         }
     } else {
-        PT_DISPATCH_FLOATING_TYPES(result_dtype, "bmm", [&] {
+        PT_DISPATCH_ALL_TYPES(result_dtype, "bmm", [&] {
             const scalar_t* A_data = A.data_ptr<scalar_t>();
             const scalar_t* B_data = B.data_ptr<scalar_t>();
             scalar_t* C = result.mutable_data_ptr<scalar_t>();
@@ -297,7 +295,7 @@ inline Tensor dot(const Tensor& self, const Tensor& other) {
         float val = hot::sdot(n, a.data_ptr<float>(), b.data_ptr<float>());
         result.mutable_data_ptr<float>()[0] = val;
     } else {
-        PT_DISPATCH_FLOATING_TYPES(result_dtype, "dot", [&] {
+        PT_DISPATCH_ALL_TYPES(result_dtype, "dot", [&] {
             const scalar_t* a_data = a.data_ptr<scalar_t>();
             const scalar_t* b_data = b.data_ptr<scalar_t>();
             scalar_t sum = 0;

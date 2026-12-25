@@ -472,7 +472,7 @@ inline Tensor mish_autograd(const Tensor& self) {
     // Forward: compute Mish = x * tanh(softplus(x))
     Tensor result = detail::pointwise_forward(self, "mish", [](auto x) {
         using T = decltype(x);
-        T sp = std::log(T(1) + std::exp(x));  // softplus
+        T sp = std::log1p(std::exp(x));  // softplus
         return x * std::tanh(sp);
     });
 
@@ -636,7 +636,7 @@ inline Tensor softplus_autograd(const Tensor& self, double beta = 1.0, double th
         const T b = static_cast<T>(beta);
         const T inv_b = T(1) / b;
         if (x * b > static_cast<T>(threshold)) return x;
-        return inv_b * std::log(T(1) + std::exp(b * x));
+        return inv_b * std::log1p(std::exp(b * x));
     });
 
     if (compute_requires_grad(self)) {

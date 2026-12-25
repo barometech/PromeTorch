@@ -313,8 +313,9 @@ inline Tensor Tensor::to(c10::MemoryFormat memory_format) const {
 
 inline Tensor& Tensor::copy_(const Tensor& src) {
     PT_CHECK(defined() && src.defined());
-    PT_CHECK_MSG(sizes() == src.sizes(), "copy_: sizes must match");
-    PT_CHECK_MSG(dtype() == src.dtype(), "copy_: dtype mismatch");  // FIX 1.4
+    // Like PyTorch, the source is broadcast and converted to the destination.
+    if (sizes() != src.sizes()) return copy_(src.expand(sizes()));
+    if (dtype() != src.dtype()) return copy_(src.to(dtype()));
 
     if (src.is_contiguous() && is_contiguous()) {
         // A02: std::memcpy on overlapping ranges is undefined behaviour (ASan:
@@ -333,30 +334,38 @@ inline Tensor& Tensor::copy_(const Tensor& src) {
         }
         if (nbytes() != 0) std::memcpy(data_ptr(), src.data_ptr(), nbytes());   // A02: empty -> null data
     } else {
-        // Stride-aware copy: convert flat index → multi-dim index → physical offset
-        PT_DISPATCH_ALL_TYPES(dtype(), "copy_", [&] {
-            scalar_t* dst_base = mutable_data_ptr<scalar_t>();
-            const scalar_t* src_base = src.data_ptr<scalar_t>();
-            int64_t n = numel();
-            int64_t ndim = dim();
-            auto dst_sizes = sizes();
-            auto dst_strides = strides();
-            auto src_strides = src.strides();
-
-            for (int64_t flat = 0; flat < n; ++flat) {
-                // Convert flat index to multi-dim indices, then to physical offsets
-                int64_t dst_offset = 0;
-                int64_t src_offset = 0;
-                int64_t remainder = flat;
-                for (int64_t d = ndim - 1; d >= 0; --d) {
-                    int64_t idx = remainder % dst_sizes[d];
-                    remainder /= dst_sizes[d];
-                    dst_offset += idx * dst_strides[d];
-                    src_offset += idx * src_strides[d];
+        // Stride-aware copy. It only moves bytes, so any dtype of a given width will do.
+        const size_t item = c10::elementSize(dtype());
+        auto run = [&](auto unit) {
+            using T = decltype(unit);
+            const Tensor from = storage().unsafeGetStorageImpl() == src.storage().unsafeGetStorageImpl()
+                ? src.clone() : src;   // overlapping views
+            T* d = static_cast<T*>(data_ptr());
+            const T* s = static_cast<const T*>(from.data_ptr());
+            const auto sz = sizes(), ds = strides(), ss = from.strides();
+            const int64_t nd = dim();
+            const int64_t inner = nd ? sz[nd - 1] : 1;
+            const int64_t di = nd ? ds[nd - 1] : 0, si = nd ? ss[nd - 1] : 0;
+            std::vector<int64_t> idx(static_cast<size_t>(nd), 0);
+            for (int64_t left = numel(); left > 0; left -= inner) {
+                for (int64_t k = 0; k < inner; ++k) d[k * di] = s[k * si];
+                for (int64_t k = nd - 2; k >= 0; --k) {
+                    d += ds[k]; s += ss[k];
+                    if (++idx[k] < sz[k]) break;
+                    d -= ds[k] * sz[k]; s -= ss[k] * sz[k];
+                    idx[k] = 0;
                 }
-                dst_base[dst_offset] = src_base[src_offset];
             }
-        });
+        };
+        struct Wide { uint64_t v[2]; };
+        switch (item) {
+            case 1:  run(uint8_t()); break;
+            case 2:  run(uint16_t()); break;
+            case 4:  run(uint32_t()); break;
+            case 8:  run(uint64_t()); break;
+            case 16: run(Wide()); break;
+            default: PT_ERROR("copy_: unsupported dtype ", c10::toString(dtype()));
+        }
     }
     return *this;
 }
@@ -1661,7 +1670,7 @@ inline void convert_reduced_float(const Tensor& src, Tensor& dst) {
                 });
             }
         } else {
-            PT_DISPATCH_ALL_TYPES(dt, "to_from_reduced_float", [&] {
+            PT_DISPATCH_ALL_TYPES_AND_BOOL(dt, "to_from_reduced_float", [&] {
                 scalar_t* out = dst.mutable_data_ptr<scalar_t>();
                 for_each_strided_offset(src, [&](int64_t i, int64_t off) {
                     out[i] = static_cast<scalar_t>(read(off));
@@ -1676,7 +1685,7 @@ inline void convert_reduced_float(const Tensor& src, Tensor& dst) {
         const c10::BFloat16* p = static_cast<const c10::BFloat16*>(src.data_ptr());
         run([p](int64_t off) { return static_cast<float>(p[off]); });
     } else {
-        PT_DISPATCH_ALL_TYPES(st, "to_reduced_float", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(st, "to_reduced_float", [&] {
             const scalar_t* p = src.data_ptr<scalar_t>();
             run([p](int64_t off) { return static_cast<float>(p[off]); });
         });
@@ -1730,7 +1739,7 @@ inline Tensor Tensor::to(c10::ScalarType dtype) const {
                 });
             });
         } else if (c10::isComplexType(dtype)) {
-            PT_DISPATCH_ALL_TYPES(src_c.dtype(), "to_rsrc", [&] {
+            PT_DISPATCH_ALL_TYPES_AND_BOOL(src_c.dtype(), "to_rsrc", [&] {
                 using src_t = scalar_t;
                 PT_DISPATCH_COMPLEX_TYPES(dtype, "to_cdst", [&] {
                     using dst_t = scalar_t;
@@ -1744,7 +1753,7 @@ inline Tensor Tensor::to(c10::ScalarType dtype) const {
         } else {
             PT_DISPATCH_COMPLEX_TYPES(src_c.dtype(), "to_csrc", [&] {
                 using src_t = scalar_t;
-                PT_DISPATCH_ALL_TYPES(dtype, "to_rdst", [&] {
+                PT_DISPATCH_ALL_TYPES_AND_BOOL(dtype, "to_rdst", [&] {
                     using dst_t = scalar_t;
                     const src_t* src = src_c.data_ptr<src_t>();
                     dst_t* dst = result.mutable_data_ptr<dst_t>();
@@ -1754,9 +1763,9 @@ inline Tensor Tensor::to(c10::ScalarType dtype) const {
         }
     } else {
     // Copy with type conversion
-    PT_DISPATCH_ALL_TYPES(src_c.dtype(), "to_src", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(src_c.dtype(), "to_src", [&] {
         using src_t = scalar_t;
-        PT_DISPATCH_ALL_TYPES(dtype, "to_dst", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(dtype, "to_dst", [&] {
             using dst_t = scalar_t;
             const src_t* src = src_c.data_ptr<src_t>();
             dst_t* dst = result.mutable_data_ptr<dst_t>();

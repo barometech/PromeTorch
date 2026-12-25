@@ -105,7 +105,32 @@ inline Tensor cast_to(const Tensor& t, c10::ScalarType dt) {
 inline c10::ScalarType scalar_op_dtype(const Tensor& t, const Scalar& s) {
     if (c10::isIntegralType(t.dtype(), /*include_bool=*/true) && s.isFloatingPoint())
         return c10::ScalarType::Float;
+    if (t.dtype() == c10::ScalarType::Bool) return c10::ScalarType::Long;
     return t.dtype();
+}
+
+// Element-wise op on an integral tensor that keeps the dtype. PyTorch has no Bool version of these.
+template<typename Fn>
+inline Tensor unary_integral(const Tensor& self, const char* name, Fn&& fn) {
+    const Tensor input = self.is_contiguous() ? self : self.contiguous();
+    Tensor result = empty(input.sizes(), TensorOptions().dtype(input.dtype()).device(input.device()));
+    PT_CHECK_MSG(c10::isIntegralType(input.dtype(), /*include_bool=*/false),
+        name, ": not supported for dtype ", c10::toString(input.dtype()));
+    PT_DISPATCH_ALL_TYPES(input.dtype(), name, [&] {
+        const scalar_t* in = input.data_ptr<scalar_t>();
+        scalar_t* out = result.mutable_data_ptr<scalar_t>();
+        const int64_t n = input.numel();
+        for (int64_t i = 0; i < n; ++i) out[i] = static_cast<scalar_t>(fn(in[i]));
+    });
+    return result;
+}
+
+// base^exp with the wrap-around of the integer type.
+template<typename T>
+inline T integral_pow(T base, int64_t exp) {
+    uint64_t b = static_cast<uint64_t>(base), r = 1;
+    for (; exp > 0; exp >>= 1, b *= b) if (exp & 1) r *= b;
+    return static_cast<T>(r);
 }
 
 // In-place op finishing step: `result` was computed out-of-place with broadcasting and type
@@ -146,7 +171,7 @@ namespace unary_ops {
     template<typename T> static inline T relu_val(T x) { return x < T(0) ? T(0) : x; }
     template<typename T> static inline T ceil_val(T x) { return std::ceil(x); }
     template<typename T> static inline T floor_val(T x) { return std::floor(x); }
-    template<typename T> static inline T round_val(T x) { return std::round(x); }
+    template<typename T> static inline T round_val(T x) { return std::nearbyint(x); }  // ties to even, as PyTorch
     template<typename T> static inline T sign_val(T x) { return (x > T(0)) ? T(1) : ((x < T(0)) ? T(-1) : T(0)); }
     template<typename T> static inline T reciprocal_val(T x) { return T(1) / x; }
 } // namespace unary_ops
@@ -156,7 +181,9 @@ namespace unary_ops {
 // On x86, reduces binary size by eliminating per-TU inline copies.
 // vec_body / scalar_fn kept for non-float dispatch and in-place ops.
 // FAST PATH: trusted tensors skip contiguous check & dtype dispatch entirely.
-#define DEFINE_UNARY_OP(name, vec_body, scalar_fn) \
+// integral_result: what an integral (or Bool) `self` gives — PyTorch either computes in Float
+// or, for ops closed over the integers, keeps the dtype.
+#define DEFINE_UNARY_OP(name, vec_body, scalar_fn, integral_result) \
 inline Tensor name(const Tensor& self) { \
     if (self.is_trusted()) { \
         Tensor result = at::empty(self.sizes()); \
@@ -164,6 +191,7 @@ inline Tensor name(const Tensor& self) { \
                          result.mutable_data_ptr<float>(), self.numel()); \
         return result; \
     } \
+    if (c10::isIntegralType(self.dtype(), /*include_bool=*/true)) return integral_result; \
     Tensor input = self.is_contiguous() ? self : self.contiguous(); \
     Tensor result = empty_like(input); \
     if (input.dtype() == c10::ScalarType::Float) { \
@@ -182,6 +210,8 @@ inline Tensor name(const Tensor& self) { \
 
 #define DEFINE_UNARY_OP_INPLACE(name, vec_body, scalar_fn) \
 inline Tensor& name##_(Tensor& self) { \
+    if (c10::isIntegralType(self.dtype(), /*include_bool=*/true)) \
+        return detail::assign_inplace_result(self, name(self), #name "_"); \
     if (!self.is_contiguous()) { \
         Tensor tmp = name(self); \
         self.copy_(tmp); \
@@ -215,6 +245,8 @@ inline Tensor neg(const Tensor& self) {
                       result.mutable_data_ptr<float>(), self.numel());
         return result;
     }
+    if (c10::isIntegralType(self.dtype(), /*include_bool=*/true))
+        return detail::unary_integral(self, "neg", [](auto x) { return -x; });
     if (c10::isComplexType(self.dtype())) {
         Tensor input = self.is_contiguous() ? self : self.contiguous();
         Tensor result = empty(input.sizes(), TensorOptions().dtype(input.dtype()).device(input.device()));
@@ -249,6 +281,8 @@ inline Tensor abs(const Tensor& self) {
                       result.mutable_data_ptr<float>(), self.numel());
         return result;
     }
+    if (c10::isIntegralType(self.dtype(), /*include_bool=*/true))
+        return detail::unary_integral(self, "abs", [](auto x) { return x < 0 ? -x : x; });
     if (c10::isComplexType(self.dtype())) {
         Tensor input = self.is_contiguous() ? self : self.contiguous();
         c10::ScalarType out_dtype = (input.dtype() == c10::ScalarType::ComplexDouble)
@@ -284,24 +318,42 @@ inline Tensor abs(const Tensor& self) {
 }
 
 // Unary ops with TUDA VecF (portable across AVX2/NEON/E2K/Scalar)
-DEFINE_UNARY_OP(sqrt,       tuda::sqrt_vec(v),       unary_ops::sqrt_val)
-DEFINE_UNARY_OP(rsqrt,      tuda::rsqrt_vec(v),      unary_ops::rsqrt_val)
-DEFINE_UNARY_OP(square,     tuda::square_vec(v),     unary_ops::square_val)
-DEFINE_UNARY_OP(exp,        tuda::exp_vec(v),        unary_ops::exp_val)
-DEFINE_UNARY_OP(log,        tuda::log_vec(v),        unary_ops::log_val)
-DEFINE_UNARY_OP(log2,       tuda::log2_vec(v),       unary_ops::log2_val)
-DEFINE_UNARY_OP(log10,      tuda::log10_vec(v),      unary_ops::log10_val)
-DEFINE_UNARY_OP(sin,        tuda::sin_vec(v),        unary_ops::sin_val)
-DEFINE_UNARY_OP(cos,        tuda::cos_vec(v),        unary_ops::cos_val)
-DEFINE_UNARY_OP(tan,        tuda::tan_vec(v),        unary_ops::tan_val)
-DEFINE_UNARY_OP(tanh,       tuda::tanh_vec(v),       unary_ops::tanh_val)
-DEFINE_UNARY_OP(sigmoid,    tuda::sigmoid_vec(v),    unary_ops::sigmoid_val)
-DEFINE_UNARY_OP(relu,       tuda::relu_vec(v),       unary_ops::relu_val)
-DEFINE_UNARY_OP(ceil,       tuda::ceil_vec(v),       unary_ops::ceil_val)
-DEFINE_UNARY_OP(floor,      tuda::floor_vec(v),      unary_ops::floor_val)
-DEFINE_UNARY_OP(round,      tuda::round_vec(v),      unary_ops::round_val)
-DEFINE_UNARY_OP(sign,       tuda::sign_vec(v),       unary_ops::sign_val)
-DEFINE_UNARY_OP(reciprocal, tuda::reciprocal_vec(v), unary_ops::reciprocal_val)
+DEFINE_UNARY_OP(sqrt,       tuda::sqrt_vec(v),       unary_ops::sqrt_val,
+    sqrt(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(rsqrt,      tuda::rsqrt_vec(v),      unary_ops::rsqrt_val,
+    rsqrt(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(square,     tuda::square_vec(v),     unary_ops::square_val,
+    detail::unary_integral(self, "square", [](auto x) { return x * x; }))
+DEFINE_UNARY_OP(exp,        tuda::exp_vec(v),        unary_ops::exp_val,
+    exp(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(log,        tuda::log_vec(v),        unary_ops::log_val,
+    log(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(log2,       tuda::log2_vec(v),       unary_ops::log2_val,
+    log2(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(log10,      tuda::log10_vec(v),      unary_ops::log10_val,
+    log10(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(sin,        tuda::sin_vec(v),        unary_ops::sin_val,
+    sin(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(cos,        tuda::cos_vec(v),        unary_ops::cos_val,
+    cos(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(tan,        tuda::tan_vec(v),        unary_ops::tan_val,
+    tan(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(tanh,       tuda::tanh_vec(v),       unary_ops::tanh_val,
+    tanh(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(sigmoid,    tuda::sigmoid_vec(v),    unary_ops::sigmoid_val,
+    sigmoid(self.to(c10::ScalarType::Float)))
+DEFINE_UNARY_OP(relu,       tuda::relu_vec(v),       unary_ops::relu_val,
+    detail::unary_integral(self, "relu", [](auto x) { return x > 0 ? x : 0; }))
+DEFINE_UNARY_OP(ceil,       tuda::ceil_vec(v),       unary_ops::ceil_val,
+    detail::unary_integral(self, "ceil", [](auto x) { return x; }))
+DEFINE_UNARY_OP(floor,      tuda::floor_vec(v),      unary_ops::floor_val,
+    detail::unary_integral(self, "floor", [](auto x) { return x; }))
+DEFINE_UNARY_OP(round,      tuda::round_vec(v),      unary_ops::round_val,
+    detail::unary_integral(self, "round", [](auto x) { return x; }))
+DEFINE_UNARY_OP(sign,       tuda::sign_vec(v),       unary_ops::sign_val,
+    self.dtype() == c10::ScalarType::Bool ? self.clone() : detail::unary_integral(self, "sign", [](auto x) { return (x > 0) - (x < 0); }))
+DEFINE_UNARY_OP(reciprocal, tuda::reciprocal_vec(v), unary_ops::reciprocal_val,
+    reciprocal(self.to(c10::ScalarType::Float)))
 
 // In-place variants
 DEFINE_UNARY_OP_INPLACE(neg,     tuda::neg_vec(v),        unary_ops::neg_val)
@@ -380,7 +432,7 @@ inline Tensor& zero_(Tensor& self) {
             if (n > 0) std::memset(self.data_ptr(), 0, self.nbytes());   // A02: empty -> null data
         }
     } else {
-        PT_DISPATCH_ALL_TYPES(self.dtype(), "zero_", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "zero_", [&] {
             scalar_t* base = self.mutable_data_ptr<scalar_t>();
             int64_t n = self.numel();
             int64_t ndim = self.dim();
@@ -411,7 +463,7 @@ inline Tensor& fill_(Tensor& self, Scalar value) {
         return self;
     }
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "fill_", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "fill_", [&] {
         scalar_t val = value.to<scalar_t>();
         if (self.is_contiguous()) {
             scalar_t* data = self.mutable_data_ptr<scalar_t>();
@@ -451,6 +503,7 @@ inline Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
         (min_val.isFloatingPoint() || max_val.isFloatingPoint())) {
         return clamp(self.to(c10::ScalarType::Float), min_val, max_val);
     }
+    if (self.dtype() == c10::ScalarType::Bool) return clamp(self.to(c10::ScalarType::Long), min_val, max_val);
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
     PT_DISPATCH_ALL_TYPES(input.dtype(), "clamp", [&] {
@@ -473,6 +526,7 @@ inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::opti
         ((min_opt && min_opt->isFloatingPoint()) || (max_opt && max_opt->isFloatingPoint()))) {
         return clamp(self.to(c10::ScalarType::Float), min_opt, max_opt);   // A02: see above
     }
+    if (self.dtype() == c10::ScalarType::Bool) return clamp(self.to(c10::ScalarType::Long), min_opt, max_opt);
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
     PT_DISPATCH_ALL_TYPES(input.dtype(), "clamp_opt", [&] {
@@ -542,7 +596,7 @@ inline Tensor triu(const Tensor& self, int64_t diagonal = 0) {
     Tensor result = zeros_like(input);
     int64_t rows = input.size(0);
     int64_t cols = input.size(1);
-    PT_DISPATCH_ALL_TYPES(input.dtype(), "triu", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "triu", [&] {
         const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         for (int64_t i = 0; i < rows; ++i) {
@@ -561,7 +615,7 @@ inline Tensor tril(const Tensor& self, int64_t diagonal = 0) {
     Tensor result = zeros_like(input);
     int64_t rows = input.size(0);
     int64_t cols = input.size(1);
-    PT_DISPATCH_ALL_TYPES(input.dtype(), "tril", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "tril", [&] {
         const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         for (int64_t i = 0; i < rows; ++i) {
@@ -580,7 +634,7 @@ inline Tensor diag(const Tensor& self, int64_t diagonal = 0) {
         int64_t n = self.size(0) + std::abs(diagonal);
         Tensor result = zeros({n, n}, TensorOptions().dtype(self.dtype()).device(self.device()));
         Tensor input = self.is_contiguous() ? self : self.contiguous();
-        PT_DISPATCH_ALL_TYPES(self.dtype(), "diag_1d", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "diag_1d", [&] {
             const scalar_t* in = input.data_ptr<scalar_t>();
             scalar_t* out = result.mutable_data_ptr<scalar_t>();
             for (int64_t i = 0; i < self.size(0); ++i) {
@@ -603,7 +657,7 @@ inline Tensor diag(const Tensor& self, int64_t diagonal = 0) {
         if (diag_size <= 0) return zeros({0}, TensorOptions().dtype(self.dtype()).device(self.device()));
         Tensor input = self.is_contiguous() ? self : self.contiguous();
         Tensor result = empty({diag_size}, TensorOptions().dtype(self.dtype()).device(self.device()));
-        PT_DISPATCH_ALL_TYPES(self.dtype(), "diag_2d", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "diag_2d", [&] {
             const scalar_t* in = input.data_ptr<scalar_t>();
             scalar_t* out = result.mutable_data_ptr<scalar_t>();
             for (int64_t i = 0; i < diag_size; ++i) {
@@ -694,7 +748,7 @@ inline Tensor add(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
         return result;
     }
 
-    PT_DISPATCH_ALL_TYPES(result_dtype, "add", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(result_dtype, "add", [&] {
         scalar_t alpha_val = alpha.to<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t n = result.numel();
@@ -737,6 +791,8 @@ inline Tensor sub(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
                       result.mutable_data_ptr<float>(), result.numel());
         return result;
     }
+    PT_CHECK_MSG(self.dtype() != c10::ScalarType::Bool || other.dtype() != c10::ScalarType::Bool,
+        "sub: subtraction with two bool tensors is not supported, use logical_xor");
     return add(self, other, Scalar(-alpha.toDouble()));
 }
 
@@ -786,7 +842,7 @@ inline Tensor mul(const Tensor& self, const Tensor& other) {
         return result;
     }
 
-    PT_DISPATCH_ALL_TYPES(result_dtype, "mul", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(result_dtype, "mul", [&] {
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t n = result.numel();
 
@@ -905,10 +961,9 @@ inline Tensor add(const Tensor& self, Scalar other, Scalar alpha = 1) {
 
     // A02: an integral tensor plus a floating-point scalar computes in Float (PyTorch:
     // Long + 2.5 -> Float [3.5, ...]); previously 2.5 was truncated to 2 and the result stayed Long.
-    if (detail::scalar_op_dtype(self, other) != self.dtype() ||
-        detail::scalar_op_dtype(self, alpha) != self.dtype()) {
-        return add(self.to(c10::ScalarType::Float), other, alpha);
-    }
+    const c10::ScalarType dt = c10::promoteTypes(detail::scalar_op_dtype(self, other),
+                                                 detail::scalar_op_dtype(self, alpha));
+    if (dt != self.dtype()) return add(self.to(dt), other, alpha);
 
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
@@ -969,7 +1024,7 @@ inline Tensor mul(const Tensor& self, Scalar other) {
 
     // A02: Long * 0.5 -> Float (PyTorch); previously 0.5 was truncated to 0 -> all zeros.
     if (detail::scalar_op_dtype(self, other) != self.dtype()) {
-        return mul(self.to(c10::ScalarType::Float), other);
+        return mul(self.to(detail::scalar_op_dtype(self, other)), other);
     }
 
     Tensor input = self.is_contiguous() ? self : self.contiguous();
@@ -1010,6 +1065,13 @@ inline Tensor div(const Tensor& self, Scalar other) {
 }
 
 inline Tensor pow(const Tensor& self, Scalar exponent) {
+    if (c10::isIntegralType(self.dtype(), /*include_bool=*/true)) {
+        const c10::ScalarType dt = detail::scalar_op_dtype(self, exponent);
+        if (dt != self.dtype()) return pow(self.to(dt), exponent);
+        const int64_t e = exponent.toLong();
+        PT_CHECK_MSG(e >= 0, "pow: integers to negative integer powers are not allowed");
+        return detail::unary_integral(self, "pow", [e](auto x) { return detail::integral_pow(x, e); });
+    }
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
 
@@ -1019,9 +1081,18 @@ inline Tensor pow(const Tensor& self, Scalar exponent) {
         double exp_val = exponent.toDouble();
         int64_t n = input.numel();
 
-        for (int64_t i = 0; i < n; ++i) {
-            out[i] = static_cast<scalar_t>(std::pow(static_cast<double>(in[i]), exp_val));
-        }
+        // Common exponents without libm: vectorizable, and 0.5 is sqrt (NaN for -inf) as in PyTorch.
+        auto apply = [&](auto f) {
+            for (int64_t i = 0; i < n; ++i) out[i] = static_cast<scalar_t>(f(in[i]));
+        };
+        if (exp_val == 2.0)       apply([](scalar_t x) { return x * x; });
+        else if (exp_val == 1.0)  apply([](scalar_t x) { return x; });
+        else if (exp_val == 3.0)  apply([](scalar_t x) { const double d = static_cast<double>(x); return d * d * d; });
+        else if (exp_val == 0.5)  apply([](scalar_t x) { return std::sqrt(x); });
+        else if (exp_val == -0.5) apply([](scalar_t x) { return 1.0 / std::sqrt(static_cast<double>(x)); });
+        else if (exp_val == -1.0) apply([](scalar_t x) { return scalar_t(1) / x; });
+        else if (exp_val == -2.0) apply([](scalar_t x) { const double d = static_cast<double>(x); return 1.0 / (d * d); });
+        else apply([exp_val](scalar_t x) { return std::pow(static_cast<double>(x), exp_val); });
     });
 
     return result;
@@ -1448,7 +1519,7 @@ inline Tensor addcdiv(const Tensor& self, const Tensor& tensor1, const Tensor& t
 // A02: PyTorch broadcasts and promotes. Previously a same-shape check was the only guard and
 // both buffers were read linearly through self's scalar_t: wrong values for transposed/sliced
 // views, out-of-bounds reads for zero-stride expanded tensors or a narrower-dtype `other`.
-// (NaN handling is unchanged: `a > b ? a : b`, i.e. not NaN-propagating like PyTorch.)
+// NaN in either operand gives NaN, as in PyTorch.
 #define A02_DEFINE_MINMAX(name, op)                                                            \
 inline Tensor name(const Tensor& self, const Tensor& other) {                                   \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
@@ -1456,18 +1527,18 @@ inline Tensor name(const Tensor& self, const Tensor& other) {                   
     const Tensor a_t = detail::cast_to(self, rt);                                                \
     const Tensor b_t = detail::cast_to(other, rt);                                               \
     Tensor result = empty(result_shape, TensorOptions().dtype(rt).device(self.device()));       \
-    PT_DISPATCH_ALL_TYPES(rt, #name, [&] {                                                       \
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(rt, #name, [&] {                                                       \
         const scalar_t* a = a_t.data_ptr<scalar_t>();                                            \
         const scalar_t* b = b_t.data_ptr<scalar_t>();                                            \
         scalar_t* out = result.mutable_data_ptr<scalar_t>();                                     \
         int64_t n = result.numel();                                                              \
         if (a_t.sizes() == b_t.sizes() && a_t.is_contiguous() && b_t.is_contiguous()) {         \
-            for (int64_t i = 0; i < n; ++i) out[i] = (a[i] op b[i]) ? a[i] : b[i];              \
+            for (int64_t i = 0; i < n; ++i) out[i] = (a[i] op b[i] || a[i] != a[i]) ? a[i] : b[i];            \
         } else {                                                                                 \
             for (int64_t i = 0; i < n; ++i) {                                                    \
                 const scalar_t x = a[detail::broadcast_index(i, result.sizes(), a_t.sizes(), a_t.strides())]; \
                 const scalar_t y = b[detail::broadcast_index(i, result.sizes(), b_t.sizes(), b_t.strides())]; \
-                out[i] = (x op y) ? x : y;                                                       \
+                out[i] = (x op y || x != x) ? x : y;                                             \
             }                                                                                    \
         }                                                                                        \
     });                                                                                          \
@@ -1497,7 +1568,7 @@ inline Tensor name(const Tensor& self, const Tensor& other) { \
     Tensor other_c = detail::cast_to(other, ct); \
     if (!self_c.is_contiguous()) self_c = self_c.contiguous(); \
     if (!other_c.is_contiguous()) other_c = other_c.contiguous(); \
-    PT_DISPATCH_ALL_TYPES(ct, #name, [&] { \
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(ct, #name, [&] { \
         bool* out = result.mutable_data_ptr<bool>(); \
         const scalar_t* a = self_c.data_ptr<scalar_t>(); \
         const scalar_t* b = other_c.data_ptr<scalar_t>(); \
@@ -1524,7 +1595,7 @@ inline Tensor name(const Tensor& self, Scalar other) { \
     /* Ensure contiguous for sequential data[i] access */ \
     Tensor self_c = self.is_contiguous() ? self : self.contiguous(); \
     const bool compare_in_double = c10::isIntegralType(self_c.dtype(), true) && other.isFloatingPoint(); \
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), #name "_scalar", [&] { \
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), #name "_scalar", [&] { \
         bool* out = result.mutable_data_ptr<bool>(); \
         const scalar_t* a = self_c.data_ptr<scalar_t>(); \
         int64_t n = self_c.numel(); \

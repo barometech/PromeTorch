@@ -184,7 +184,7 @@ inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index)
     const Tensor index_c = index.is_contiguous() ? index : index.contiguous();
     const int64_t* idx_data = index_c.data_ptr<int64_t>();
 
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "index_select", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "index_select", [&] {
         const scalar_t* src = self_c.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -267,7 +267,7 @@ inline Tensor masked_select(const Tensor& self, const Tensor& mask) {
         return result;
     }
 
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "masked_select", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "masked_select", [&] {
         const scalar_t* src = self_c.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -297,7 +297,7 @@ inline Tensor& masked_fill_(Tensor& self, const Tensor& mask, Scalar value) {
     Tensor self_c = self.is_contiguous() ? self : self.contiguous();
     const bool* mask_data = mask_c.data_ptr<bool>();
 
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "masked_fill_", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "masked_fill_", [&] {
         scalar_t* data = self_c.mutable_data_ptr<scalar_t>();
         scalar_t fill_val = value.to<scalar_t>();
         int64_t n = self_c.numel();
@@ -350,7 +350,7 @@ inline Tensor where(const Tensor& condition, const Tensor& self, const Tensor& o
 
     const bool* cond_data = condition.data_ptr<bool>();
 
-    PT_DISPATCH_ALL_TYPES(result_dtype, "where", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(result_dtype, "where", [&] {
         const scalar_t* self_data = self_p.data_ptr<scalar_t>();
         const scalar_t* other_data = other_p.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
@@ -391,7 +391,7 @@ inline Tensor nonzero(const Tensor& self) {
     // First count nonzero elements
     int64_t count = 0;
 
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "nonzero_count", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "nonzero_count", [&] {
         const scalar_t* data = self_c.data_ptr<scalar_t>();
         int64_t n = self_c.numel();
 
@@ -411,7 +411,7 @@ inline Tensor nonzero(const Tensor& self) {
 
     int64_t* out = result.mutable_data_ptr<int64_t>();
 
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "nonzero", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "nonzero", [&] {
         const scalar_t* data = self_c.data_ptr<scalar_t>();
         int64_t n = self_c.numel();
         int64_t out_idx = 0;
@@ -461,7 +461,7 @@ inline Tensor gather(const Tensor& self, int64_t dim, const Tensor& index) {
     const Tensor index_c = index.is_contiguous() ? index : index.contiguous();
     const int64_t* idx_data = index_c.data_ptr<int64_t>();
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "gather", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "gather", [&] {
         const scalar_t* src = self.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
@@ -549,7 +549,7 @@ inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Te
     check_and_prepare_scatter("scatter_", self, dim, index, src, index_cc);
     const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "scatter_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
         const scalar_t* src_data = src.data_ptr<scalar_t>();
 
@@ -602,7 +602,7 @@ inline Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, cons
     check_and_prepare_scatter("scatter_add_", self, dim, index, src, index_cc);
     const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_add_", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "scatter_add_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
         const scalar_t* src_data = src.data_ptr<scalar_t>();
 
@@ -668,7 +668,7 @@ inline Tensor index_with_tensor(const Tensor& self, int64_t dim, const Tensor& i
     int64_t outer_size = 1;
     for (int64_t d = 0; d < dim; ++d) outer_size *= self.size(d);
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "index_with_tensor", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "index_with_tensor", [&] {
         Tensor self_c = self.contiguous();
         const scalar_t* src = self_c.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
@@ -728,7 +728,7 @@ inline Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const 
         "index_put_: values has ", values.numel(), " elements, need at least ",
         outer_size * idx_numel * inner_size);
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "index_put_", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "index_put_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
         Tensor vals_c = values.contiguous();
         const scalar_t* src = vals_c.data_ptr<scalar_t>();
@@ -821,7 +821,7 @@ inline Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Tensor
     PT_CHECK_MSG(vals_c.numel() >= need,
         "boolean_index_put_: values has ", vals_c.numel(), " elements, need at least ", need);
 
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "boolean_index_put_", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "boolean_index_put_", [&] {
         scalar_t* dst = self_c.mutable_data_ptr<scalar_t>();
         const scalar_t* src = vals_c.data_ptr<scalar_t>();
         int64_t n = self_c.numel();
@@ -868,7 +868,7 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
         counts = at::zeros(self.sizes(), TensorOptions().dtype(c10::ScalarType::Long));
     }
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "scatter_reduce_", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "scatter_reduce_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
         const scalar_t* src_data = src.data_ptr<scalar_t>();
         int64_t* cnt_data = (reduce == "mean") ? counts.mutable_data_ptr<int64_t>() : nullptr;

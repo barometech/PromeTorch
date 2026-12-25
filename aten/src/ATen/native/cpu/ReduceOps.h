@@ -29,8 +29,14 @@ namespace native {
 // to 44; int32 sums past 2^31 were signed-overflow UB). Unsigned arithmetic gives the same
 // two's-complement wrap as PyTorch for int64 overflow without UB.
 namespace detail {
+
+// max/min treat NaN as the extreme value, like PyTorch: the first NaN wins and stays.
+template<typename T> inline bool max_improves(T v, T best) { return !(v <= best) && best == best; }
+template<typename T> inline bool min_improves(T v, T best) { return !(v >= best) && best == best; }
+inline double nan_max(double a, double b) { return max_improves(b, a) ? b : a; }
+inline double nan_min(double a, double b) { return min_improves(b, a) ? b : a; }
 inline c10::ScalarType reduction_out_dtype(c10::ScalarType in) {
-    return c10::isIntegralType(in, /*include_bool=*/false) ? c10::ScalarType::Long : in;
+    return c10::isIntegralType(in, /*include_bool=*/true) ? c10::ScalarType::Long : in;
 }
 inline int64_t wrap_add(int64_t a, int64_t b) {
     return static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
@@ -85,6 +91,7 @@ inline bool slice_has_nan(const T* p, int64_t n, int64_t stride) {
 
 // Sum all elements
 inline Tensor sum(const Tensor& self) {
+    if (self.dtype() == c10::ScalarType::Bool) return sum(self.to(c10::ScalarType::Byte));
     Tensor result = zeros({}, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
                                   .device(self.device()));
 
@@ -116,6 +123,7 @@ inline Tensor sum(const Tensor& self) {
 
 // Sum along dimension
 inline Tensor sum(const Tensor& self, int64_t dim, bool keepdim = false) {
+    if (self.dtype() == c10::ScalarType::Bool) return sum(self.to(c10::ScalarType::Byte), dim, keepdim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -201,6 +209,7 @@ inline Tensor mean(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // Product all elements
 inline Tensor prod(const Tensor& self) {
+    if (self.dtype() == c10::ScalarType::Bool) return prod(self.to(c10::ScalarType::Byte));
     Tensor result = ones({}, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
                                  .device(self.device()));
 
@@ -228,6 +237,7 @@ inline Tensor prod(const Tensor& self) {
 
 // Max all elements
 inline Tensor max(const Tensor& self) {
+    if (self.dtype() == c10::ScalarType::Bool) return max(self.to(c10::ScalarType::Byte)).to(c10::ScalarType::Bool);
     PT_CHECK(self.numel() > 0);
 
     Tensor result = empty({}, TensorOptions().dtype(self.dtype()).device(self.device()));
@@ -244,7 +254,7 @@ inline Tensor max(const Tensor& self) {
         scalar_t max_val = data[0];
         int64_t n = contiguous_self.numel();
         for (int64_t i = 1; i < n; ++i)
-            if (data[i] > max_val) max_val = data[i];
+            if (detail::max_improves(data[i], max_val)) max_val = data[i];
         result.mutable_data_ptr<scalar_t>()[0] = max_val;
     });
 
@@ -253,6 +263,10 @@ inline Tensor max(const Tensor& self) {
 
 // Max along dimension (returns values and indices)
 inline std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keepdim = false) {
+    if (self.dtype() == c10::ScalarType::Bool) {
+        auto [values, indices] = max(self.to(c10::ScalarType::Byte), dim, keepdim);
+        return {values.to(c10::ScalarType::Bool), indices};
+    }
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -306,7 +320,7 @@ inline std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keep
 
             for (int64_t r = 1; r < reduce_size; ++r) {
                 int64_t in_idx = (outer * reduce_size + r) * inner_size + inner;
-                if (in[in_idx] > max_val) {
+                if (detail::max_improves(in[in_idx], max_val)) {
                     max_val = in[in_idx];
                     max_idx = r;
                 }
@@ -323,6 +337,7 @@ inline std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keep
 
 // Min all elements
 inline Tensor min(const Tensor& self) {
+    if (self.dtype() == c10::ScalarType::Bool) return min(self.to(c10::ScalarType::Byte)).to(c10::ScalarType::Bool);
     PT_CHECK(self.numel() > 0);
 
     Tensor result = empty({}, TensorOptions().dtype(self.dtype()).device(self.device()));
@@ -339,7 +354,7 @@ inline Tensor min(const Tensor& self) {
         scalar_t min_val = data[0];
         int64_t n = contiguous_self.numel();
         for (int64_t i = 1; i < n; ++i)
-            if (data[i] < min_val) min_val = data[i];
+            if (detail::min_improves(data[i], min_val)) min_val = data[i];
         result.mutable_data_ptr<scalar_t>()[0] = min_val;
     });
 
@@ -348,6 +363,10 @@ inline Tensor min(const Tensor& self) {
 
 // Min along dimension
 inline std::tuple<Tensor, Tensor> min(const Tensor& self, int64_t dim, bool keepdim = false) {
+    if (self.dtype() == c10::ScalarType::Bool) {
+        auto [values, indices] = min(self.to(c10::ScalarType::Byte), dim, keepdim);
+        return {values.to(c10::ScalarType::Bool), indices};
+    }
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -397,7 +416,7 @@ inline std::tuple<Tensor, Tensor> min(const Tensor& self, int64_t dim, bool keep
 
             for (int64_t r = 1; r < reduce_size; ++r) {
                 int64_t in_idx = (outer * reduce_size + r) * inner_size + inner;
-                if (in[in_idx] < min_val) {
+                if (detail::min_improves(in[in_idx], min_val)) {
                     min_val = in[in_idx];
                     min_idx = r;
                 }
@@ -426,7 +445,7 @@ inline Tensor argmax(const Tensor& self) {
         int64_t n = contiguous_self.numel();
 
         for (int64_t i = 1; i < n; ++i) {
-            if (data[i] > max_val) {
+            if (detail::max_improves(data[i], max_val)) {
                 max_val = data[i];
                 max_idx = i;
             }
@@ -452,7 +471,7 @@ inline Tensor argmin(const Tensor& self) {
         int64_t n = contiguous_self.numel();
 
         for (int64_t i = 1; i < n; ++i) {
-            if (data[i] < min_val) {
+            if (detail::min_improves(data[i], min_val)) {
                 min_val = data[i];
                 min_idx = i;
             }
@@ -508,7 +527,7 @@ inline Tensor argmax(const Tensor& self, int64_t dim, bool keepdim = false) {
 
             for (int64_t d = 1; d < dim_size; ++d) {
                 scalar_t val = data[outer * dim_size * inner_size + d * inner_size + inner];
-                if (val > max_val) {
+                if (detail::max_improves(val, max_val)) {
                     max_val = val;
                     max_idx = d;
                 }
@@ -561,7 +580,7 @@ inline Tensor argmin(const Tensor& self, int64_t dim, bool keepdim = false) {
 
             for (int64_t d = 1; d < dim_size; ++d) {
                 scalar_t val = data[outer * dim_size * inner_size + d * inner_size + inner];
-                if (val < min_val) {
+                if (detail::min_improves(val, min_val)) {
                     min_val = val;
                     min_idx = d;
                 }
@@ -693,14 +712,14 @@ inline Tensor norm(const Tensor& self_in, Scalar p = 2) {
             // A02: -inf norm is min |x| (was computed as max |x|).
             double min_val = std::numeric_limits<double>::infinity();
             for (int64_t i = 0; i < n; ++i) {
-                min_val = std::min(min_val, std::abs(static_cast<double>(data[i])));
+                min_val = detail::nan_min(min_val, std::abs(static_cast<double>(data[i])));
             }
             result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(min_val);
         } else if (std::isinf(p_val)) {
             // L-infinity norm
             double max_val = 0;
             for (int64_t i = 0; i < n; ++i) {
-                max_val = std::max(max_val, std::abs(static_cast<double>(data[i])));
+                max_val = detail::nan_max(max_val, std::abs(static_cast<double>(data[i])));
             }
             result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(max_val);
         } else {
@@ -756,8 +775,8 @@ inline Tensor norm(const Tensor& self, Scalar p, int64_t dim, bool keepdim = fal
                     if (p_val == 2.0) acc += val * val;
                     else if (p_val == 1.0) acc += val;
                     else if (p_val == 0.0) acc += (val != 0.0) ? 1.0 : 0.0;
-                    else if (neg_inf) acc = std::min(acc, val);
-                    else if (std::isinf(p_val)) acc = std::max(acc, val);
+                    else if (neg_inf) acc = detail::nan_min(acc, val);
+                    else if (std::isinf(p_val)) acc = detail::nan_max(acc, val);
                     else acc += std::pow(val, p_val);
                 }
                 if (p_val == 2.0) acc = std::sqrt(acc);
@@ -805,6 +824,7 @@ inline Tensor std(const Tensor& self, int64_t dim, bool unbiased = true, bool ke
 
 // Product along dimension
 inline Tensor prod(const Tensor& self, int64_t dim, bool keepdim = false) {
+    if (self.dtype() == c10::ScalarType::Bool) return prod(self.to(c10::ScalarType::Byte), dim, keepdim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     std::vector<int64_t> out_shape;
@@ -846,7 +866,7 @@ inline bool all(const Tensor& self) {
     bool result = true;
 
     Tensor contiguous_self = self.contiguous();
-    PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "all", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(contiguous_self.dtype(), "all", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
         int64_t n = contiguous_self.numel();
 
@@ -865,7 +885,7 @@ inline bool any(const Tensor& self) {
     bool result = false;
 
     Tensor contiguous_self = self.contiguous();
-    PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "any", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(contiguous_self.dtype(), "any", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
         int64_t n = contiguous_self.numel();
 
@@ -893,7 +913,7 @@ inline std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, boo
     Tensor values = input.clone();
     Tensor indices = empty(self.sizes(), TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
 
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "sort", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "sort", [&] {
         scalar_t* vals = values.mutable_data_ptr<scalar_t>();
         int64_t* idx = indices.mutable_data_ptr<int64_t>();
 
@@ -1028,6 +1048,7 @@ inline std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_t di
 
 // Cumulative sum along dimension
 inline Tensor cumsum(const Tensor& self, int64_t dim) {
+    if (self.dtype() == c10::ScalarType::Bool) return cumsum(self.to(c10::ScalarType::Byte), dim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -1113,7 +1134,7 @@ inline Tensor logsumexp(const Tensor& self, int64_t dim, bool keepdim = false) {
             scalar_t max_val = in[(outer * reduce_size + 0) * inner_size + inner];
             for (int64_t r = 1; r < reduce_size; ++r) {
                 scalar_t v = in[(outer * reduce_size + r) * inner_size + inner];
-                if (v > max_val) max_val = v;
+                if (detail::max_improves(v, max_val)) max_val = v;
             }
 
             // Handle -inf (all elements -inf) → result is -inf.
@@ -1150,7 +1171,7 @@ inline Tensor logsumexp(const Tensor& self) {
             return;
         }
         scalar_t max_val = d[0];
-        for (int64_t i = 1; i < n; ++i) if (d[i] > max_val) max_val = d[i];
+        for (int64_t i = 1; i < n; ++i) if (detail::max_improves(d[i], max_val)) max_val = d[i];
         if (!std::isfinite(max_val)) {
             result.mutable_data_ptr<scalar_t>()[0] = max_val;
             return;
@@ -1167,6 +1188,7 @@ inline Tensor logsumexp(const Tensor& self) {
 
 // Cumulative product along dimension
 inline Tensor cumprod(const Tensor& self, int64_t dim) {
+    if (self.dtype() == c10::ScalarType::Bool) return cumprod(self.to(c10::ScalarType::Byte), dim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);

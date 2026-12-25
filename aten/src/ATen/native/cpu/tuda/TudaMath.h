@@ -30,8 +30,8 @@ static inline VecF exp_vec(VecF x) {
     return VecF(vec::exp256_ps(x.val));
 #elif defined(TUDA_NEON)
     // Cephes exp: same algorithm as AVX2, NEON intrinsics
-    const float32x4_t exp_hi = vdupq_n_f32(88.3762626647949f);
-    const float32x4_t exp_lo = vdupq_n_f32(-88.3762626647949f);
+    const float32x4_t exp_hi = vdupq_n_f32(100.0f);
+    const float32x4_t exp_lo = vdupq_n_f32(-110.0f);
     const float32x4_t log2e  = vdupq_n_f32(1.44269504088896341f);
     const float32x4_t c1     = vdupq_n_f32(0.693359375f);
     const float32x4_t c2     = vdupq_n_f32(-2.12194440e-4f);
@@ -61,13 +61,13 @@ static inline VecF exp_vec(VecF x) {
     y = vfmaq_f32(p5, y, v);
     y = vfmaq_f32(vaddq_f32(v, one), y, vmulq_f32(v, v));
 
-    // 2^n: shift integer into float exponent
-    int32x4_t n = vcvtnq_s32_f32(fx);
-    n = vaddq_s32(n, vdupq_n_s32(0x7f));
-    n = vshlq_n_s32(n, 23);
-    float32x4_t pow2n = vreinterpretq_f32_s32(n);
-
-    return VecF(vmulq_f32(y, pow2n));
+    // 2^n in two halves (see vec::exp256_ps)
+    const int32x4_t n  = vcvtnq_s32_f32(fx);
+    const int32x4_t n1 = vshrq_n_s32(n, 1);
+    const int32x4_t n2 = vsubq_s32(n, n1);
+    const int32x4_t bias = vdupq_n_s32(0x7f);
+    y = vmulq_f32(y, vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(n1, bias), 23)));
+    return VecF(vmulq_f32(y, vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(n2, bias), 23))));
 #else
     // E2K / Scalar: element-wise std::exp
     VecF result;
@@ -148,20 +148,17 @@ static inline VecF cos_vec(VecF x) {
 }
 
 // ============================================================================
-// tanh = 1 - 2/(1 + exp(2x))
+// tanh
 // ============================================================================
 
 static inline VecF tanh_vec(VecF x) {
 #if defined(TUDA_AVX2)
     return VecF(vec::tanh256_ps(x.val));
 #else
-    VecF two = VecF::broadcast(2.0f);
-    VecF one = VecF::broadcast(1.0f);
-    VecF nine = VecF::broadcast(9.0f);
-    VecF neg_nine = VecF::broadcast(-9.0f);
-    x = nine.min(neg_nine.max(x));
-    VecF e2x = exp_vec(x * two);
-    return one - two / (one + e2x);
+    float v[VecF::width];
+    x.store(v);
+    for (float& e : v) e = std::tanh(e);
+    return VecF::load(v);
 #endif
 }
 
@@ -174,9 +171,6 @@ static inline VecF sigmoid_vec(VecF x) {
     return VecF(vec::sigmoid256_ps(x.val));
 #else
     VecF one = VecF::broadcast(1.0f);
-    VecF clamp_hi = VecF::broadcast(20.0f);
-    VecF clamp_lo = VecF::broadcast(-20.0f);
-    x = clamp_hi.min(clamp_lo.max(x));
     VecF negx = VecF::zero() - x;
     VecF ex = exp_vec(negx);
     return one / (one + ex);
@@ -269,58 +263,29 @@ static inline VecF sign_vec(VecF v) {
 // ============================================================================
 
 static inline float vec_max(const float* data, int64_t n) {
-    constexpr int W = VecF::width;
-    if (n == 0) return -INFINITY;
-    VecF vmax = VecF::broadcast(-INFINITY);
-    int64_t i = 0;
-    for (; i + W <= n; i += W) {
-        vmax = vmax.max(VecF::load(data + i));
-    }
-    float result = vmax.hsum(); // not ideal for max, but handles scalar
-    // For actual max, unroll manually
 #if defined(TUDA_AVX2)
-    __m128 hi = _mm256_extractf128_ps(vmax.val, 1);
-    __m128 lo = _mm256_castps256_ps128(vmax.val);
-    lo = _mm_max_ps(lo, hi);
-    lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
-    lo = _mm_max_ss(lo, _mm_movehdup_ps(lo));
-    result = _mm_cvtss_f32(lo);
-#elif defined(TUDA_NEON) || defined(TUDA_E2K) || defined(TUDA_NMC4)
-    float tmp[4];
-    vmax.store(tmp);
-    result = std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
+    return vec::vectorized_max(data, n);
 #else
-    result = vmax.hsum(); // scalar: single element
-#endif
-    for (; i < n; ++i) if (data[i] > result) result = data[i];
+    float result = -INFINITY;
+    for (int64_t i = 0; i < n; ++i) {
+        if (std::isnan(data[i])) return data[i];
+        if (data[i] > result) result = data[i];
+    }
     return result;
+#endif
 }
 
 static inline float vec_min(const float* data, int64_t n) {
-    constexpr int W = VecF::width;
-    if (n == 0) return INFINITY;
-    VecF vmin = VecF::broadcast(INFINITY);
-    int64_t i = 0;
-    for (; i + W <= n; i += W) {
-        vmin = vmin.min(VecF::load(data + i));
-    }
-    float result;
 #if defined(TUDA_AVX2)
-    __m128 hi = _mm256_extractf128_ps(vmin.val, 1);
-    __m128 lo = _mm256_castps256_ps128(vmin.val);
-    lo = _mm_min_ps(lo, hi);
-    lo = _mm_min_ps(lo, _mm_movehl_ps(lo, lo));
-    lo = _mm_min_ss(lo, _mm_movehdup_ps(lo));
-    result = _mm_cvtss_f32(lo);
-#elif defined(TUDA_NEON) || defined(TUDA_E2K) || defined(TUDA_NMC4)
-    float tmp[4];
-    vmin.store(tmp);
-    result = std::min(std::min(tmp[0], tmp[1]), std::min(tmp[2], tmp[3]));
+    return vec::vectorized_min(data, n);
 #else
-    result = vmin.hsum(); // scalar: single element
-#endif
-    for (; i < n; ++i) if (data[i] < result) result = data[i];
+    float result = INFINITY;
+    for (int64_t i = 0; i < n; ++i) {
+        if (std::isnan(data[i])) return data[i];
+        if (data[i] < result) result = data[i];
+    }
     return result;
+#endif
 }
 
 } // namespace tuda

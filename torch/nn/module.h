@@ -93,32 +93,34 @@ public:
         throw std::runtime_error("forward(vector) not implemented for " + name_);
     }
 
-    // Operator() calls forward with hooks
+    // operator() calls forward with hooks. A multi-input call passes its first input to them.
     Tensor operator()(const Tensor& input) {
-        // Pre-hooks
-        for (auto& [id, hook] : forward_pre_hooks_) {
-            hook(*this, input);
-        }
-        // Forward
-        Tensor output = forward(input);
-        // Post-hooks
-        for (auto& [id, hook] : forward_hooks_) {
-            hook(*this, input, output);
-        }
-        // Post-hooks with return (can modify output)
+        return call_with_hooks(input, [&] { return forward(input); });
+    }
+
+    Tensor operator()(const Tensor& input1, const Tensor& input2) {
+        return call_with_hooks(input1, [&] { return forward(input1, input2); });
+    }
+
+    Tensor operator()(const std::vector<Tensor>& inputs) {
+        return call_with_hooks(inputs.empty() ? Tensor() : inputs.front(), [&] { return forward(inputs); });
+    }
+
+private:
+    template<typename Fn>
+    Tensor call_with_hooks(const Tensor& input, Fn&& run) {
+        for (auto& [id, hook] : forward_pre_hooks_) hook(*this, input);
+        Tensor output = run();
+        for (auto& [id, hook] : forward_hooks_) hook(*this, input, output);
+        // These may replace the output.
         for (auto& [id, hook] : forward_hooks_with_return_) {
             Tensor new_output = hook(*this, input, output);
-            if (new_output.defined()) {
-                output = new_output;
-            }
+            if (new_output.defined()) output = new_output;
         }
         return output;
     }
 
-    Tensor operator()(const Tensor& input1, const Tensor& input2) {
-        return forward(input1, input2);
-    }
-
+public:
     // ========================================================================
     // Parameter Management
     // ========================================================================

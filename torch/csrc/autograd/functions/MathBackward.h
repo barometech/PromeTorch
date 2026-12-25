@@ -487,7 +487,7 @@ struct MishBackward : public Node {
 
         return {detail::pointwise_backward(self_, grad, "mish_backward", [](auto x, auto g) {
             using T = decltype(x);
-            T sp = std::log(T(1) + std::exp(x));  // softplus(x)
+            T sp = std::log1p(std::exp(x));  // softplus(x)
             T tanh_sp = std::tanh(sp);
             T sig = T(1) / (T(1) + std::exp(-x));  // sigmoid(x)
             // d/dx = tanh(sp) + x * sig * (1 - tanh^2(sp))
