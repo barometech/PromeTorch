@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aten/src/ATen/native/cpu/ReduceLoops.h"
 #include "torch/nn/module.h"
 #include "torch/nn/modules/autograd_helpers.h"
 #include "torch/csrc/autograd/autograd.h"
@@ -61,33 +62,41 @@ inline Tensor max_pool2d_cpu(const Tensor& input, std::array<int64_t, 2> k, std:
     const float* xd = x.data_ptr<float>();
     float* od = out.mutable_data_ptr<float>();
     float* id = need_grad ? idx.mutable_data_ptr<float>() : nullptr;
-    for (int64_t nc = 0; nc < N * C; ++nc) {
+    at::native::detail::parallel_units(N * C, OH * OW * k[0] * k[1], [&](int64_t begin, int64_t end) {
+    for (int64_t nc = begin; nc < end; ++nc) {
         const float* plane = xd + nc * H * W;
         for (int64_t oh = 0; oh < OH; ++oh) {
+            const int64_t h0 = oh * s[0] - p[0];
+            // First and last window rows / columns inside the image.
+            const int64_t kh0 = h0 < 0 ? (-h0 + d[0] - 1) / d[0] : 0;
+            const int64_t kh1 = h0 >= H ? 0 : std::min(k[0], (H - 1 - h0) / d[0] + 1);
             for (int64_t ow = 0; ow < OW; ++ow) {
-                float best = -std::numeric_limits<float>::infinity();
-                int64_t best_i = -1;
-                bool found_nan = false;
-                for (int64_t kh = 0; kh < k[0] && !found_nan; ++kh) {
-                    const int64_t ih = oh * s[0] - p[0] + kh * d[0];
-                    if (ih < 0 || ih >= H) continue;
-                    for (int64_t kw = 0; kw < k[1]; ++kw) {
-                        const int64_t iw = ow * s[1] - p[1] + kw * d[1];
-                        if (iw < 0 || iw >= W) continue;
-                        const float v = plane[ih * W + iw];
-                        if (best_i < 0 || v > best || std::isnan(v)) {
-                            best = v;
-                            best_i = ih * W + iw;
-                            if (std::isnan(v)) { found_nan = true; break; }
-                        }
+                const int64_t w0 = ow * s[1] - p[1];
+                const int64_t kw0 = w0 < 0 ? (-w0 + d[1] - 1) / d[1] : 0;
+                const int64_t kw1 = w0 >= W ? 0 : std::min(k[1], (W - 1 - w0) / d[1] + 1);
+                const int64_t o = nc * OH * OW + oh * OW + ow;
+                if (kh0 >= kh1 || kw0 >= kw1) {   // the window misses the image
+                    od[o] = -std::numeric_limits<float>::infinity();
+                    if (id) id[o] = 0.0f;
+                    continue;
+                }
+                int64_t best_i = (h0 + kh0 * d[0]) * W + w0 + kw0 * d[1];
+                float best = plane[best_i];
+                for (int64_t kh = kh0; kh < kh1; ++kh) {
+                    const int64_t row = (h0 + kh * d[0]) * W + w0;
+                    for (int64_t kw = kw0; kw < kw1; ++kw) {
+                        const int64_t i = row + kw * d[1];
+                        const bool take = at::native::detail::max_improves(plane[i], best);
+                        best = take ? plane[i] : best;
+                        best_i = take ? i : best_i;
                     }
                 }
-                const int64_t o = nc * OH * OW + oh * OW + ow;
                 od[o] = best;
-                if (id) id[o] = static_cast<float>(best_i < 0 ? 0 : best_i);
+                if (id) id[o] = static_cast<float>(best_i);
             }
         }
     }
+    });
     if (need_grad) {
         auto grad_fn = std::make_shared<torch::autograd::MaxPool2dBackward>(idx, N, C, H, W);
         grad_fn->add_input_metadata(input);
@@ -109,7 +118,8 @@ inline Tensor avg_pool2d_cpu(const Tensor& input, std::array<int64_t, 2> k, std:
     Tensor out = at::empty({N, C, OH, OW});
     const float* xd = x.data_ptr<float>();
     float* od = out.mutable_data_ptr<float>();
-    for (int64_t nc = 0; nc < N * C; ++nc) {
+    at::native::detail::parallel_units(N * C, OH * OW * k[0] * k[1], [&](int64_t begin, int64_t end) {
+    for (int64_t nc = begin; nc < end; ++nc) {
         const float* plane = xd + nc * H * W;
         for (int64_t oh = 0; oh < OH; ++oh) {
             int64_t hs = oh * s[0] - p[0];
@@ -131,6 +141,7 @@ inline Tensor avg_pool2d_cpu(const Tensor& input, std::array<int64_t, 2> k, std:
             }
         }
     }
+    });
     if (pool_needs_grad(input)) {
         auto grad_fn = std::make_shared<torch::autograd::AvgPool2dBackward>(
             N, C, H, W, k, s, p, count_include_pad);
@@ -179,7 +190,8 @@ inline Tensor adaptive_avg_pool2d_cpu(const Tensor& input, int64_t OH, int64_t O
     Tensor out = at::empty({N, C, OH, OW});
     const float* xd = x.data_ptr<float>();
     float* od = out.mutable_data_ptr<float>();
-    for (int64_t nc = 0; nc < N * C; ++nc) {
+    at::native::detail::parallel_units(N * C, H * W, [&](int64_t begin, int64_t end) {
+    for (int64_t nc = begin; nc < end; ++nc) {
         const float* plane = xd + nc * H * W;
         for (int64_t oh = 0; oh < OH; ++oh) {
             const int64_t hs = (oh * H) / OH, he = ((oh + 1) * H + OH - 1) / OH;   // floor / ceil
@@ -192,6 +204,7 @@ inline Tensor adaptive_avg_pool2d_cpu(const Tensor& input, int64_t OH, int64_t O
             }
         }
     }
+    });
     if (pool_needs_grad(input)) {
         auto grad_fn = std::make_shared<AdaptiveAvgPool2dBackward>(N, C, H, W, OH, OW);
         grad_fn->add_input_metadata(input);
@@ -213,7 +226,8 @@ inline Tensor adaptive_max_pool2d_cpu(const Tensor& input, int64_t OH, int64_t O
     const float* xd = x.data_ptr<float>();
     float* od = out.mutable_data_ptr<float>();
     float* id = need_grad ? idx.mutable_data_ptr<float>() : nullptr;
-    for (int64_t nc = 0; nc < N * C; ++nc) {
+    at::native::detail::parallel_units(N * C, H * W, [&](int64_t begin, int64_t end) {
+    for (int64_t nc = begin; nc < end; ++nc) {
         const float* plane = xd + nc * H * W;
         for (int64_t oh = 0; oh < OH; ++oh) {
             const int64_t hs = (oh * H) / OH, he = ((oh + 1) * H + OH - 1) / OH;
@@ -232,6 +246,7 @@ inline Tensor adaptive_max_pool2d_cpu(const Tensor& input, int64_t OH, int64_t O
             }
         }
     }
+    });
     if (need_grad) {
         auto grad_fn = std::make_shared<torch::autograd::MaxPool2dBackward>(idx, N, C, H, W);
         grad_fn->add_input_metadata(input);

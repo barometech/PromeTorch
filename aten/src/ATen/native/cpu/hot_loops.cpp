@@ -500,17 +500,21 @@ void sgemv(int64_t M, int64_t N, float alpha, const float* A, int64_t lda, const
     }, 1);
 #endif
 }
+bool blas_runs_on_pool() {
+#if defined(PT_USE_EML_BLAS) || defined(PT_USE_SYSTEM_BLAS)
+    return false;
+#else
+    return true;
+#endif
+}
+
 void sgemm_batch(int64_t batch, int64_t M, int64_t K, int64_t N, const float* A, const float* B, float* C) {
     auto run = [&](int64_t b, int64_t e) {
         for (; b < e; ++b) sgemm(M, K, N, 1.0f, A + b * M * K, K, B + b * K * N, N, 0.0f, C + b * M * N, N);
     };
-#if defined(PT_USE_EML_BLAS) || defined(PT_USE_SYSTEM_BLAS)
-    run(0, batch);   // the library threads each product itself; EML must not run on pool threads
-#else
     auto& pool = c10::get_thread_pool();
-    if (batch >= pool.num_threads() && batch * M * K * N >= 65536) pool.parallel_for(0, batch, run, 1);
+    if (blas_runs_on_pool() && batch >= pool.num_threads() && batch * M * K * N >= 65536) pool.parallel_for(0, batch, run, 1);
     else run(0, batch);
-#endif
 }
 void dgemm(int64_t M, int64_t K, int64_t N, const double* A, int64_t rsa, int64_t csa,
            const double* B, int64_t rsb, int64_t csb, double* C, int64_t ldc) {

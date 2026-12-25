@@ -45,21 +45,29 @@ void for_dim_blocks(const DimBlock& b, F f, int64_t grain = kCheapGrain) {
     else c10::get_thread_pool().parallel_for(0, b.outer * blocks, run, /*min_grain=*/1);
 }
 
-// step(step(init, x0), x1)... with `step` associative; eight lanes, so the loop vectorizes.
-template <typename Acc, typename T, typename Step>
-Acc fold_run(const T* p, int64_t n, Acc init, Step step) {
+template<typename T> inline bool max_improves(T v, T best) { return !(v <= best) && best == best; }
+template<typename T> inline bool min_improves(T v, T best) { return !(v >= best) && best == best; }
+
+// step(step(init, get(0)), get(1))... with `step` associative; eight lanes, so the loop vectorizes.
+template <typename Acc, typename Get, typename Step>
+Acc fold_map(int64_t n, Acc init, Get get, Step step) {
     constexpr int64_t L = 8;
     Acc lane[L];
     for (int64_t k = 0; k < L; ++k) lane[k] = init;
     int64_t i = 0;
     for (; i + L <= n; i += L) {
-        for (int64_t k = 0; k < L; ++k) lane[k] = step(lane[k], static_cast<Acc>(p[i + k]));
+        for (int64_t k = 0; k < L; ++k) lane[k] = step(lane[k], get(i + k));
     }
-    for (; i < n; ++i) lane[0] = step(lane[0], static_cast<Acc>(p[i]));
+    for (; i < n; ++i) lane[0] = step(lane[0], get(i));
     for (int64_t w = L / 2; w > 0; w /= 2) {
         for (int64_t k = 0; k < w; ++k) lane[k] = step(lane[k], lane[k + w]);
     }
     return lane[0];
+}
+
+template <typename Acc, typename T, typename Step>
+Acc fold_run(const T* p, int64_t n, Acc init, Step step) {
+    return fold_map<Acc>(n, init, [p](int64_t i) { return static_cast<Acc>(p[i]); }, step);
 }
 
 // The whole tensor: fixed-size blocks folded in parallel, then combined in order.

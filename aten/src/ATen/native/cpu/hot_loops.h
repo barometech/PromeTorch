@@ -47,6 +47,10 @@ void sgemm(int64_t M, int64_t K, int64_t N,
            float beta, float* C, int64_t ldc);
 
 // C = alpha * A[M,K] @ B^T[N,K] + beta * C[M,N]  (B stored row-major [N,K])
+// True when the products below may run on pool threads (the built-in GEMM). A library BLAS threads
+// itself, and EML raises SIGILL outside the main thread.
+bool blas_runs_on_pool();
+
 // `batch` dense products [M,K] x [K,N].
 void sgemm_batch(int64_t batch, int64_t M, int64_t K, int64_t N, const float* A, const float* B, float* C);
 // C += A x B; element (i, j) of an operand is at i * rs + j * cs.

@@ -55,20 +55,7 @@ inline Tensor batch_norm_cpu(const Tensor& input, const Tensor& weight, const Te
     std::vector<float> mean(C, 0.0f), var(C, 0.0f);
     const int64_t count = N * S;
     if (training_stats) {
-        for (int64_t c = 0; c < C; ++c) {
-            double sum = 0.0;
-            for (int64_t n = 0; n < N; ++n) {
-                const float* p = xd + (n * C + c) * S;
-                for (int64_t s = 0; s < S; ++s) sum += p[s];
-            }
-            mean[c] = static_cast<float>(sum / static_cast<double>(count));
-            double sq = 0.0;
-            for (int64_t n = 0; n < N; ++n) {
-                const float* p = xd + (n * C + c) * S;
-                for (int64_t s = 0; s < S; ++s) { const double d = p[s] - mean[c]; sq += d * d; }
-            }
-            var[c] = static_cast<float>(sq / static_cast<double>(count));   // biased (normalisation)
-        }
+        at::native::detail::channel_stats(xd, N, C, S, mean.data(), var.data());
         if (running_mean && running_var && running_mean->defined() && running_var->defined()) {
             Tensor rm = running_mean->is_contiguous() ? *running_mean : running_mean->contiguous();
             Tensor rv = running_var->is_contiguous() ? *running_var : running_var->contiguous();
@@ -117,16 +104,19 @@ inline Tensor batch_norm_cpu(const Tensor& input, const Tensor& weight, const Te
     Tensor bc = bias.defined() ? (bias.is_contiguous() ? bias : bias.contiguous()) : Tensor();
     const float* g = wc.defined() ? wc.data_ptr<float>() : nullptr;
     const float* be = bc.defined() ? bc.data_ptr<float>() : nullptr;
-    for (int64_t n = 0; n < N; ++n) {
-        for (int64_t c = 0; c < C; ++c) {
+    at::native::detail::parallel_units(N * C, S, [&](int64_t begin, int64_t end) {
+        for (int64_t u = begin; u < end; ++u) {
+            const int64_t c = u % C;
             const float inv_std = 1.0f / std::sqrt(var[c] + static_cast<float>(eps));
             const float gg = g ? g[c] : 1.0f;
             const float bb = be ? be[c] : 0.0f;
-            const float* p = xd + (n * C + c) * S;
-            float* o = od + (n * C + c) * S;
-            for (int64_t s = 0; s < S; ++s) o[s] = (p[s] - mean[c]) * inv_std * gg + bb;
+            const float mm = mean[c];
+            const float* p = xd + u * S;
+            float* o = od + u * S;
+            PT_IVDEP
+            for (int64_t s = 0; s < S; ++s) o[s] = (p[s] - mm) * inv_std * gg + bb;
         }
-    }
+    });
 
     if (need_grad) {
         auto grad_fn = std::make_shared<torch::autograd::BatchNorm2dBackward>(
@@ -163,31 +153,9 @@ inline Tensor group_norm_cpu(const Tensor& input, const Tensor& weight, const Te
     const float* gamma = wc.defined() ? wc.data_ptr<float>() : nullptr;
     const float* beta = bc.defined() ? bc.data_ptr<float>() : nullptr;
 
-    for (int64_t n = 0; n < N; ++n) {
-        for (int64_t g = 0; g < num_groups; ++g) {
-            const int64_t count = cpg * spatial;
-            double sum = 0.0;
-            for (int64_t c = 0; c < cpg; ++c) {
-                const float* p = in_data + (n * C + g * cpg + c) * spatial;
-                for (int64_t s = 0; s < spatial; ++s) sum += p[s];
-            }
-            const float mean = static_cast<float>(sum / static_cast<double>(count));
-            double sq = 0.0;
-            for (int64_t c = 0; c < cpg; ++c) {
-                const float* p = in_data + (n * C + g * cpg + c) * spatial;
-                for (int64_t s = 0; s < spatial; ++s) { const double d = p[s] - mean; sq += d * d; }
-            }
-            const float var = static_cast<float>(sq / static_cast<double>(count));
-            const float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps));
-            for (int64_t c = 0; c < cpg; ++c) {
-                const int64_t ch = g * cpg + c;
-                const float gi = gamma ? gamma[ch] : 1.0f;
-                const float bi = beta ? beta[ch] : 0.0f;
-                const float* p = in_data + (n * C + ch) * spatial;
-                float* o = out_data + (n * C + ch) * spatial;
-                for (int64_t s = 0; s < spatial; ++s) o[s] = (p[s] - mean) * inv_std * gi + bi;
-            }
-        }
+    if (x.numel() > 0) {
+        at::native::detail::run_norm({N * num_groups, cpg * spatial, /*span=*/spatial, /*sets=*/num_groups, eps},
+                                     in_data, gamma, beta, out_data);
     }
 
     if (norm_needs_grad(input, weight, bias)) {
@@ -229,21 +197,8 @@ inline Tensor layer_norm_cpu(const Tensor& input, const std::vector<int64_t>& no
     const float* gamma = wc.defined() ? wc.data_ptr<float>() : nullptr;
     const float* beta = bc.defined() ? bc.data_ptr<float>() : nullptr;
 
-    for (int64_t b = 0; b < batch_size; ++b) {
-        const float* p = in_data + b * norm_size;
-        float* o = out_data + b * norm_size;
-        float sum = 0.0f;
-        for (int64_t i = 0; i < norm_size; ++i) sum += p[i];
-        const float mean = sum / static_cast<float>(norm_size);
-        float sum_sq = 0.0f;
-        for (int64_t i = 0; i < norm_size; ++i) { const float d = p[i] - mean; sum_sq += d * d; }
-        const float var = sum_sq / static_cast<float>(norm_size);
-        const float inv_std = 1.0f / std::sqrt(var + static_cast<float>(eps));
-        for (int64_t i = 0; i < norm_size; ++i) {
-            const float g = gamma ? gamma[i] : 1.0f;
-            const float bi = beta ? beta[i] : 0.0f;
-            o[i] = (p[i] - mean) * inv_std * g + bi;
-        }
+    if (x.numel() > 0) {
+        at::native::detail::run_norm({batch_size, norm_size, /*span=*/1, /*sets=*/1, eps}, in_data, gamma, beta, out_data);
     }
 
     if (norm_needs_grad(input, weight, bias)) {

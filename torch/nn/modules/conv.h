@@ -67,66 +67,48 @@ inline bool conv_needs_grad(const Tensor& x, const Tensor& w, const Tensor& b) {
            (x.requires_grad() || w.requires_grad() || (b.defined() && b.requires_grad()));
 }
 
-// 2D convolution on CPU (im2col + GEMM) with Conv2dBackward wired to
-// input / weight / bias. Shared by Conv2d and Conv1d (audit A04: Conv1d had no
-// backward at all; Conv2d lost its grad_fn for channels_last inputs because the
-// memory-format conversion created a new tensor after the wiring).
-inline Tensor conv2d_cpu(const Tensor& input, const Tensor& weight, const Tensor& bias,
-                         int64_t in_channels, int64_t out_channels, int64_t groups,
-                         std::array<int64_t, 2> k, std::array<int64_t, 2> st,
-                         std::array<int64_t, 2> pad, std::array<int64_t, 2> dil) {
-    PT_CHECK_MSG(input.dim() == 4 && input.size(1) == in_channels,
-                 "conv2d: expected input [N, ", in_channels, ", H, W]");
+// Convolution of a batch on the CPU, any number (1..3) of trailing dimensions. Shared by Conv1d,
+// Conv2d and Conv3d; attaches ConvBackward to input / weight / bias.
+template <size_t D>
+inline Tensor conv_cpu(const char* op, const Tensor& input, const Tensor& weight, const Tensor& bias,
+                       int64_t in_channels, int64_t out_channels, int64_t groups,
+                       const std::array<int64_t, D>& k, const std::array<int64_t, D>& st,
+                       const std::array<int64_t, D>& pad, const std::array<int64_t, D>& dil) {
+    PT_CHECK_MSG(input.dim() == static_cast<int64_t>(D) + 2 && input.size(1) == in_channels, op, ": expected input [N, ",
+                 in_channels, ", ...] with ", D, " spatial dimensions");
     PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float && weight.dtype() == c10::ScalarType::Float,
-                 "conv2d (CPU): float32 input and weight expected");
+                 op, " (CPU): float32 input and weight expected");
     Tensor inp = input.is_contiguous() ? input : input.contiguous();
     Tensor w = weight.is_contiguous() ? weight : weight.contiguous();
-
-    const int64_t N = inp.size(0), H = inp.size(2), W = inp.size(3);
-    const int64_t kH = k[0], kW = k[1];
-    const int64_t OH = (H + 2 * pad[0] - dil[0] * (kH - 1) - 1) / st[0] + 1;
-    const int64_t OW = (W + 2 * pad[1] - dil[1] * (kW - 1) - 1) / st[1] + 1;
-    PT_CHECK_MSG(OH > 0 && OW > 0, "conv2d: output size is not positive (input too small for the kernel)");
-    const int64_t gic = in_channels / groups, goc = out_channels / groups;
-    const int64_t col_h = gic * kH * kW, col_w = OH * OW;
-
-    Tensor output = at::empty({N, out_channels, OH, OW});
-    const float* xd = inp.data_ptr<float>();
-    const float* wd = w.data_ptr<float>();
-    float* od = output.mutable_data_ptr<float>();
-    std::vector<float> col(static_cast<size_t>(col_h * col_w));
-    for (int64_t n = 0; n < N; ++n) {
-        for (int64_t g = 0; g < groups; ++g) {
-            const float* in_ptr = xd + n * in_channels * H * W + g * gic * H * W;
-            torch::autograd::Conv2dBackward::im2col(in_ptr, col.data(), gic, H, W, kH, kW,
-                                                    pad[0], pad[1], st[0], st[1], dil[0], dil[1], OH, OW);
-            at::native::hot::sgemm(goc, col_h, col_w, 1.0f, wd + g * goc * col_h, col_h,
-                                   col.data(), col_w, 0.0f,
-                                   od + n * out_channels * col_w + g * goc * col_w, col_w);
-        }
+    at::native::detail::ConvShape shape;
+    shape.n = inp.size(0);
+    shape.groups = groups;
+    shape.xc = in_channels;
+    shape.yc = out_channels;
+    std::vector<int64_t> out_size{shape.n, out_channels};
+    for (size_t i = 0; i < D; ++i) {
+        const size_t at = 3 - D + i;
+        shape.x[at] = inp.size(static_cast<int64_t>(i) + 2);
+        shape.k[at] = k[i]; shape.s[at] = st[i]; shape.p[at] = pad[i]; shape.d[at] = dil[i];
+        const int64_t room = shape.x[at] + 2 * pad[i] - dil[i] * (k[i] - 1) - 1;
+        PT_CHECK_MSG(room >= 0, op, ": output size is not positive (input too small for the kernel)");
+        shape.y[at] = room / st[i] + 1;
+        out_size.push_back(shape.y[at]);
     }
-    if (bias.defined()) {
-        Tensor bc = bias.is_contiguous() ? bias : bias.contiguous();
-        const float* bd = bc.data_ptr<float>();
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t c = 0; c < out_channels; ++c) {
-                float* oc = od + n * out_channels * col_w + c * col_w;
-                constexpr int VW = at::native::tuda::VecF::width;
-                auto vb = at::native::tuda::VecF::broadcast(bd[c]);
-                int64_t j = 0;
-                for (; j + VW <= col_w; j += VW) (at::native::tuda::VecF::load(oc + j) + vb).store(oc + j);
-                for (; j < col_w; ++j) oc[j] += bd[c];
-            }
-        }
-    }
+
+    Tensor output = at::empty(out_size);
+    const Tensor b = bias.defined() ? bias.contiguous() : Tensor();
+    at::native::detail::conv_forward(shape, inp.data_ptr<float>(), w.data_ptr<float>(),
+                                     b.defined() ? b.data_ptr<float>() : nullptr, output.mutable_data_ptr<float>());
     // Preserve the input memory format (channels_last in -> channels_last out).
-    if (input.is_contiguous(c10::MemoryFormat::ChannelsLast) && !input.is_contiguous()) {
+    if (D == 2 && input.is_contiguous(c10::MemoryFormat::ChannelsLast) && !input.is_contiguous()) {
         output = at::native::contiguous(output, c10::MemoryFormat::ChannelsLast);
     }
     // Wire autograd on the tensor that is actually returned.
     if (conv_needs_grad(input, weight, bias)) {
-        auto grad_fn = std::make_shared<torch::autograd::Conv2dBackward>(
-            inp.detach(), w.detach(), bias.defined(), in_channels, out_channels, groups, k, st, pad, dil);
+        auto grad_fn = std::make_shared<torch::autograd::ConvBackward>(
+            D == 1 ? "Conv1dBackward" : D == 2 ? "Conv2dBackward" : "Conv3dBackward",
+            inp.detach(), w.detach(), bias.defined(), shape, /*transposed=*/false);
         grad_fn->add_input_metadata(input);
         grad_fn->add_input_metadata(weight);
         if (bias.defined()) grad_fn->add_input_metadata(bias);
@@ -135,73 +117,6 @@ inline Tensor conv2d_cpu(const Tensor& input, const Tensor& weight, const Tensor
     }
     return output;
 }
-
-// Conv3d backward (direct loops, groups supported).
-struct Conv3dBackward : public torch::autograd::Node {
-    Tensor x_, w_;
-    bool has_bias_;
-    int64_t groups_;
-    std::array<int64_t, 3> k_, s_, p_, d_;
-    Conv3dBackward(const Tensor& x, const Tensor& w, bool has_bias, int64_t groups,
-                   std::array<int64_t, 3> k, std::array<int64_t, 3> s,
-                   std::array<int64_t, 3> p, std::array<int64_t, 3> d)
-        : x_(x), w_(w), has_bias_(has_bias), groups_(groups), k_(k), s_(s), p_(p), d_(d) {}
-    void release_saved_tensors() override { x_ = Tensor(); w_ = Tensor(); }
-
-    torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
-        const Tensor& g0 = grads[0];
-        if (!g0.defined()) return {Tensor(), Tensor(), Tensor()};
-        Tensor dy = g0.is_contiguous() ? g0 : g0.contiguous();
-        const int64_t N = x_.size(0), C = x_.size(1), Di = x_.size(2), Hi = x_.size(3), Wi = x_.size(4);
-        const int64_t OC = w_.size(0), ICG = w_.size(1), OCG = OC / groups_;
-        const int64_t Do = dy.size(2), Ho = dy.size(3), Wo = dy.size(4);
-        const int64_t kD = k_[0], kH = k_[1], kW = k_[2];
-        const float* x = x_.data_ptr<float>();
-        const float* w = w_.data_ptr<float>();
-        const float* g = dy.data_ptr<float>();
-        const bool need_x = should_compute_output(0), need_w = should_compute_output(1);
-        Tensor dx = need_x ? at::zeros(x_.sizes().vec()) : Tensor();
-        Tensor dw = need_w ? at::zeros(w_.sizes().vec()) : Tensor();
-        Tensor db = (has_bias_ && should_compute_output(2)) ? at::zeros({OC}) : Tensor();
-        float* dxd = need_x ? dx.mutable_data_ptr<float>() : nullptr;
-        float* dwd = need_w ? dw.mutable_data_ptr<float>() : nullptr;
-        float* dbd = db.defined() ? db.mutable_data_ptr<float>() : nullptr;
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t oc = 0; oc < OC; ++oc) {
-                const int64_t grp = oc / OCG;
-                for (int64_t od = 0; od < Do; ++od)
-                for (int64_t oh = 0; oh < Ho; ++oh)
-                for (int64_t ow = 0; ow < Wo; ++ow) {
-                    const float gv = g[(((n * OC + oc) * Do + od) * Ho + oh) * Wo + ow];
-                    if (dbd) dbd[oc] += gv;
-                    if (gv == 0.0f) continue;
-                    for (int64_t ic = 0; ic < ICG; ++ic) {
-                        const int64_t c = grp * ICG + ic;
-                        for (int64_t a = 0; a < kD; ++a) {
-                            const int64_t id = od * s_[0] - p_[0] + a * d_[0];
-                            if (id < 0 || id >= Di) continue;
-                            for (int64_t b = 0; b < kH; ++b) {
-                                const int64_t ih = oh * s_[1] - p_[1] + b * d_[1];
-                                if (ih < 0 || ih >= Hi) continue;
-                                for (int64_t e = 0; e < kW; ++e) {
-                                    const int64_t iw = ow * s_[2] - p_[2] + e * d_[2];
-                                    if (iw < 0 || iw >= Wi) continue;
-                                    const int64_t xi = (((n * C + c) * Di + id) * Hi + ih) * Wi + iw;
-                                    const int64_t wi = (((oc * ICG + ic) * kD + a) * kH + b) * kW + e;
-                                    if (dwd) dwd[wi] += gv * x[xi];
-                                    if (dxd) dxd[xi] += gv * w[wi];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        release_saved_tensors();
-        return {dx, dw, db};
-    }
-    std::string name() const override { return "Conv3dBackward"; }
-};
 
 #ifdef PT_USE_CUDA
 inline Tensor conv_host(const Tensor& t) {
@@ -278,34 +193,8 @@ public:
         }
     }
 
-    // im2col for 1D: unfold patches into column matrix [IC/g * K, OL]
-    static void im2col_1d(
-        const float* __restrict input,   // [C_per_group, L]
-        float* __restrict col,           // [C_per_group * K, OL]
-        int64_t channels_per_group,
-        int64_t in_length,
-        int64_t kernel_size,
-        int64_t pad, int64_t stride, int64_t dilation,
-        int64_t out_length)
-    {
-        for (int64_t c = 0; c < channels_per_group; ++c) {
-            for (int64_t k = 0; k < kernel_size; ++k) {
-                int64_t col_row = c * kernel_size + k;
-                float* col_ptr = col + col_row * out_length;
-                const float* in_c = input + c * in_length;
-
-                for (int64_t ol = 0; ol < out_length; ++ol) {
-                    int64_t il = ol * stride - pad + k * dilation;
-                    col_ptr[ol] = (il >= 0 && il < in_length) ? in_c[il] : 0.0f;
-                }
-            }
-        }
-    }
-
     Tensor forward(const Tensor& input) override {
         // Input: [N, C_in, L]  Weight: [C_out, C_in/groups, K]
-        // Computed as a 2D convolution over [N, C, 1, L] (reshape_autograd keeps the
-        // graph): Conv1d used to return a result with no grad_fn at all (audit A04).
         PT_CHECK_MSG(input.dim() == 3 && input.size(1) == in_channels_,
                      "Conv1d: expected input [N, ", in_channels_, ", L]");
         PT_CHECK_MSG(padding_mode_ == PaddingMode::Zeros,
@@ -323,13 +212,9 @@ public:
 
 private:
     Tensor forward_cpu(const Tensor& input, const Tensor& W, const Tensor& b) {
-        namespace ag = torch::autograd;
-        const int64_t N = input.size(0), L = input.size(2);
-        Tensor x4 = ag::reshape_autograd(input, {N, in_channels_, 1, L});
-        Tensor w4 = ag::reshape_autograd(W, {out_channels_, in_channels_ / groups_, 1, kernel_size_});
-        Tensor y4 = detail::conv2d_cpu(x4, w4, b, in_channels_, out_channels_, groups_,
-                                       {1, kernel_size_}, {1, stride_}, {0, padding_}, {1, dilation_});
-        return ag::reshape_autograd(y4, {N, out_channels_, y4.size(3)});
+        using Dims = std::array<int64_t, 1>;
+        return detail::conv_cpu("conv1d", input, W, b, in_channels_, out_channels_, groups_, Dims{kernel_size_},
+                                Dims{stride_}, Dims{padding_}, Dims{dilation_});
     }
 
 public:
@@ -441,50 +326,6 @@ public:
         }
     }
 
-    // im2col: unfold input patches into column matrix for GEMM-based convolution
-    // Output: col_buf[IC/groups * KH * KW, OH * OW]
-    static void im2col(
-        const float* __restrict input,   // [C_in, H, W] for single sample
-        float* __restrict col,           // [IC/g * KH * KW, OH * OW]
-        int64_t channels_per_group,
-        int64_t in_height, int64_t in_width,
-        int64_t kH, int64_t kW,
-        int64_t padH, int64_t padW,
-        int64_t strH, int64_t strW,
-        int64_t dilH, int64_t dilW,
-        int64_t out_height, int64_t out_width)
-    {
-        const int64_t col_width = out_height * out_width;
-        for (int64_t c = 0; c < channels_per_group; ++c) {
-            for (int64_t kh = 0; kh < kH; ++kh) {
-                for (int64_t kw = 0; kw < kW; ++kw) {
-                    int64_t col_row = (c * kH + kh) * kW + kw;
-                    float* col_ptr = col + col_row * col_width;
-                    const float* in_channel = input + c * in_height * in_width;
-
-                    for (int64_t oh = 0; oh < out_height; ++oh) {
-                        int64_t ih = oh * strH - padH + kh * dilH;
-                        if (ih < 0 || ih >= in_height) {
-                            // Entire row is padding — zero fill
-                            int64_t col_offset = oh * out_width;
-                            std::memset(col_ptr + col_offset, 0, out_width * sizeof(float));
-                        } else {
-                            for (int64_t ow = 0; ow < out_width; ++ow) {
-                                int64_t iw = ow * strW - padW + kw * dilW;
-                                int64_t col_idx = oh * out_width + ow;
-                                if (iw >= 0 && iw < in_width) {
-                                    col_ptr[col_idx] = in_channel[ih * in_width + iw];
-                                } else {
-                                    col_ptr[col_idx] = 0.0f;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     Tensor forward(const Tensor& input_orig) override {
         // Input: [N, C_in, H, W]
         auto* weight_param = get_parameter("weight");
@@ -577,14 +418,14 @@ public:
             // Training: the CUDA/cuDNN kernels above have no backward wired here
             // (input/weight gradients were lost). Compute on the host with
             // graph-preserving copies until the cuDNN backward is connected.
-            Tensor y = detail::conv2d_cpu(detail::conv_host(input), detail::conv_host(W),
-                                          detail::conv_host(bias_tensor), in_channels_, out_channels_,
-                                          groups_, kernel_size_, stride_, padding_, dilation_);
+            Tensor y = detail::conv_cpu("conv2d", detail::conv_host(input), detail::conv_host(W),
+                                        detail::conv_host(bias_tensor), in_channels_, out_channels_,
+                                        groups_, kernel_size_, stride_, padding_, dilation_);
             return detail::to_device_autograd(y, input.device());
         }
 #endif
-        return detail::conv2d_cpu(input, W, bias_tensor, in_channels_, out_channels_, groups_,
-                                  kernel_size_, stride_, padding_, dilation_);
+        return detail::conv_cpu("conv2d", input, W, bias_tensor, in_channels_, out_channels_, groups_,
+                                kernel_size_, stride_, padding_, dilation_);
     }
 
     std::string extra_repr() const override {
@@ -706,68 +547,8 @@ private:
     // groups > 1) and pointers into temporaries of input.contiguous() (use after
     // free for non-contiguous inputs).
     Tensor forward_cpu(const Tensor& input, const Tensor& weight, const Tensor& bias) {
-        PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float, "Conv3d: float32 input expected");
-        Tensor xc = input.is_contiguous() ? input : input.contiguous();
-        Tensor wc = weight.is_contiguous() ? weight : weight.contiguous();
-        Tensor bc = bias.defined() ? (bias.is_contiguous() ? bias : bias.contiguous()) : Tensor();
-        const int64_t N = xc.size(0), C_in = xc.size(1), Di = xc.size(2), Hi = xc.size(3), Wi = xc.size(4);
-        const int64_t kD = kernel_size_[0], kH = kernel_size_[1], kW = kernel_size_[2];
-        const int64_t sD = stride_[0], sH = stride_[1], sW = stride_[2];
-        const int64_t pD = padding_[0], pH = padding_[1], pW = padding_[2];
-        const int64_t dD = dilation_[0], dH = dilation_[1], dW = dilation_[2];
-        const int64_t Do = (Di + 2 * pD - dD * (kD - 1) - 1) / sD + 1;
-        const int64_t Ho = (Hi + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
-        const int64_t Wo = (Wi + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
-        PT_CHECK_MSG(Do > 0 && Ho > 0 && Wo > 0, "Conv3d: output size is not positive");
-        const int64_t ICG = C_in / groups_, OCG = out_channels_ / groups_;
-
-        Tensor output = at::empty({N, out_channels_, Do, Ho, Wo});
-        const float* x = xc.data_ptr<float>();
-        const float* w = wc.data_ptr<float>();
-        const float* b = bc.defined() ? bc.data_ptr<float>() : nullptr;
-        float* y = output.mutable_data_ptr<float>();
-
-        #pragma omp parallel for collapse(2) schedule(static)
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t oc = 0; oc < out_channels_; ++oc) {
-                const int64_t grp = oc / OCG;
-                const float bias_v = b ? b[oc] : 0.0f;
-                for (int64_t od = 0; od < Do; ++od)
-                for (int64_t oh = 0; oh < Ho; ++oh)
-                for (int64_t ow = 0; ow < Wo; ++ow) {
-                    float sum = bias_v;
-                    for (int64_t ic = 0; ic < ICG; ++ic) {
-                        const int64_t c = grp * ICG + ic;
-                        for (int64_t a = 0; a < kD; ++a) {
-                            const int64_t id = od * sD - pD + a * dD;
-                            if (id < 0 || id >= Di) continue;
-                            for (int64_t bb = 0; bb < kH; ++bb) {
-                                const int64_t ih = oh * sH - pH + bb * dH;
-                                if (ih < 0 || ih >= Hi) continue;
-                                for (int64_t e = 0; e < kW; ++e) {
-                                    const int64_t iw = ow * sW - pW + e * dW;
-                                    if (iw < 0 || iw >= Wi) continue;
-                                    sum += x[(((n * C_in + c) * Di + id) * Hi + ih) * Wi + iw] *
-                                           w[(((oc * ICG + ic) * kD + a) * kH + bb) * kW + e];
-                                }
-                            }
-                        }
-                    }
-                    y[(((n * out_channels_ + oc) * Do + od) * Ho + oh) * Wo + ow] = sum;
-                }
-            }
-        }
-
-        if (detail::conv_needs_grad(input, weight, bias)) {
-            auto grad_fn = std::make_shared<detail::Conv3dBackward>(
-                xc.detach(), wc.detach(), bias.defined(), groups_, kernel_size_, stride_, padding_, dilation_);
-            grad_fn->add_input_metadata(input);
-            grad_fn->add_input_metadata(weight);
-            if (bias.defined()) grad_fn->add_input_metadata(bias);
-            torch::autograd::set_grad_fn(output, grad_fn);
-            output.set_requires_grad(true);
-        }
-        return output;
+        return detail::conv_cpu("conv3d", input, weight, bias, in_channels_, out_channels_, groups_, kernel_size_,
+                                stride_, padding_, dilation_);
     }
 
 public:
@@ -882,68 +663,29 @@ private:
         PT_CHECK_MSG(out_height > 0 && out_width > 0, "ConvTranspose2d: output size is not positive");
 
         Tensor weight = weight_in.is_contiguous() ? weight_in : weight_in.contiguous();
-        int64_t out_channels_per_group = out_channels_ / groups_;
-        int64_t in_channels_per_group = in_channels_ / groups_;
 
+        // The output is the image and the input the patches of a convolution with this weight.
+        at::native::detail::ConvShape shape;
+        shape.n = batch_size;
+        shape.groups = groups_;
+        shape.xc = out_channels_;
+        shape.yc = in_channels;
+        const int64_t in_size[2] = {in_height, in_width}, out_size[2] = {out_height, out_width};
+        for (size_t i = 0; i < 2; ++i) {
+            shape.x[i + 1] = out_size[i];
+            shape.y[i + 1] = in_size[i];
+            shape.k[i + 1] = kernel_size_[i]; shape.s[i + 1] = stride_[i];
+            shape.p[i + 1] = padding_[i]; shape.d[i + 1] = dilation_[i];
+        }
         Tensor output = at::zeros({batch_size, out_channels_, out_height, out_width});
         Tensor inp = input.is_contiguous() ? input : input.contiguous();
-
-        const float* in_data = inp.data_ptr<float>();
-        const float* w_data = weight.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        int64_t kH = kernel_size_[0];
-        int64_t kW = kernel_size_[1];
-
-        for (int64_t n = 0; n < batch_size; ++n) {
-            for (int64_t g = 0; g < groups_; ++g) {
-                for (int64_t ic = 0; ic < in_channels_per_group; ++ic) {
-                    int64_t c_in = g * in_channels_per_group + ic;
-                    for (int64_t oc = 0; oc < out_channels_per_group; ++oc) {
-                        int64_t c_out = g * out_channels_per_group + oc;
-                        for (int64_t ih = 0; ih < in_height; ++ih) {
-                            for (int64_t iw = 0; iw < in_width; ++iw) {
-                                float val = in_data[((n * in_channels + c_in) * in_height + ih) * in_width + iw];
-                                for (int64_t kh = 0; kh < kH; ++kh) {
-                                    for (int64_t kw = 0; kw < kW; ++kw) {
-                                        int64_t oh = ih * stride_[0] - padding_[0] + kh * dilation_[0];
-                                        int64_t ow = iw * stride_[1] - padding_[1] + kw * dilation_[1];
-                                        if (oh >= 0 && oh < out_height && ow >= 0 && ow < out_width) {
-                                            // weight layout: [in_channels, out_channels/groups, kH, kW]
-                                            int64_t w_idx = ((c_in * out_channels_per_group + oc) * kH + kh) * kW + kw;
-                                            out_data[((n * out_channels_ + c_out) * out_height + oh) * out_width + ow] += val * w_data[w_idx];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Add bias
-        if (bias.defined()) {
-            Tensor bc = bias.is_contiguous() ? bias : bias.contiguous();
-            const float* b_data = bc.data_ptr<float>();
-            for (int64_t n = 0; n < batch_size; ++n) {
-                for (int64_t c = 0; c < out_channels_; ++c) {
-                    for (int64_t h = 0; h < out_height; ++h) {
-                        for (int64_t w = 0; w < out_width; ++w) {
-                            out_data[((n * out_channels_ + c) * out_height + h) * out_width + w] += b_data[c];
-                        }
-                    }
-                }
-            }
-        }
+        at::native::detail::conv_grad_x(shape, inp.data_ptr<float>(), weight.data_ptr<float>(),
+                                        output.mutable_data_ptr<float>());
+        if (bias.defined()) output.add_(bias.detach().reshape({1, out_channels_, 1, 1}));
 
         if (detail::conv_needs_grad(input, weight_in, bias)) {
-            auto grad_fn = std::make_shared<autograd::ConvTranspose2dBackward>(
-                inp.detach(), weight.detach(), bias.defined(),
-                in_channels_, out_channels_, groups_,
-                kernel_size_, stride_, padding_, dilation_,
-                out_height, out_width
-            );
+            auto grad_fn = std::make_shared<autograd::ConvBackward>(
+                "ConvTranspose2dBackward", inp.detach(), weight.detach(), bias.defined(), shape, /*transposed=*/true);
             grad_fn->add_input_metadata(input);
             grad_fn->add_input_metadata(weight_in);
             if (bias.defined()) {

@@ -33,8 +33,6 @@ namespace native {
 namespace detail {
 
 // max/min treat NaN as the extreme value, like PyTorch: the first NaN wins and stays.
-template<typename T> inline bool max_improves(T v, T best) { return !(v <= best) && best == best; }
-template<typename T> inline bool min_improves(T v, T best) { return !(v >= best) && best == best; }
 inline double nan_max(double a, double b) { return max_improves(b, a) ? b : a; }
 inline double nan_min(double a, double b) { return min_improves(b, a) ? b : a; }
 inline c10::ScalarType reduction_out_dtype(c10::ScalarType in) {

@@ -18,6 +18,7 @@
 //   index_at / to_index_float — read Long / Int / Float index tensors
 // ============================================================================
 
+#include "aten/src/ATen/native/cpu/ElementLoops.h"
 #include "aten/src/ATen/ATen.h"
 #include "torch/csrc/autograd/autograd.h"
 #include "torch/csrc/autograd/grad_mode.h"
@@ -278,8 +279,31 @@ inline Tensor dropout_autograd(const Tensor& x, double p, Gen& gen) {
     Tensor mask = at::empty(x.sizes().vec());
     float* m = mask.mutable_data_ptr<float>();
     const float scale = p >= 1.0 ? 0.0f : static_cast<float>(1.0 / (1.0 - p));
-    std::bernoulli_distribution keep(p >= 1.0 ? 0.0 : 1.0 - p);
-    for (int64_t i = 0; i < mask.numel(); ++i) m[i] = keep(gen) ? scale : 0.0f;
+    // One draw from the generator keys a counter-based hash, so the mask is reproducible from the
+    // seed, does not depend on the number of threads and is filled in parallel.
+    const uint64_t key = (static_cast<uint64_t>(gen()) << 32) ^ static_cast<uint64_t>(gen());
+    const uint32_t limit = static_cast<uint32_t>(std::min(4294967295.0, (1.0 - std::min(p, 1.0)) * 4294967296.0));
+    constexpr int64_t kBlock = 4096;
+    const int64_t n = mask.numel();
+    at::native::detail::parallel_units((n + kBlock - 1) / kBlock, kBlock, [&](int64_t begin, int64_t end) {
+        for (int64_t b = begin; b < end; ++b) {
+            uint64_t k = key + static_cast<uint64_t>(b + 1) * 0x9E3779B97F4A7C15ull;   // SplitMix64
+            k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9ull;
+            k = (k ^ (k >> 27)) * 0x94D049BB133111EBull;
+            k ^= k >> 31;
+            const uint32_t k0 = static_cast<uint32_t>(k), k1 = static_cast<uint32_t>(k >> 32);
+            const int32_t count = static_cast<int32_t>(std::min(kBlock, n - b * kBlock));
+            float* to = m + b * kBlock;
+            for (int32_t i = 0; i < count; ++i) {
+                uint32_t h = static_cast<uint32_t>(i) * 0x9E3779B9u + k0;                // MurmurHash3 mixing
+                h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
+                h = (h ^ (h >> 13)) * 0xC2B2AE35u;
+                h = ((h ^ (h >> 16)) + k1) * 0x85EBCA6Bu;
+                h ^= h >> 13;
+                to[i] = h < limit ? scale : 0.0f;
+            }
+        }
+    });
     return torch::autograd::mul_autograd(x, copy_to_device(mask, x.device()));
 }
 

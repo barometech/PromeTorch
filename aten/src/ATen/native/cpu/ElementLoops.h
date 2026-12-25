@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <tuple>
+#include <vector>
 #include <utility>
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -189,6 +190,34 @@ void map_elements(Tensor& out, int64_t grain, Fn fn, const Tensors&... inputs) {
     static_assert(sizeof...(In) == sizeof...(Tensors), "one element type per input");
     const Tensor held[] = {repack_if_scattered(inputs, out)...};
     map_elements_impl<Out, In...>(out, grain, fn, held, std::index_sequence_for<In...>());
+}
+
+// f(begin, end) over independent units of `work` elementary operations each.
+template <typename F>
+void parallel_units(int64_t units, int64_t work, F f) {
+    if (units <= 0) return;
+    if (units == 1 || units * work <= kCheapGrain) f(0, units);
+    else c10::get_thread_pool().parallel_for(0, units, f, std::max<int64_t>(1, kCostlyGrain / std::max<int64_t>(1, work)));
+}
+
+// f(begin, end, into) adds its share of `units` to into[0, size). Shares are fixed (at most eight,
+// each with a private buffer) and summed in order, so the result does not depend on the thread count.
+template <typename F>
+void parallel_accumulate(int64_t units, int64_t work, float* total, int64_t size, F f) {
+    if (units <= 0) return;
+    const int64_t shares = units * work <= kCheapGrain || size > (int64_t(1) << 21) ? 1 : std::min<int64_t>(units, 8);
+    if (shares == 1) { f(int64_t(0), units, total); return; }
+    std::vector<float> own(static_cast<size_t>(size * (shares - 1)), 0.0f);
+    c10::get_thread_pool().parallel_for(0, shares, [&](int64_t begin, int64_t end) {
+        for (int64_t s = begin; s < end; ++s) {
+            f(units * s / shares, units * (s + 1) / shares, s ? own.data() + (s - 1) * size : total);
+        }
+    }, /*min_grain=*/1);
+    for (int64_t s = 1; s < shares; ++s) {
+        const float* from = own.data() + (s - 1) * size;
+        PT_IVDEP
+        for (int64_t i = 0; i < size; ++i) total[i] += from[i];
+    }
 }
 
 }  // namespace detail
