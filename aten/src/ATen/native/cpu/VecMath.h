@@ -15,24 +15,30 @@ namespace at {
 namespace native {
 namespace vmath {
 
+namespace bits {
+inline int32_t of(float x) { int32_t i; std::memcpy(&i, &x, sizeof(i)); return i; }
+inline float to(int32_t i) { float x; std::memcpy(&x, &i, sizeof(x)); return x; }
+// mask is all ones (a) or zero (b)
+inline float select(int32_t mask, float a, float b) { return to((of(a) & mask) | (of(b) & ~mask)); }
+}  // namespace bits
+
+// Selections use bit masks: without -fno-trapping-math GCC keeps a branch around floating-point
+// operations that only one side needs, and one branch keeps the whole loop scalar.
 inline double exp(double x) { return std::exp(x); }
 
 inline float exp(float x) {
-    const float c = x > 89.0f ? 89.0f : (x < -104.0f ? -104.0f : x);   // keeps NaN
+    const int32_t u = bits::of(x), mag = u & 0x7fffffff;
+    const float c = bits::to((u - mag) | (mag < 0x42d00000 ? mag : 0x42d00000));   // |x| <= 104
     const float scaled = c * 1.44269504088896341f;
-    const float finite = scaled == scaled ? scaled : 0.0f;
-    const int32_t n = static_cast<int32_t>(finite + (finite < 0.0f ? -0.5f : 0.5f));
+    const int32_t n = static_cast<int32_t>(scaled + std::copysign(0.5f, scaled));
     const float f = static_cast<float>(n);
     const float r = (c - f * 0.693359375f) + f * 2.12194440e-4f;
     const float p = 1.0f + r * (1.0f + r * (0.5f + r * (1.66666667e-1f + r * (4.16666667e-2f +
                     r * (8.33333333e-3f + r * (1.38888889e-3f + r * 1.98412698e-4f))))));
-    // 2^n in two factors: n reaches 128 and the subnormal range.
+    // 2^n in two factors: n runs over -150..150, beyond the exponent range on both sides.
     const int32_t half = n >> 1;
-    const uint32_t a = static_cast<uint32_t>(half + 127) << 23, b = static_cast<uint32_t>(n - half + 127) << 23;
-    float fa, fb;
-    std::memcpy(&fa, &a, sizeof(fa));
-    std::memcpy(&fb, &b, sizeof(fb));
-    return p * fa * fb;
+    const float y = p * bits::to((half + 127) << 23) * bits::to((n - half + 127) << 23);
+    return bits::select(-static_cast<int32_t>(mag > 0x7f800000), x, y);   // NaN stays NaN
 }
 
 template <typename T>
@@ -43,12 +49,12 @@ inline double normal_cdf(double x) { return 0.5 * std::erfc(-x * 0.7071067811865
 
 inline float normal_cdf(float x) {
     // erfc(z) for z >= 0: Chebyshev fit from Numerical Recipes, relative error 1.2e-7.
-    const float z = (x < 0.0f ? -x : x) * 0.70710678118654752440f;
+    const float z = std::fabs(x) * 0.70710678118654752440f;
     const float t = 1.0f / (1.0f + 0.5f * z);
     const float q = 0.5f * t * vmath::exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f +
         t * (0.09678418f + t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f +
         t * (-0.82215223f + t * 0.17087277f)))))))));
-    return x < 0.0f ? q : 1.0f - q;
+    return bits::select(-static_cast<int32_t>(bits::of(x) < 0), q, 1.0f - q);
 }
 
 }  // namespace vmath
