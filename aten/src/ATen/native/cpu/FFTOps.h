@@ -1,6 +1,7 @@
 #pragma once
 
 #define _USE_MATH_DEFINES
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "aten/src/ATen/native/cpu/ShapeOps.h"
@@ -95,6 +96,7 @@ inline int64_t next_power_of_2(int64_t n) {
 // ============================================================================
 
 inline Tensor fft(const Tensor& self, int64_t n = -1, int64_t dim = -1) {
+    PT_HOST_FALLBACK(fft, self, n, dim);
     Tensor input = self.contiguous();
     int64_t ndim = input.dim();
 
@@ -205,6 +207,7 @@ inline Tensor fft(const Tensor& self, int64_t n = -1, int64_t dim = -1) {
 // ============================================================================
 
 inline Tensor ifft(const Tensor& self, int64_t n = -1, int64_t dim = -1) {
+    PT_HOST_FALLBACK(ifft, self, n, dim);
     Tensor input = self.contiguous();
     int64_t ndim = input.dim();
     PT_CHECK_MSG(ndim >= 2 && input.size(-1) == 2, "ifft requires complex input [..., 2]");
@@ -287,6 +290,7 @@ inline Tensor rfft(const Tensor& self, int64_t n = -1, int64_t dim = -1) {
 // ============================================================================
 
 inline Tensor irfft(const Tensor& self, int64_t n = -1, int64_t dim = -1) {
+    PT_HOST_FALLBACK(irfft, self, n, dim);
     Tensor input = self.contiguous();
     int64_t ndim = input.dim();
     if (dim < 0) dim += ndim;

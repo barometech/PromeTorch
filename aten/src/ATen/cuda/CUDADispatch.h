@@ -48,25 +48,49 @@ inline Tensor empty_cuda(c10::IntArrayRef sizes, c10::ScalarType dtype = c10::Sc
     return Tensor(impl);
 }
 
+namespace detail {
+
+// Bytes between the first and the last element of a view, last element included.
+inline size_t span_nbytes(const Tensor& t) {
+    if (t.numel() == 0) return 0;
+    int64_t last = 0;
+    for (int64_t d = 0; d < t.dim(); ++d) last += (t.size(d) - 1) * t.stride(d);
+    return static_cast<size_t>(last + 1) * t.itemsize();
+}
+
+// A CPU tensor with the sizes, strides and memory image of a CUDA view.
+inline Tensor download_span(const Tensor& t) {
+    const size_t nbytes = span_nbytes(t);
+    c10::Storage storage = c10::Storage::create(nbytes, c10::kCPU);
+    Tensor host(std::make_shared<c10::TensorImpl>(std::move(storage), t.dtype(), t.sizes(), t.strides(), 0));
+    if (nbytes > 0) c10::cuda::cuda_memcpy_d2h(host.data_ptr(), t.data_ptr(), nbytes);
+    return host;
+}
+
+inline void upload_span(Tensor& t, const Tensor& host) {
+    const size_t nbytes = span_nbytes(t);
+    if (nbytes > 0) c10::cuda::cuda_memcpy_h2d(t.data_ptr(), host.data_ptr(), nbytes);
+}
+
+} // namespace detail
+
+// Copy tensor to CPU: the elements in logical order, whatever the strides of `src`.
+inline Tensor to_cpu(const Tensor& src) {
+    if (!src.is_cuda()) return src;
+    if (!src.is_contiguous()) return detail::download_span(src).contiguous();
+    Tensor dst = empty(src.sizes(), TensorOptions().dtype(src.dtype()));
+    if (src.nbytes() > 0) c10::cuda::cuda_memcpy_d2h(dst.data_ptr(), src.data_ptr(), src.nbytes());
+    return dst;
+}
+
 // Copy tensor to CUDA
 inline Tensor to_cuda(const Tensor& src, int device = 0) {
     if (src.is_cuda() && src.device().index() == device) {
         return src;  // Already on the right device
     }
-
-    // Create destination tensor on CUDA
-    auto dst = empty_cuda(src.sizes().vec(), src.dtype(), device);
-
-    // Copy data
-    c10::cuda::cuda_memcpy_h2d(
-        dst.data_ptr(),
-        src.data_ptr(),
-        src.nbytes(),
-        nullptr
-    );
-
-    // Sync to ensure copy is complete
-    c10::cuda::cuda_synchronize();
+    const Tensor host = to_cpu(src).contiguous();   // another GPU is reached through the host
+    Tensor dst = empty_cuda(host.sizes(), host.dtype(), device);
+    if (host.nbytes() > 0) c10::cuda::cuda_memcpy_h2d(dst.data_ptr(), host.data_ptr(), host.nbytes());
 
     // IMPORTANT: Preserve autograd metadata from source tensor
     // This ensures proper gradient tracking across device transfers
@@ -81,31 +105,43 @@ inline Tensor to_cuda(const Tensor& src, int device = 0) {
             dst_meta->retains_grad_ = src_meta->retains_grad_;
         }
     }
-
     return dst;
 }
 
-// Copy tensor to CPU
-inline Tensor to_cpu(const Tensor& src) {
-    if (src.is_cpu()) {
-        return src;  // Already on CPU
+// `t` on the GPU that holds `ref`.
+inline Tensor to_cuda_like(const Tensor& t, const Tensor& ref) { return to_cuda(t, ref.device().index()); }
+inline Tensor empty_cuda_like(c10::IntArrayRef sizes, const Tensor& ref) {
+    return empty_cuda(sizes, c10::ScalarType::Float, ref.device().index());
+}
+
+// dst[...] = src[...] when at least one side is on CUDA; same shape, any dtype and strides.
+inline void cuda_copy_(Tensor& dst, const Tensor& src_) {
+    PT_CHECK_MSG(dst.sizes() == src_.sizes(), "copy_: shapes of source and destination differ");
+    const Tensor src = src_.dtype() == dst.dtype() ? src_ : src_.to(dst.dtype());
+    if (dst.numel() == 0) return;
+    if (dst.is_cuda() && src.is_cuda() && dst.device() == src.device() &&
+        dst.is_contiguous() && src.is_contiguous()) {
+        const char* d = static_cast<const char*>(dst.data_ptr());
+        const char* s = static_cast<const char*>(src.data_ptr());
+        const size_t n = dst.nbytes();
+        if (d == s) return;
+        if (d >= s + n || s >= d + n) {
+            const c10::cuda::CUDAGuard guard(dst.device().index());
+            c10::cuda::cuda_memcpy_d2d(dst.data_ptr(), s, n);
+            return;
+        }
     }
-
-    // Create destination tensor on CPU
-    auto dst = empty(src.sizes().vec(), TensorOptions().dtype(src.dtype()));
-
-    // Copy data
-    c10::cuda::cuda_memcpy_d2h(
-        dst.data_ptr(),
-        src.data_ptr(),
-        src.nbytes(),
-        nullptr
-    );
-
-    // Sync to ensure copy is complete
-    c10::cuda::cuda_synchronize();
-
-    return dst;
+    const Tensor host = to_cpu(src);
+    if (!dst.is_cuda()) {
+        dst.copy_(host);
+    } else if (dst.is_contiguous()) {
+        const Tensor dense = host.contiguous();
+        c10::cuda::cuda_memcpy_h2d(dst.data_ptr(), dense.data_ptr(), dst.nbytes());
+    } else {
+        Tensor image = detail::download_span(dst);
+        image.copy_(host);
+        detail::upload_span(dst, image);
+    }
 }
 
 // Copy tensor to specified device
@@ -142,68 +178,6 @@ inline Tensor to_device(const Tensor& src, c10::Device device) {
 #endif
 
 // ============================================================================
-// CUDA Operation Dispatch
-// ============================================================================
-
-#ifdef PT_USE_CUDA
-
-// Unary operation dispatch
-template<typename CPUOp, typename CUDALaunch>
-inline Tensor unary_dispatch(const Tensor& input, CPUOp cpu_op, CUDALaunch cuda_launch) {
-    if (input.is_cuda()) {
-        auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
-        cuda_launch(
-            input.data_ptr<float>(),
-            output.mutable_data_ptr<float>(),
-            input.numel(),
-            nullptr
-        );
-        return output;
-    } else {
-        return cpu_op(input);
-    }
-}
-
-// Binary operation dispatch (same shape)
-template<typename CPUOp, typename CUDALaunch>
-inline Tensor binary_dispatch(const Tensor& a, const Tensor& b, CPUOp cpu_op, CUDALaunch cuda_launch) {
-    PT_CHECK_MSG(a.device() == b.device(), "Tensors must be on the same device");
-
-    if (a.is_cuda()) {
-        auto output = empty_cuda(a.sizes().vec(), a.dtype(), a.device().index());
-        cuda_launch(
-            a.data_ptr<float>(),
-            b.data_ptr<float>(),
-            output.mutable_data_ptr<float>(),
-            a.numel(),
-            nullptr
-        );
-        return output;
-    } else {
-        return cpu_op(a, b);
-    }
-}
-
-// Reduction dispatch
-template<typename CPUOp, typename CUDALaunch>
-inline Tensor reduce_dispatch(const Tensor& input, CPUOp cpu_op, CUDALaunch cuda_launch) {
-    if (input.is_cuda()) {
-        auto output = empty_cuda({}, input.dtype(), input.device().index());
-        cuda_launch(
-            input.data_ptr<float>(),
-            output.mutable_data_ptr<float>(),
-            input.numel(),
-            nullptr
-        );
-        return output;
-    } else {
-        return cpu_op(input);
-    }
-}
-
-#endif
-
-// ============================================================================
 // High-Level CUDA Operations
 // ============================================================================
 
@@ -211,44 +185,97 @@ namespace cuda_ops {
 
 #ifdef PT_USE_CUDA
 
+// Can a GPU kernel take these operands as they are? The kernels are float32 (`Half`: plus fp16)
+// and element-wise over equal shapes; anything else goes to the native operator, which falls
+// back to the host (native/HostFallback.h).
+template<bool Half = false>
+inline bool usable(const Tensor& self) {
+    return self.is_cuda() && self.numel() > 0 &&
+           (self.dtype() == c10::ScalarType::Float || (Half && self.dtype() == c10::ScalarType::Half));
+}
+template<bool Half = false, typename... Rest>
+inline bool usable(const Tensor& self, const Rest&... rest) {
+    return usable<Half>(self) &&
+           ((rest.is_cuda() && rest.device() == self.device() && rest.dtype() == self.dtype() &&
+             rest.sizes() == self.sizes()) && ...);
+}
+// The same for operands of different shapes (mm, bias addition, ...).
+template<bool Half = false, typename... Rest>
+inline bool usable_any_shape(const Tensor& self, const Rest&... rest) {
+    return usable<Half>(self) &&
+           ((usable<Half>(rest) && rest.device() == self.device() && rest.dtype() == self.dtype()) && ...);
+}
+
+// A kernel reads `numel()` consecutive floats: give it exactly that or refuse.
+inline Tensor kernel_input(const Tensor& t, const Tensor& first, const char* op, bool half = false) {
+    if (!t.defined()) return t;   // optional operand
+    PT_CHECK_MSG(t.is_cuda() && t.device() == first.device(),
+        "cuda_ops::", op, ": operands must be on the same CUDA device");
+    PT_CHECK_MSG(t.dtype() == c10::ScalarType::Float || (half && t.dtype() == c10::ScalarType::Half),
+        "cuda_ops::", op, ": no GPU kernel for dtype ", c10::toString(t.dtype()));
+    return t.contiguous();
+}
+
+// Comparison kernels write 0.0f/1.0f; comparisons return Bool on every device.
+inline Tensor to_bool(const Tensor& mask) {
+    Tensor out = empty_cuda(mask.sizes(), c10::ScalarType::Bool, mask.device().index());
+    at::cuda::launch_float_to_bool(mask.data_ptr<float>(), out.mutable_data_ptr<bool>(), mask.numel(), nullptr);
+    return out;
+}
+
+
 // Element-wise operations
-inline Tensor neg(const Tensor& input) {
+inline Tensor neg(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "neg");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_neg(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
     return output;
 }
 
-inline Tensor abs(const Tensor& input) {
+inline Tensor abs(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "abs");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_abs(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
     return output;
 }
 
-inline Tensor sqrt(const Tensor& input) {
+inline Tensor sqrt(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "sqrt");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_sqrt(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
     return output;
 }
 
-inline Tensor rsqrt(const Tensor& input) {
+inline Tensor rsqrt(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "rsqrt");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_rsqrt(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
     return output;
 }
 
-inline Tensor exp(const Tensor& input) {
+inline Tensor exp(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "exp");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_exp(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
     return output;
 }
 
-inline Tensor log(const Tensor& input) {
+inline Tensor log(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "log");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_log(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
     return output;
 }
 
-inline Tensor tanh(const Tensor& input) {
+inline Tensor tanh(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "tanh", /*half=*/true);
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     if (input.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_tanh_fp16(
@@ -261,7 +288,9 @@ inline Tensor tanh(const Tensor& input) {
     return output;
 }
 
-inline Tensor sigmoid(const Tensor& input) {
+inline Tensor sigmoid(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "sigmoid", /*half=*/true);
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     if (input.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_sigmoid_fp16(
@@ -274,7 +303,9 @@ inline Tensor sigmoid(const Tensor& input) {
     return output;
 }
 
-inline Tensor relu(const Tensor& input) {
+inline Tensor relu(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "relu", /*half=*/true);
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     if (input.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_relu_fp16(
@@ -287,7 +318,9 @@ inline Tensor relu(const Tensor& input) {
     return output;
 }
 
-inline Tensor silu(const Tensor& input) {
+inline Tensor silu(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "silu", /*half=*/true);
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     if (input.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_silu_fp16(
@@ -300,7 +333,9 @@ inline Tensor silu(const Tensor& input) {
     return output;
 }
 
-inline Tensor gelu(const Tensor& input) {
+inline Tensor gelu(const Tensor& input_, bool tanh_approximation = false) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "gelu", /*half=*/true);
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     if (input.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_gelu_fp16(
@@ -308,63 +343,79 @@ inline Tensor gelu(const Tensor& input) {
             reinterpret_cast<__half*>(output.mutable_data_ptr<c10::Half>()),
             input.numel(), nullptr);
     } else {
-        at::cuda::launch_gelu(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
+        (tanh_approximation ? at::cuda::launch_gelu : at::cuda::launch_gelu_exact)(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
     }
     return output;
 }
 
 // Additional unary operations
-inline Tensor log2(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor log2(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "log2");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_log2(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor log10(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor log10(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "log10");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_log10(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor tan(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor tan(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "tan");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_tan(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor ceil(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor ceil(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "ceil");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_ceil(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor floor(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor floor(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "floor");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_floor(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor round(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor round(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "round");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_round(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor sign(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor sign(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "sign");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_sign(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor reciprocal(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor reciprocal(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "reciprocal");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_reciprocal(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
@@ -374,11 +425,14 @@ inline Tensor reciprocal(const Tensor& input) {
 // IMPORTANT: All element-wise CUDA ops read data_ptr sequentially, so inputs
 // MUST be contiguous. Non-contiguous tensors (e.g., transposed views from t())
 // have different physical vs logical layout and would produce wrong results.
-inline Tensor add(const Tensor& a, const Tensor& b) {
+inline Tensor add(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "add", /*half=*/true);
+    const Tensor b = kernel_input(b_, a_, "add", /*half=*/true);
     PT_CHECK_MSG(a.numel() == b.numel(), "Tensors must have same number of elements");
     PT_CHECK_MSG(a.dtype() == b.dtype(), "add: dtype mismatch");
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     if (ac.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_add_fp16(
@@ -392,11 +446,14 @@ inline Tensor add(const Tensor& a, const Tensor& b) {
     return output;
 }
 
-inline Tensor sub(const Tensor& a, const Tensor& b) {
+inline Tensor sub(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "sub", /*half=*/true);
+    const Tensor b = kernel_input(b_, a_, "sub", /*half=*/true);
     PT_CHECK_MSG(a.numel() == b.numel(), "Tensors must have same number of elements");
     PT_CHECK_MSG(a.dtype() == b.dtype(), "sub: dtype mismatch");
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     if (ac.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_sub_fp16(
@@ -410,11 +467,14 @@ inline Tensor sub(const Tensor& a, const Tensor& b) {
     return output;
 }
 
-inline Tensor mul(const Tensor& a, const Tensor& b) {
+inline Tensor mul(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "mul", /*half=*/true);
+    const Tensor b = kernel_input(b_, a_, "mul", /*half=*/true);
     PT_CHECK_MSG(a.numel() == b.numel(), "Tensors must have same number of elements");
     PT_CHECK_MSG(a.dtype() == b.dtype(), "mul: dtype mismatch");
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     if (ac.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_mul_fp16(
@@ -428,11 +488,14 @@ inline Tensor mul(const Tensor& a, const Tensor& b) {
     return output;
 }
 
-inline Tensor div(const Tensor& a, const Tensor& b) {
+inline Tensor div(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "div", /*half=*/true);
+    const Tensor b = kernel_input(b_, a_, "div", /*half=*/true);
     PT_CHECK_MSG(a.numel() == b.numel(), "Tensors must have same number of elements");
     PT_CHECK_MSG(a.dtype() == b.dtype(), "div: dtype mismatch");
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     if (ac.dtype() == c10::ScalarType::Half) {
         at::cuda::launch_div_fp16(
@@ -446,22 +509,29 @@ inline Tensor div(const Tensor& a, const Tensor& b) {
     return output;
 }
 
-inline Tensor mul_scalar(const Tensor& a, float scalar) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor mul_scalar(const Tensor& a_, float scalar) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "mul_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_mul_scalar(ac.data_ptr<float>(), scalar, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
     return output;
 }
 
-inline Tensor add_scalar(const Tensor& a, float scalar) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor add_scalar(const Tensor& a_, float scalar) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "add_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_add_scalar(ac.data_ptr<float>(), scalar, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
     return output;
 }
 
 // Broadcasting mul: [outer, inner] * [outer, 1] or [outer, inner] * [inner]
-inline Tensor mul_broadcast(const Tensor& a, const Tensor& b) {
+inline Tensor mul_broadcast(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "mul_broadcast");
+    const Tensor b = kernel_input(b_, a_, "mul_broadcast");
     // a is [outer, inner], b can be [outer, 1] or [inner]
     PT_CHECK_MSG(a.dim() == 2, "mul_broadcast: first tensor must be 2D");
 
@@ -488,7 +558,10 @@ inline Tensor mul_broadcast(const Tensor& a, const Tensor& b) {
 }
 
 // Broadcasting add: [outer, inner] + [inner] (for bias addition)
-inline Tensor add_broadcast(const Tensor& a, const Tensor& b) {
+inline Tensor add_broadcast(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "add_broadcast", /*half=*/true);
+    const Tensor b = kernel_input(b_, a_, "add_broadcast", /*half=*/true);
     // a is [outer, inner], b is [inner] (bias vector)
     PT_CHECK_MSG(a.dim() == 2, "add_broadcast: first tensor must be 2D");
     PT_CHECK_MSG(b.dim() == 1 && b.size(0) == a.size(1), "add_broadcast: second tensor must be 1D with size matching last dim");
@@ -513,39 +586,50 @@ inline Tensor add_broadcast(const Tensor& a, const Tensor& b) {
 }
 
 // Reductions
-inline Tensor sum(const Tensor& input) {
-    auto output = empty_cuda({1}, input.dtype(), input.device().index());
+inline Tensor sum(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "sum");
+    auto output = empty_cuda({}, input.dtype(), input.device().index());
     at::cuda::launch_sum(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
-    c10::cuda::cuda_synchronize();
+
     return output;
 }
 
-inline Tensor mean(const Tensor& input) {
-    auto output = empty_cuda({1}, input.dtype(), input.device().index());
+inline Tensor mean(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "mean");
+    auto output = empty_cuda({}, input.dtype(), input.device().index());
     at::cuda::launch_mean(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
-    c10::cuda::cuda_synchronize();
+
     return output;
 }
 
-inline Tensor max(const Tensor& input) {
-    auto output = empty_cuda({1}, input.dtype(), input.device().index());
+inline Tensor max(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "max");
+    auto output = empty_cuda({}, input.dtype(), input.device().index());
     at::cuda::launch_max(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
-    c10::cuda::cuda_synchronize();
+
     return output;
 }
 
-inline Tensor min(const Tensor& input) {
-    auto output = empty_cuda({1}, input.dtype(), input.device().index());
+inline Tensor min(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "min");
+    auto output = empty_cuda({}, input.dtype(), input.device().index());
     at::cuda::launch_min(input.data_ptr<float>(), output.mutable_data_ptr<float>(), input.numel(), nullptr);
-    c10::cuda::cuda_synchronize();
+
     return output;
 }
 
 // Dimensional reduction: sum over one dimension
-inline Tensor sum_dim(const Tensor& input, int64_t dim, bool keepdim = false) {
+inline Tensor sum_dim(const Tensor& input_, int64_t dim, bool keepdim = false) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "sum_dim");
     auto sizes = input.sizes().vec();
     int64_t ndim = static_cast<int64_t>(sizes.size());
     if (dim < 0) dim += ndim;
+    PT_CHECK_MSG(dim >= 0 && dim < ndim, "Dimension out of range");
 
     // Compute outer_size, reduce_size, inner_size
     int64_t outer_size = 1;
@@ -563,12 +647,11 @@ inline Tensor sum_dim(const Tensor& input, int64_t dim, bool keepdim = false) {
             output_sizes.push_back(sizes[i]);
         }
     }
-    if (output_sizes.empty()) output_sizes.push_back(1);
 
     auto output = empty_cuda(output_sizes, input.dtype(), input.device().index());
     at::cuda::launch_sum_dim(input.data_ptr<float>(), output.mutable_data_ptr<float>(),
                              outer_size, reduce_size, inner_size, nullptr);
-    c10::cuda::cuda_synchronize();
+
     return output;
 }
 
@@ -582,13 +665,16 @@ inline bool is_transposed_2d(const Tensor& t) {
 
 // Matrix multiplication - use contiguous for now
 // TODO: Add GEMM transpose detection to avoid CPU roundtrip
-inline Tensor mm(const Tensor& a, const Tensor& b) {
+inline Tensor mm(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "mm");
+    const Tensor b = kernel_input(b_, a_, "mm");
     PT_CHECK_MSG(a.dim() == 2 && b.dim() == 2, "mm expects 2D tensors");
     PT_CHECK_MSG(a.size(1) == b.size(0), "Matrix dimensions incompatible for multiplication");
 
     // Make contiguous if needed (this is slow for transposed views)
-    Tensor a_contig = a.is_contiguous() ? a : a.contiguous();
-    Tensor b_contig = b.is_contiguous() ? b : b.contiguous();
+    Tensor a_contig = a;
+    Tensor b_contig = b;
 
     int M = a_contig.size(0);
     int K = a_contig.size(1);
@@ -605,15 +691,18 @@ inline Tensor mm(const Tensor& a, const Tensor& b) {
 }
 
 // Batched matrix multiplication
-inline Tensor bmm(const Tensor& a, const Tensor& b) {
+inline Tensor bmm(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "bmm");
+    const Tensor b = kernel_input(b_, a_, "bmm");
     PT_CHECK_MSG(a.dim() == 3 && b.dim() == 3, "bmm expects 3D tensors");
     PT_CHECK_MSG(a.size(0) == b.size(0), "Batch sizes must match");
     PT_CHECK_MSG(a.size(2) == b.size(1), "Matrix dimensions incompatible");
 
     // For bmm, require contiguous for now (batched transpose detection is complex)
     // TODO: Add batched GEMM with transpose support
-    Tensor a_contig = a.is_contiguous() ? a : a.contiguous();
-    Tensor b_contig = b.is_contiguous() ? b : b.contiguous();
+    Tensor a_contig = a;
+    Tensor b_contig = b;
 
     int batch = a_contig.size(0);
     int M = a_contig.size(1);
@@ -626,13 +715,16 @@ inline Tensor bmm(const Tensor& a, const Tensor& b) {
 }
 
 // Matrix-vector multiplication
-inline Tensor mv(const Tensor& mat, const Tensor& vec) {
+inline Tensor mv(const Tensor& mat_, const Tensor& vec_) {
+    const c10::cuda::CUDAGuard guard(mat_.device().index());
+    const Tensor mat = kernel_input(mat_, mat_, "mv");
+    const Tensor vec = kernel_input(vec_, mat_, "mv");
     PT_CHECK_MSG(mat.dim() == 2 && vec.dim() == 1, "mv expects 2D matrix and 1D vector");
     PT_CHECK_MSG(mat.size(1) == vec.size(0), "Matrix and vector dimensions incompatible");
 
     // IMPORTANT: CUDA kernels require contiguous memory layout!
-    Tensor mat_contig = mat.is_contiguous() ? mat : mat.contiguous();
-    Tensor vec_contig = vec.is_contiguous() ? vec : vec.contiguous();
+    Tensor mat_contig = mat;
+    Tensor vec_contig = vec;
 
     int M = mat_contig.size(0);
     int N = mat_contig.size(1);
@@ -644,20 +736,28 @@ inline Tensor mv(const Tensor& mat, const Tensor& vec) {
 
 // Fill tensor
 inline void fill_(Tensor& tensor, float value) {
-    at::cuda::launch_fill(tensor.mutable_data_ptr<float>(), value, tensor.numel(), nullptr);
+    if (tensor.numel() == 0) return;
+    if (tensor.is_contiguous() && tensor.dtype() == c10::ScalarType::Float) {
+        const c10::cuda::CUDAGuard guard(tensor.device().index());
+        at::cuda::launch_fill(tensor.mutable_data_ptr<float>(), value, tensor.numel(), nullptr);
+        return;
+    }
+    Tensor host = detail::download_span(tensor);
+    host.fill_(static_cast<double>(value));
+    detail::upload_span(tensor, host);
 }
 
 // Copy data
-inline void copy_(Tensor& dst, const Tensor& src) {
-    PT_CHECK_MSG(dst.numel() == src.numel(), "Tensors must have same number of elements");
-    at::cuda::launch_copy(src.data_ptr<float>(), dst.mutable_data_ptr<float>(), src.numel(), nullptr);
-}
+inline void copy_(Tensor& dst, const Tensor& src) { at::cuda_copy_(dst, src); }
 
 // Softmax
-inline Tensor softmax(const Tensor& input, int dim) {
+inline Tensor softmax(const Tensor& input_, int dim) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "softmax", /*half=*/true);
     auto sizes = input.sizes().vec();
     int64_t ndim = input.dim();
     if (dim < 0) dim += ndim;
+    PT_CHECK_MSG(dim >= 0 && dim < ndim, "Dimension out of range");
 
     int64_t outer_size = 1;
     for (int64_t i = 0; i < dim; ++i) outer_size *= sizes[i];
@@ -682,14 +782,18 @@ inline Tensor softmax(const Tensor& input, int dim) {
 
 // Conv2d forward
 inline Tensor conv2d_forward(
-    const Tensor& input,
-    const Tensor& weight,
-    const Tensor& bias,  // can be empty
+    const Tensor& input_,
+    const Tensor& weight_,
+    const Tensor& bias_,  // can be empty
     int stride_h, int stride_w,
     int padding_h, int padding_w,
     int dilation_h, int dilation_w,
     int groups
 ) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "conv2d_forward");
+    const Tensor weight = kernel_input(weight_, input_, "conv2d_forward");
+    const Tensor bias = kernel_input(bias_, input_, "conv2d_forward");
     int64_t batch_size = input.size(0);
     int64_t in_channels = input.size(1);
     int64_t in_height = input.size(2);
@@ -732,11 +836,13 @@ inline Tensor conv2d_forward(
 
 // MaxPool2d forward
 inline Tensor max_pool2d_forward(
-    const Tensor& input,
+    const Tensor& input_,
     int kernel_h, int kernel_w,
     int stride_h, int stride_w,
     int padding_h, int padding_w
 ) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "max_pool2d_forward");
     int64_t batch_size = input.size(0);
     int64_t channels = input.size(1);
     int64_t in_height = input.size(2);
@@ -767,12 +873,14 @@ inline Tensor max_pool2d_forward(
 
 // AvgPool2d forward
 inline Tensor avg_pool2d_forward(
-    const Tensor& input,
+    const Tensor& input_,
     int kernel_h, int kernel_w,
     int stride_h, int stride_w,
     int padding_h, int padding_w,
     bool count_include_pad = true
 ) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "avg_pool2d_forward");
     int64_t batch_size = input.size(0);
     int64_t channels = input.size(1);
     int64_t in_height = input.size(2);
@@ -804,9 +912,11 @@ inline Tensor avg_pool2d_forward(
 
 // AdaptiveAvgPool2d forward
 inline Tensor adaptive_avg_pool2d_forward(
-    const Tensor& input,
+    const Tensor& input_,
     int out_height, int out_width
 ) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "adaptive_avg_pool2d_forward");
     int64_t batch_size = input.size(0);
     int64_t channels = input.size(1);
     int64_t in_height = input.size(2);
@@ -830,13 +940,19 @@ inline Tensor adaptive_avg_pool2d_forward(
 
 // BatchNorm2d forward (inference mode)
 inline Tensor batch_norm2d_forward(
-    const Tensor& input,
-    const Tensor& gamma,
-    const Tensor& beta,
-    const Tensor& running_mean,
-    const Tensor& running_var,
+    const Tensor& input_,
+    const Tensor& gamma_,
+    const Tensor& beta_,
+    const Tensor& running_mean_,
+    const Tensor& running_var_,
     float eps
 ) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "batch_norm2d_forward");
+    const Tensor gamma = kernel_input(gamma_, input_, "batch_norm2d_forward");
+    const Tensor beta = kernel_input(beta_, input_, "batch_norm2d_forward");
+    const Tensor running_mean = kernel_input(running_mean_, input_, "batch_norm2d_forward");
+    const Tensor running_var = kernel_input(running_var_, input_, "batch_norm2d_forward");
     int64_t batch_size = input.size(0);
     int64_t channels = input.size(1);
     int64_t height = input.size(2);
@@ -863,14 +979,18 @@ inline Tensor batch_norm2d_forward(
 }
 
 // LeakyReLU
-inline Tensor leaky_relu(const Tensor& input, float alpha) {
+inline Tensor leaky_relu(const Tensor& input_, float alpha) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "leaky_relu");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_leaky_relu(input.data_ptr<float>(), output.mutable_data_ptr<float>(), alpha, input.numel(), nullptr);
     return output;
 }
 
 // Clamp (for ReLU6 etc)
-inline Tensor clamp(const Tensor& input, float min_val, float max_val) {
+inline Tensor clamp(const Tensor& input_, float min_val, float max_val) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "clamp");
     auto output = empty_cuda(input.sizes().vec(), input.dtype(), input.device().index());
     at::cuda::launch_clamp(input.data_ptr<float>(), output.mutable_data_ptr<float>(), min_val, max_val, input.numel(), nullptr);
     return output;
@@ -880,7 +1000,10 @@ inline Tensor clamp(const Tensor& input, float min_val, float max_val) {
 // Input: logits (batch_size, num_classes)
 // Target: (batch_size,) class indices as float
 // reduction: 0=None, 1=Mean, 2=Sum
-inline Tensor cross_entropy_loss(const Tensor& logits, const Tensor& targets, int reduction = 1) {
+inline Tensor cross_entropy_loss(const Tensor& logits_, const Tensor& targets_, int reduction = 1) {
+    const c10::cuda::CUDAGuard guard(logits_.device().index());
+    const Tensor logits = kernel_input(logits_, logits_, "cross_entropy_loss");
+    const Tensor targets = kernel_input(targets_, logits_, "cross_entropy_loss");
     PT_CHECK_MSG(logits.dim() == 2, "cross_entropy_loss: logits must be 2D (batch_size, num_classes)");
     PT_CHECK_MSG(targets.dim() == 1, "cross_entropy_loss: targets must be 1D (batch_size,)");
 
@@ -892,7 +1015,7 @@ inline Tensor cross_entropy_loss(const Tensor& logits, const Tensor& targets, in
     if (reduction == 0) {
         output_shape = {batch_size};  // None: per-sample loss
     } else {
-        output_shape = {1};  // Mean or Sum: scalar
+        output_shape = {};  // Mean or Sum: scalar
     }
 
     auto output = empty_cuda(output_shape, logits.dtype(), logits.device().index());
@@ -907,12 +1030,15 @@ inline Tensor cross_entropy_loss(const Tensor& logits, const Tensor& targets, in
         nullptr
     );
 
-    c10::cuda::cuda_synchronize();
+
     return output;
 }
 
 // NLL Loss
-inline Tensor nll_loss(const Tensor& log_probs, const Tensor& targets, int reduction = 1) {
+inline Tensor nll_loss(const Tensor& log_probs_, const Tensor& targets_, int reduction = 1) {
+    const c10::cuda::CUDAGuard guard(log_probs_.device().index());
+    const Tensor log_probs = kernel_input(log_probs_, log_probs_, "nll_loss");
+    const Tensor targets = kernel_input(targets_, log_probs_, "nll_loss");
     PT_CHECK_MSG(log_probs.dim() == 2, "nll_loss: log_probs must be 2D (batch_size, num_classes)");
     PT_CHECK_MSG(targets.dim() == 1, "nll_loss: targets must be 1D (batch_size,)");
 
@@ -923,7 +1049,7 @@ inline Tensor nll_loss(const Tensor& log_probs, const Tensor& targets, int reduc
     if (reduction == 0) {
         output_shape = {batch_size};
     } else {
-        output_shape = {1};
+        output_shape = {};
     }
 
     auto output = empty_cuda(output_shape, log_probs.dtype(), log_probs.device().index());
@@ -938,196 +1064,271 @@ inline Tensor nll_loss(const Tensor& log_probs, const Tensor& targets, int reduc
         nullptr
     );
 
-    c10::cuda::cuda_synchronize();
+
     return output;
 }
 
 // Unary: sin, cos, square
-inline Tensor sin(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor sin(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "sin");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_sin(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor cos(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor cos(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "cos");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_cos(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor square(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor square(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "square");
+    Tensor ic = input;
     auto output = empty_cuda(ic.sizes().vec(), ic.dtype(), ic.device().index());
     at::cuda::launch_square(ic.data_ptr<float>(), output.mutable_data_ptr<float>(), ic.numel(), nullptr);
     return output;
 }
 
 // Binary: pow, pow_scalar, maximum, minimum
-inline Tensor pow(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor pow(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "pow");
+    const Tensor b = kernel_input(b_, a_, "pow");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_pow(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
     return output;
 }
 
-inline Tensor pow_scalar(const Tensor& a, float exp) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor pow_scalar(const Tensor& a_, float exp) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "pow_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_pow_scalar(ac.data_ptr<float>(), exp, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
     return output;
 }
 
-inline Tensor maximum(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor maximum(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "maximum");
+    const Tensor b = kernel_input(b_, a_, "maximum");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_maximum(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
     return output;
 }
 
-inline Tensor minimum(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor minimum(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "minimum");
+    const Tensor b = kernel_input(b_, a_, "minimum");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_minimum(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
     return output;
 }
 
 // Reduction: dot, argmax, argmin
-inline Tensor dot(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor dot(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "dot");
+    const Tensor b = kernel_input(b_, a_, "dot");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda({}, ac.dtype(), ac.device().index());
     at::cuda::launch_dot(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
     return output;
 }
 
-inline Tensor argmax(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor argmax(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "argmax");
+    Tensor ic = input;
     auto output = empty_cuda({}, c10::ScalarType::Long, ic.device().index());
     at::cuda::launch_argmax(ic.data_ptr<float>(), output.mutable_data_ptr<int64_t>(), ic.numel(), nullptr);
     return output;
 }
 
-inline Tensor argmin(const Tensor& input) {
-    Tensor ic = input.is_contiguous() ? input : input.contiguous();
+inline Tensor argmin(const Tensor& input_) {
+    const c10::cuda::CUDAGuard guard(input_.device().index());
+    const Tensor input = kernel_input(input_, input_, "argmin");
+    Tensor ic = input;
     auto output = empty_cuda({}, c10::ScalarType::Long, ic.device().index());
     at::cuda::launch_argmin(ic.data_ptr<float>(), output.mutable_data_ptr<int64_t>(), ic.numel(), nullptr);
     return output;
 }
 
 // Comparison operations (tensor vs tensor, float-returning)
-inline Tensor eq(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor eq(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "eq");
+    const Tensor b = kernel_input(b_, a_, "eq");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_eq(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor ne(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor ne(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "ne");
+    const Tensor b = kernel_input(b_, a_, "ne");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_ne(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor lt(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor lt(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "lt");
+    const Tensor b = kernel_input(b_, a_, "lt");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_lt(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor le(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor le(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "le");
+    const Tensor b = kernel_input(b_, a_, "le");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_le(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor gt(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor gt(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "gt");
+    const Tensor b = kernel_input(b_, a_, "gt");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_gt(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor ge(const Tensor& a, const Tensor& b) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
+inline Tensor ge(const Tensor& a_, const Tensor& b_) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "ge");
+    const Tensor b = kernel_input(b_, a_, "ge");
+    Tensor ac = a;
+    Tensor bc = b;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_ge(ac.data_ptr<float>(), bc.data_ptr<float>(), output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
 // Scalar comparison operations
-inline Tensor eq_scalar(const Tensor& a, float val) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor eq_scalar(const Tensor& a_, float val) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "eq_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_eq_scalar(ac.data_ptr<float>(), val, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor ne_scalar(const Tensor& a, float val) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor ne_scalar(const Tensor& a_, float val) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "ne_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_ne_scalar(ac.data_ptr<float>(), val, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor lt_scalar(const Tensor& a, float val) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor lt_scalar(const Tensor& a_, float val) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "lt_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_lt_scalar(ac.data_ptr<float>(), val, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor le_scalar(const Tensor& a, float val) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor le_scalar(const Tensor& a_, float val) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "le_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_le_scalar(ac.data_ptr<float>(), val, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor gt_scalar(const Tensor& a, float val) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor gt_scalar(const Tensor& a_, float val) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "gt_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_gt_scalar(ac.data_ptr<float>(), val, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
-inline Tensor ge_scalar(const Tensor& a, float val) {
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
+inline Tensor ge_scalar(const Tensor& a_, float val) {
+    const c10::cuda::CUDAGuard guard(a_.device().index());
+    const Tensor a = kernel_input(a_, a_, "ge_scalar");
+    Tensor ac = a;
     auto output = empty_cuda(ac.sizes().vec(), ac.dtype(), ac.device().index());
     at::cuda::launch_ge_scalar(ac.data_ptr<float>(), val, output.mutable_data_ptr<float>(), ac.numel(), nullptr);
-    return output;
+    return to_bool(output);
 }
 
 // Fused operations
-inline Tensor addcmul(const Tensor& self, const Tensor& t1, const Tensor& t2, float value) {
-    Tensor sc = self.is_contiguous() ? self : self.contiguous();
-    Tensor t1c = t1.is_contiguous() ? t1 : t1.contiguous();
-    Tensor t2c = t2.is_contiguous() ? t2 : t2.contiguous();
+inline Tensor addcmul(const Tensor& self_, const Tensor& t1_, const Tensor& t2_, float value) {
+    const c10::cuda::CUDAGuard guard(self_.device().index());
+    const Tensor self = kernel_input(self_, self_, "addcmul");
+    const Tensor t1 = kernel_input(t1_, self_, "addcmul");
+    const Tensor t2 = kernel_input(t2_, self_, "addcmul");
+    Tensor sc = self;
+    Tensor t1c = t1;
+    Tensor t2c = t2;
     auto output = empty_cuda(sc.sizes().vec(), sc.dtype(), sc.device().index());
     at::cuda::launch_addcmul(sc.data_ptr<float>(), t1c.data_ptr<float>(), t2c.data_ptr<float>(), value, output.mutable_data_ptr<float>(), sc.numel(), nullptr);
     return output;
 }
 
-inline Tensor addcdiv(const Tensor& self, const Tensor& t1, const Tensor& t2, float value) {
-    Tensor sc = self.is_contiguous() ? self : self.contiguous();
-    Tensor t1c = t1.is_contiguous() ? t1 : t1.contiguous();
-    Tensor t2c = t2.is_contiguous() ? t2 : t2.contiguous();
+inline Tensor addcdiv(const Tensor& self_, const Tensor& t1_, const Tensor& t2_, float value) {
+    const c10::cuda::CUDAGuard guard(self_.device().index());
+    const Tensor self = kernel_input(self_, self_, "addcdiv");
+    const Tensor t1 = kernel_input(t1_, self_, "addcdiv");
+    const Tensor t2 = kernel_input(t2_, self_, "addcdiv");
+    Tensor sc = self;
+    Tensor t1c = t1;
+    Tensor t2c = t2;
     auto output = empty_cuda(sc.sizes().vec(), sc.dtype(), sc.device().index());
     at::cuda::launch_addcdiv(sc.data_ptr<float>(), t1c.data_ptr<float>(), t2c.data_ptr<float>(), value, output.mutable_data_ptr<float>(), sc.numel(), nullptr);
     return output;
+}
+
+// self + alpha * other when a GPU kernel fits (same shape, or [N, M] + [M]); false otherwise.
+inline bool try_add(const Tensor& self, const Tensor& other, double alpha, Tensor& out) {
+    const bool same = usable</*Half=*/true>(self, other);
+    const bool bias = !same && usable_any_shape</*Half=*/true>(self, other) &&
+                      self.dim() == 2 && other.dim() == 1 && other.size(0) == self.size(1);
+    if (!same && !bias) return false;
+    if (alpha != 1.0 && self.dtype() != c10::ScalarType::Float) return false;
+    if (same && alpha == -1.0) { out = sub(self, other); return true; }
+    const Tensor scaled = alpha == 1.0 ? other : mul_scalar(other, static_cast<float>(alpha));
+    out = same ? add(self, scaled) : add_broadcast(self, scaled);
+    return true;
 }
 
 #else
@@ -1143,7 +1344,7 @@ inline Tensor tanh(const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); ret
 inline Tensor sigmoid(const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }
 inline Tensor relu(const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }
 inline Tensor silu(const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }
-inline Tensor gelu(const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }
+inline Tensor gelu(const Tensor&, bool = false) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }
 inline Tensor add(const Tensor&, const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }
 inline Tensor add_broadcast(const Tensor&, const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }
 inline Tensor sub(const Tensor&, const Tensor&) { PT_CHECK_MSG(false, "CUDA not enabled"); return Tensor(); }

@@ -16,6 +16,7 @@
 // LinearAlgebra.h (which pulls in Einsum.h at its tail), we intentionally do
 // NOT re-include LinearAlgebra.h here. Callers must always reach Einsum.h
 // through LinearAlgebra.h (or through ATen.h, which includes it).
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "aten/src/ATen/native/cpu/ReduceOps.h"
@@ -583,6 +584,7 @@ inline Tensor einsum_impl(const std::string& equation,
 // Top-level at::einsum (matches PyTorch API).
 inline Tensor einsum(const std::string& equation,
                      const std::vector<Tensor>& operands) {
+    PT_HOST_FALLBACK(einsum, equation, operands);
     return at::native::einsum_impl(equation, operands);
 }
 

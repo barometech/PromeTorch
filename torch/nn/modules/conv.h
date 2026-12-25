@@ -566,7 +566,7 @@ public:
                     return out;
                 }
 #endif
-                return at::cuda_ops::conv2d_forward(
+                if (at::cuda_ops::usable(input)) return at::cuda_ops::conv2d_forward(
                     input, W, bias_tensor,
                     static_cast<int>(stride_[0]), static_cast<int>(stride_[1]),
                     static_cast<int>(padding_[0]), static_cast<int>(padding_[1]),

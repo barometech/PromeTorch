@@ -181,14 +181,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
 
         // Free all cached blocks
-        for (auto& block : free_blocks_) {
-            CUDAGuard guard(block->device);
-            CUDA_CHECK(cudaFree(block->ptr));
-            delete block;
-        }
-        free_blocks_.clear();
-
-        // Note: allocated blocks are still in use
+        CUDA_CHECK(empty_cache_locked());
     }
 
     size_t get_allocated_memory() const {
@@ -283,6 +276,7 @@ private:
                 if (err == cudaErrorMemoryAllocation) {
                     // Try to free cached memory and retry
                     empty_cache_locked();
+                    cudaGetLastError();   // the failed attempt must not surface in a later check
                     err = cudaMalloc(&ptr, alloc_size);
                 }
 
@@ -345,16 +339,26 @@ private:
         cached_bytes_ += block->size;
     }
 
-    void empty_cache_locked() {
-        for (auto& block : free_blocks_) {
+    // Returns every cached block to the driver. A block that cudaFree refuses stays cached;
+    // the first such error is returned after the rest has been released.
+    cudaError_t empty_cache_locked() {
+        cudaError_t result = cudaSuccess;
+        for (auto it = free_blocks_.begin(); it != free_blocks_.end();) {
+            Block* block = *it;
             CUDAGuard guard(block->device);
-            cudaFree(block->ptr);
+            const cudaError_t err = cudaFree(block->ptr);
+            if (err != cudaSuccess) {
+                if (result == cudaSuccess) result = err;
+                ++it;
+                continue;
+            }
+            it = free_blocks_.erase(it);
             ptr_to_block_.erase(block->ptr);
             allocated_bytes_ -= block->size;
+            cached_bytes_ -= block->size;
             delete block;
         }
-        free_blocks_.clear();
-        cached_bytes_ = 0;
+        return result;
     }
 
     // Static deleters - implemented in CUDAAllocator.cpp

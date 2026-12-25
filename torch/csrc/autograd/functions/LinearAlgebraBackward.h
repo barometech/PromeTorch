@@ -641,7 +641,7 @@ struct CholeskyBackward : public Node {
         // grad_A = L^{-T} @ (L^T @ grad_L) tril @ L^{-1}
         // More precisely: grad_A = 0.5 * (S + S^T) where S = L^{-T} @ Phi(L^T @ grad_L) @ L^{-1}
         Tensor Lt = L_.t();
-        Tensor S = Lt.mm(grad);
+        Tensor S = at::detail::host_dense(Lt.mm(grad));
 
         // Phi operator: keep lower triangle, halve diagonal
         int64_t n = S.size(0);
@@ -651,6 +651,7 @@ struct CholeskyBackward : public Node {
             for (int64_t i = 0; i < n; ++i) d[i * n + i] *= 0.5;
         });
 
+        phi = at::detail::on_device_of(phi, L_);
         Tensor L_inv = at::native::inverse(L_);
         Tensor L_inv_t = L_inv.t();
         Tensor result = L_inv_t.mm(phi).mm(L_inv);
@@ -688,7 +689,7 @@ struct TraceBackward : public Node {
                 data[i * cols_ + i] = static_cast<scalar_t>(g);
             }
         });
-        return {result};
+        return {at::detail::on_device_of(result, grad)};
     }
 
     std::string name() const override { return "TraceBackward"; }

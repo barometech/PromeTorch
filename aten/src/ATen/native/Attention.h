@@ -241,6 +241,8 @@ inline Tensor scaled_dot_product_attention(
     }
 #endif
 
+    PT_HOST_FALLBACK(native::scaled_dot_product_attention, query, key, value, attn_mask, dropout_p, is_causal, scale);
+
     // Reshape to canonical [B, N, H, D] expected by sdpa_forward_cpu_impl.
     //
     // IMPORTANT: we adopt the [B, N, H, D] 4D convention (same as

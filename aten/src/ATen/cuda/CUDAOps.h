@@ -44,6 +44,7 @@ ATEN_CUDA_API void launch_sigmoid(const float* input, float* output, int64_t n, 
 ATEN_CUDA_API void launch_relu(const float* input, float* output, int64_t n, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_leaky_relu(const float* input, float* output, float alpha, int64_t n, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_silu(const float* input, float* output, int64_t n, cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_gelu_exact(const float* input, float* output, int64_t n, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_gelu(const float* input, float* output, int64_t n, cudaStream_t stream = nullptr);
 
 // Additional unary operations
@@ -95,6 +96,7 @@ ATEN_CUDA_API void launch_gt(const float* a, const float* b, float* out, int64_t
 ATEN_CUDA_API void launch_ge(const float* a, const float* b, float* out, int64_t n, cudaStream_t stream = nullptr);
 
 // Scalar comparisons
+ATEN_CUDA_API void launch_float_to_bool(const float* input, bool* output, int64_t n, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_eq_scalar(const float* a, float val, float* out, int64_t n, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_ne_scalar(const float* a, float val, float* out, int64_t n, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_lt_scalar(const float* a, float val, float* out, int64_t n, cudaStream_t stream = nullptr);

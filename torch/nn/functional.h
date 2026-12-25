@@ -270,7 +270,7 @@ inline Tensor softmax_raw(const Tensor& input, int64_t dim) {
     if (dim < 0) dim = input.dim() + dim;
 
 #ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
+    if (at::cuda_ops::usable</*Half=*/true>(input)) {
         return at::cuda_ops::softmax(input, static_cast<int>(dim));
     }
 #endif

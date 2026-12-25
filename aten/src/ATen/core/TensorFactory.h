@@ -15,6 +15,31 @@
 
 namespace at {
 
+#ifdef PT_USE_CUDA
+// Defined in cuda/CUDADispatch.h.
+inline Tensor empty_cuda(c10::IntArrayRef sizes, c10::ScalarType dtype, int device);
+inline Tensor to_cuda(const Tensor& src, int device);
+// Factories fill host memory; for a CUDA device they build the tensor on the host and upload it.
+#define PT_DEVICE_FACTORY(call)                                                                  \
+    if (options.device().is_cuda()) {                                                            \
+        const TensorOptions host_options = TensorOptions(options).device(c10::kCPU);             \
+        return to_cuda(call, std::max<int>(options.device().index(), 0));                        \
+    }
+#else
+#define PT_DEVICE_FACTORY(call)
+#endif
+
+// Half and BFloat16 values are produced in Float and rounded once.
+#define PT_HOST_FACTORY(call)                                                                    \
+    PT_DEVICE_FACTORY(call)                                                                      \
+    if (options.dtype() == c10::ScalarType::Half || options.dtype() == c10::ScalarType::BFloat16) { \
+        TensorOptions host_options = options;                                                    \
+        host_options = host_options.dtype(c10::ScalarType::Float).requires_grad(false);          \
+        Tensor made = (call).to(options.dtype());                                                \
+        if (options.requires_grad()) made.set_requires_grad(true);                               \
+        return made;                                                                             \
+    }
+
 // ============================================================================
 // Random Number Generator
 // ============================================================================
@@ -216,6 +241,13 @@ inline Tensor empty(
     c10::IntArrayRef sizes,
     const TensorOptions& options = TensorOptions()
 ) {
+#ifdef PT_USE_CUDA
+    if (options.device().is_cuda()) {   // the registry-based path always allocates on device 0
+        Tensor t = at::empty_cuda(sizes, options.dtype(), std::max<int>(options.device().index(), 0));
+        if (options.requires_grad()) t.set_requires_grad(true);
+        return t;
+    }
+#endif
     Tensor result = detail::make_tensor(sizes, options);
     // Float32 CPU tensors from empty() are always contiguous — mark trusted
     if (options.dtype() == c10::ScalarType::Float && options.device().is_cpu()) {
@@ -244,6 +276,7 @@ inline Tensor zeros(
     c10::IntArrayRef sizes,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(zeros(sizes, host_options))
     Tensor result = empty(sizes, options);
 
     // Zero out memory (A02: an empty tensor has a null data pointer; memset(nullptr, 0, 0) is UB)
@@ -273,6 +306,7 @@ inline Tensor ones(
     c10::IntArrayRef sizes,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(ones(sizes, host_options))
     Tensor result = empty(sizes, options);
 
     if (options.dtype() == c10::ScalarType::ComplexFloat) {
@@ -312,6 +346,7 @@ inline Tensor full(
     Scalar fill_value,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(full(sizes, fill_value, host_options))
     Tensor result = empty(sizes, options);
 
     PT_DISPATCH_ALL_TYPES(options.dtype(), "full", [&] {
@@ -336,25 +371,26 @@ inline Tensor arange(
     Scalar step = 1,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(arange(start, end, step, host_options))
     double start_d = start.toDouble();
     double end_d = end.toDouble();
     double step_d = step.toDouble();
 
     PT_CHECK_MSG(step_d != 0, "step cannot be zero");
-    PT_CHECK_MSG((step_d > 0 && start_d < end_d) || (step_d < 0 && start_d > end_d),
-        "invalid range for arange");
+    PT_CHECK_MSG(step_d > 0 ? start_d <= end_d : start_d >= end_d,
+        "arange: end is on the wrong side of start for the sign of step");
 
     int64_t size = static_cast<int64_t>(std::ceil((end_d - start_d) / step_d));
     Tensor result = empty({size}, options);
 
     PT_DISPATCH_ALL_TYPES(options.dtype(), "arange", [&] {
         scalar_t* data = result.mutable_data_ptr<scalar_t>();
-        scalar_t val = static_cast<scalar_t>(start_d);
-        scalar_t step_val = static_cast<scalar_t>(step_d);
-
-        for (int64_t i = 0; i < size; ++i) {
-            data[i] = val;
-            val += step_val;
+        if constexpr (std::is_floating_point<scalar_t>::value) {
+            // start + i * step: a running sum accumulates one rounding error per element
+            for (int64_t i = 0; i < size; ++i) data[i] = static_cast<scalar_t>(start_d + static_cast<double>(i) * step_d);
+        } else {
+            const scalar_t first = start.to<scalar_t>(), delta = step.to<scalar_t>();
+            for (int64_t i = 0; i < size; ++i) data[i] = static_cast<scalar_t>(first + static_cast<scalar_t>(i) * delta);
         }
     });
 
@@ -378,6 +414,7 @@ inline Tensor linspace(
     int64_t steps,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(linspace(start, end, steps, host_options))
     PT_CHECK_MSG(steps >= 0, "steps must be non-negative");
 
     Tensor result = empty({steps}, options);
@@ -420,6 +457,7 @@ inline Tensor logspace(
     double base = 10.0,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(logspace(start, end, steps, base, host_options))
     Tensor lin = linspace(start, end, steps, options);
 
     PT_DISPATCH_FLOATING_TYPES(options.dtype(), "logspace", [&] {
@@ -441,6 +479,7 @@ inline Tensor eye(
     int64_t m,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(eye(n, m, host_options))
     Tensor result = zeros({n, m}, options);
 
     PT_DISPATCH_ALL_TYPES(options.dtype(), "eye", [&] {
@@ -470,6 +509,7 @@ inline Tensor rand(
     c10::IntArrayRef sizes,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(rand(sizes, host_options))
     Tensor result = empty(sizes, options);
 
     PT_DISPATCH_FLOATING_TYPES(options.dtype(), "rand", [&] {
@@ -493,6 +533,7 @@ inline Tensor randn(
     c10::IntArrayRef sizes,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(randn(sizes, host_options))
     Tensor result = empty(sizes, options);
 
     PT_DISPATCH_FLOATING_TYPES(options.dtype(), "randn", [&] {
@@ -518,6 +559,7 @@ inline Tensor randint(
     c10::IntArrayRef sizes,
     const TensorOptions& options = TensorOptions().dtype(c10::ScalarType::Long)
 ) {
+    PT_HOST_FACTORY(randint(low, high, sizes, host_options))
     PT_CHECK_MSG(low < high, "low must be less than high");
 
     Tensor result = empty(sizes, options);
@@ -554,6 +596,7 @@ inline Tensor randperm(
     int64_t n,
     const TensorOptions& options = TensorOptions().dtype(c10::ScalarType::Long)
 ) {
+    PT_HOST_FACTORY(randperm(n, host_options))
     // A02: shuffle in int64 index space and store in the requested dtype. The shuffle used to
     // swap int64 values through the result buffer of ANY dtype (heap out-of-bounds write for
     // Int/Float), and n == 0 raised "invalid range" from arange (PyTorch returns an empty
@@ -652,6 +695,7 @@ inline Tensor scalar_tensor(
     Scalar value,
     const TensorOptions& options = TensorOptions()
 ) {
+    PT_HOST_FACTORY(scalar_tensor(value, host_options))
     Tensor result = empty({}, options);
 
     PT_DISPATCH_ALL_TYPES(options.dtype(), "scalar_tensor", [&] {

@@ -234,20 +234,13 @@ inline Scalar Tensor::item() const {
     PT_CHECK_MSG(numel() == 1, "item() requires tensor with single element");
 
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor cpu_copy = to_cpu(*this);
-        Scalar result;
-        PT_DISPATCH_ALL_TYPES(dtype(), "item", [&] {
-            result = Scalar(static_cast<double>(cpu_copy.data_ptr<scalar_t>()[0]));
-        });
-        return result;
-    }
+    if (is_cuda()) return to_cpu(*this).item();
 #endif
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         // Emulator: data is host RAM, can read directly
         Scalar result;
-        PT_DISPATCH_ALL_TYPES(dtype(), "item", [&] {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(dtype(), "item", [&] {
             result = Scalar(static_cast<double>(data_ptr<scalar_t>()[0]));
         });
         return result;
@@ -255,7 +248,7 @@ inline Scalar Tensor::item() const {
 #endif
 
     Scalar result;
-    PT_DISPATCH_ALL_TYPES(dtype(), "item", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(dtype(), "item", [&] {
         // A02: integral values go through the int64 Scalar — routing them through double
         // lost precision above 2^53 (item() of 2^53+1 returned 2^53).
         if constexpr (std::is_integral<scalar_t>::value) {
@@ -315,6 +308,12 @@ inline Tensor& Tensor::copy_(const Tensor& src) {
     PT_CHECK(defined() && src.defined());
     // Like PyTorch, the source is broadcast and converted to the destination.
     if (sizes() != src.sizes()) return copy_(src.expand(sizes()));
+#ifdef PT_USE_CUDA
+    if (is_cuda() || src.is_cuda()) {
+        at::cuda_copy_(*this, src);
+        return *this;
+    }
+#endif
     if (dtype() != src.dtype()) return copy_(src.to(dtype()));
 
     if (src.is_contiguous() && is_contiguous()) {
@@ -491,7 +490,7 @@ inline Tensor Tensor::neg() const {
     if (device().is_linq()) { return linq_dispatch::neg(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::neg(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::neg(*this); }
 #endif
     return native::neg(*this);
 }
@@ -503,7 +502,7 @@ inline Tensor Tensor::abs() const {
     if (device().is_linq()) { return linq_dispatch::abs(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::abs(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::abs(*this); }
 #endif
     return native::abs(*this);
 }
@@ -515,7 +514,7 @@ inline Tensor Tensor::sqrt() const {
     if (device().is_linq()) { return linq_dispatch::sqrt(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::sqrt(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::sqrt(*this); }
 #endif
     return native::sqrt(*this);
 }
@@ -527,7 +526,7 @@ inline Tensor Tensor::rsqrt() const {
     if (device().is_linq()) { return linq_dispatch::rsqrt(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::rsqrt(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::rsqrt(*this); }
 #endif
     return native::rsqrt(*this);
 }
@@ -539,7 +538,7 @@ inline Tensor Tensor::square() const {
     if (device().is_linq()) { return linq_dispatch::square(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::square(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::square(*this); }
 #endif
     return native::square(*this);
 }
@@ -551,7 +550,7 @@ inline Tensor Tensor::exp() const {
     if (device().is_linq()) { return linq_dispatch::exp(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::exp(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::exp(*this); }
 #endif
     return native::exp(*this);
 }
@@ -563,7 +562,7 @@ inline Tensor Tensor::log() const {
     if (device().is_linq()) { return linq_dispatch::log(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::log(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::log(*this); }
 #endif
     return native::log(*this);
 }
@@ -575,7 +574,7 @@ inline Tensor Tensor::log2() const {
     if (device().is_linq()) { return linq_dispatch::log2(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::log2(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::log2(*this); }
 #endif
     return native::log2(*this);
 }
@@ -587,7 +586,7 @@ inline Tensor Tensor::log10() const {
     if (device().is_linq()) { return linq_dispatch::log10(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::log10(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::log10(*this); }
 #endif
     return native::log10(*this);
 }
@@ -599,7 +598,7 @@ inline Tensor Tensor::sin() const {
     if (device().is_linq()) { return linq_dispatch::sin(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::sin(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::sin(*this); }
 #endif
     return native::sin(*this);
 }
@@ -611,7 +610,7 @@ inline Tensor Tensor::cos() const {
     if (device().is_linq()) { return linq_dispatch::cos(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::cos(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::cos(*this); }
 #endif
     return native::cos(*this);
 }
@@ -623,7 +622,7 @@ inline Tensor Tensor::tan() const {
     if (device().is_linq()) { return linq_dispatch::tan(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::tan(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::tan(*this); }
 #endif
     return native::tan(*this);
 }
@@ -635,7 +634,7 @@ inline Tensor Tensor::tanh() const {
     if (device().is_linq()) { return linq_dispatch::tanh(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::tanh(*this); }
+    if (cuda_ops::usable<true>(*this)) { return cuda_ops::tanh(*this); }
 #endif
     return native::tanh(*this);
 }
@@ -647,7 +646,7 @@ inline Tensor Tensor::sigmoid() const {
     if (is_nmcard()) { return nmc_ops::sigmoid(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::sigmoid(*this); }
+    if (cuda_ops::usable<true>(*this)) { return cuda_ops::sigmoid(*this); }
 #endif
     return native::sigmoid(*this);
 }
@@ -659,7 +658,7 @@ inline Tensor Tensor::relu() const {
     if (is_nmcard()) { return nmc_ops::relu(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::relu(*this); }
+    if (cuda_ops::usable<true>(*this)) { return cuda_ops::relu(*this); }
 #endif
     return native::relu(*this);
 }
@@ -671,7 +670,7 @@ inline Tensor Tensor::ceil() const {
     if (device().is_linq()) { return linq_dispatch::ceil(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::ceil(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::ceil(*this); }
 #endif
     return native::ceil(*this);
 }
@@ -683,7 +682,7 @@ inline Tensor Tensor::floor() const {
     if (device().is_linq()) { return linq_dispatch::floor(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::floor(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::floor(*this); }
 #endif
     return native::floor(*this);
 }
@@ -695,7 +694,7 @@ inline Tensor Tensor::round() const {
     if (device().is_linq()) { return linq_dispatch::round(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::round(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::round(*this); }
 #endif
     return native::round(*this);
 }
@@ -707,7 +706,7 @@ inline Tensor Tensor::sign() const {
     if (device().is_linq()) { return linq_dispatch::sign(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::sign(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::sign(*this); }
 #endif
     return native::sign(*this);
 }
@@ -719,7 +718,7 @@ inline Tensor Tensor::reciprocal() const {
     if (device().is_linq()) { return linq_dispatch::reciprocal(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::reciprocal(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::reciprocal(*this); }
 #endif
     return native::reciprocal(*this);
 }
@@ -731,7 +730,7 @@ inline Tensor Tensor::clamp(Scalar min_val, Scalar max_val) const {
     if (device().is_linq()) { return linq_dispatch::clamp(*this, min_val.to<float>(), max_val.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::clamp(*this, min_val.to<float>(), max_val.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::clamp(*this, min_val.to<float>(), max_val.to<float>()); }
 #endif
     return native::clamp(*this, min_val, max_val);
 }
@@ -744,19 +743,123 @@ inline Tensor Tensor::tril(int64_t diagonal) const { return native::tril(*this, 
 inline Tensor Tensor::diag(int64_t diagonal) const { return native::diag(*this, diagonal); }
 
 // In-place unary
-inline Tensor& Tensor::neg_() { return native::neg_(*this); }
-inline Tensor& Tensor::abs_() { return native::abs_(*this); }
-inline Tensor& Tensor::sqrt_() { return native::sqrt_(*this); }
-inline Tensor& Tensor::exp_() { return native::exp_(*this); }
-inline Tensor& Tensor::log_() { return native::log_(*this); }
-inline Tensor& Tensor::sin_() { return native::sin_(*this); }
-inline Tensor& Tensor::cos_() { return native::cos_(*this); }
-inline Tensor& Tensor::tanh_() { return native::tanh_(*this); }
-inline Tensor& Tensor::sigmoid_() { return native::sigmoid_(*this); }
-inline Tensor& Tensor::relu_() { return native::relu_(*this); }
-inline Tensor& Tensor::ceil_() { return native::ceil_(*this); }
-inline Tensor& Tensor::floor_() { return native::floor_(*this); }
-inline Tensor& Tensor::round_() { return native::round_(*this); }
+inline Tensor& Tensor::neg_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, neg());
+        return *this;
+    }
+#endif
+    return native::neg_(*this);
+}
+inline Tensor& Tensor::abs_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, abs());
+        return *this;
+    }
+#endif
+    return native::abs_(*this);
+}
+inline Tensor& Tensor::sqrt_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, sqrt());
+        return *this;
+    }
+#endif
+    return native::sqrt_(*this);
+}
+inline Tensor& Tensor::exp_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, exp());
+        return *this;
+    }
+#endif
+    return native::exp_(*this);
+}
+inline Tensor& Tensor::log_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, log());
+        return *this;
+    }
+#endif
+    return native::log_(*this);
+}
+inline Tensor& Tensor::sin_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, sin());
+        return *this;
+    }
+#endif
+    return native::sin_(*this);
+}
+inline Tensor& Tensor::cos_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, cos());
+        return *this;
+    }
+#endif
+    return native::cos_(*this);
+}
+inline Tensor& Tensor::tanh_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, tanh());
+        return *this;
+    }
+#endif
+    return native::tanh_(*this);
+}
+inline Tensor& Tensor::sigmoid_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, sigmoid());
+        return *this;
+    }
+#endif
+    return native::sigmoid_(*this);
+}
+inline Tensor& Tensor::relu_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, relu());
+        return *this;
+    }
+#endif
+    return native::relu_(*this);
+}
+inline Tensor& Tensor::ceil_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, ceil());
+        return *this;
+    }
+#endif
+    return native::ceil_(*this);
+}
+inline Tensor& Tensor::floor_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, floor());
+        return *this;
+    }
+#endif
+    return native::floor_(*this);
+}
+inline Tensor& Tensor::round_() {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, round());
+        return *this;
+    }
+#endif
+    return native::round_(*this);
+}
 inline Tensor& Tensor::zero_() {
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
@@ -804,34 +907,21 @@ inline Tensor& Tensor::fill_(Scalar value) {
 inline Tensor Tensor::add(const Tensor& other, Scalar alpha) const {
     Tensor result;
 #ifdef PT_USE_LINQ
-    if (device().is_linq()) { result = linq_dispatch::add(*this, other); }
+    if (device().is_linq()) { result = linq_dispatch::add(*this, alpha.toDouble() == 1.0 ? other : linq_dispatch::mul_scalar(other, alpha.to<float>())); }
     else
 #endif
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
+        const Tensor scaled = alpha.toDouble() == 1.0 ? other : nmc_ops::mul_scalar(other, alpha.to<float>());
         if (numel() != other.numel() && dim() == 2 && other.dim() == 1 && other.size(0) == size(1)) {
-            result = nmc_ops::add_broadcast(*this, other);
+            result = nmc_ops::add_broadcast(*this, scaled);
         } else {
-            result = nmc_ops::add(*this, other);
+            result = nmc_ops::add(*this, scaled);
         }
     } else
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        if (numel() == other.numel()) {
-            result = cuda_ops::add(*this, other);
-        } else if (dim() == 2 && other.dim() == 1 && other.size(0) == size(1)) {
-            result = cuda_ops::add_broadcast(*this, other);
-        } else {
-            // General broadcast: fall back to CPU. Required e.g. for
-            // [B, T, D] + [1, T, D] (positional-embedding addition in
-            // Transformer classifier). No native CUDA broadcast kernel
-            // yet — see TEST_PLAN §5.9.
-            Tensor a_cpu = at::to_cpu(*this);
-            Tensor b_cpu = other.is_cuda() ? at::to_cpu(other) : other;
-            Tensor r_cpu = native::add(a_cpu, b_cpu, alpha);
-            result = at::to_cuda(r_cpu, device().index());
-        }
+    if (cuda_ops::try_add(*this, other, alpha.toDouble(), result)) {
     } else
 #endif
     { result = native::add(*this, other, alpha); }
@@ -851,15 +941,15 @@ inline Tensor Tensor::add(const Tensor& other, Scalar alpha) const {
 inline Tensor Tensor::sub(const Tensor& other, Scalar alpha) const {
     Tensor result;
 #ifdef PT_USE_LINQ
-    if (device().is_linq()) { result = linq_dispatch::sub(*this, other); }
+    if (device().is_linq()) { result = linq_dispatch::sub(*this, alpha.toDouble() == 1.0 ? other : linq_dispatch::mul_scalar(other, alpha.to<float>())); }
     else
 #endif
 #ifdef PT_USE_NMCARD
-    if (is_nmcard()) { result = nmc_ops::sub(*this, other); }
+    if (is_nmcard()) { result = nmc_ops::sub(*this, alpha.toDouble() == 1.0 ? other : nmc_ops::mul_scalar(other, alpha.to<float>())); }
     else
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { result = cuda_ops::sub(*this, other); }
+    if (cuda_ops::try_add(*this, other, -alpha.toDouble(), result)) {}
     else
 #endif
     { result = native::sub(*this, other, alpha); }
@@ -887,7 +977,7 @@ inline Tensor Tensor::mul(const Tensor& other) const {
     else
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { result = cuda_ops::mul(*this, other); }
+    if (cuda_ops::usable<true>(*this, other)) { result = cuda_ops::mul(*this, other); }
     else
 #endif
     { result = native::mul(*this, other); }
@@ -908,7 +998,7 @@ inline Tensor Tensor::mul_broadcast(const Tensor& other) const {
     if (is_nmcard()) { return nmc_ops::mul_broadcast(*this, other); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::mul_broadcast(*this, other); }
+    if (cuda_ops::usable(*this, other)) { return cuda_ops::mul_broadcast(*this, other); }
 #endif
     return native::mul(*this, other);
 }
@@ -923,7 +1013,7 @@ inline Tensor Tensor::div(const Tensor& other) const {
     else
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { result = cuda_ops::div(*this, other); }
+    if (cuda_ops::usable<true>(*this, other)) { result = cuda_ops::div(*this, other); }
     else
 #endif
     { result = native::div(*this, other); }
@@ -944,7 +1034,7 @@ inline Tensor Tensor::pow(const Tensor& exponent) const {
     if (is_nmcard()) { return nmc_ops::pow(*this, exponent); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::pow(*this, exponent); }
+    if (cuda_ops::usable(*this, exponent)) { return cuda_ops::pow(*this, exponent); }
 #endif
     return native::pow(*this, exponent);
 }
@@ -956,7 +1046,7 @@ inline Tensor Tensor::pow(Scalar exponent) const {
     if (device().is_linq()) { return linq_dispatch::pow_scalar(*this, exponent.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::pow_scalar(*this, exponent.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::pow_scalar(*this, exponent.to<float>()); }
 #endif
     return native::pow(*this, exponent);
 }
@@ -981,7 +1071,7 @@ inline Tensor Tensor::add(Scalar other, Scalar alpha) const {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
+    if (cuda_ops::usable(*this)) {
         float val = other.to<float>() * alpha.to<float>();
         return cuda_ops::add_scalar(*this, val);
     }
@@ -1002,7 +1092,7 @@ inline Tensor Tensor::sub(Scalar other, Scalar alpha) const {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
+    if (cuda_ops::usable(*this)) {
         float val = -(other.to<float>() * alpha.to<float>());
         return cuda_ops::add_scalar(*this, val);
     }
@@ -1017,7 +1107,7 @@ inline Tensor Tensor::mul(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::mul_scalar(*this, other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::mul_scalar(*this, other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::mul_scalar(*this, other.to<float>()); }
 #endif
     return native::mul(*this, other);
 }
@@ -1029,7 +1119,7 @@ inline Tensor Tensor::div(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::mul_scalar(*this, 1.0f / other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::mul_scalar(*this, 1.0f / other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::mul_scalar(*this, 1.0f / other.to<float>()); }
 #endif
     return native::div(*this, other);
 }
@@ -1054,22 +1144,8 @@ inline Tensor& Tensor::add_(const Tensor& other, Scalar alpha) {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        // CUDA element-wise ops read data_ptr sequentially — must be contiguous
-        Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-        Tensor self_c = is_contiguous() ? *this : contiguous();
-        // CUDA: self += alpha * other
-        Tensor scaled = (alpha.toDouble() != 1.0)
-            ? cuda_ops::mul_scalar(other_c, static_cast<float>(alpha.toDouble()))
-            : other_c;
-        // Handle broadcasting for bias addition
-        if (numel() != scaled.numel() && dim() == 2 && scaled.dim() == 1 && scaled.size(0) == size(1)) {
-            Tensor result = cuda_ops::add_broadcast(self_c, scaled);
-            cuda_ops::copy_(*this, result);
-        } else {
-            Tensor result = cuda_ops::add(self_c, scaled);
-            cuda_ops::copy_(*this, result);
-        }
+    if (Tensor result; cuda_ops::try_add(*this, other, alpha.toDouble(), result)) {
+        at::cuda_copy_(*this, result);
         return *this;
     }
 #endif
@@ -1089,14 +1165,8 @@ inline Tensor& Tensor::sub_(const Tensor& other, Scalar alpha) {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-        Tensor self_c = is_contiguous() ? *this : contiguous();
-        Tensor scaled = (alpha.toDouble() != 1.0)
-            ? cuda_ops::mul_scalar(other_c, static_cast<float>(alpha.toDouble()))
-            : other_c;
-        Tensor result = cuda_ops::sub(self_c, scaled);
-        cuda_ops::copy_(*this, result);
+    if (Tensor result; cuda_ops::try_add(*this, other, -alpha.toDouble(), result)) {
+        at::cuda_copy_(*this, result);
         return *this;
     }
 #endif
@@ -1113,11 +1183,9 @@ inline Tensor& Tensor::mul_(const Tensor& other) {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-        Tensor self_c = is_contiguous() ? *this : contiguous();
-        Tensor result = cuda_ops::mul(self_c, other_c);
-        cuda_ops::copy_(*this, result);
+    if (cuda_ops::usable<true>(*this, other)) {
+        const Tensor result = cuda_ops::mul(*this, other);
+        at::cuda_copy_(*this, result);
         return *this;
     }
 #endif
@@ -1134,20 +1202,30 @@ inline Tensor& Tensor::div_(const Tensor& other) {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-        Tensor self_c = is_contiguous() ? *this : contiguous();
-        Tensor result = cuda_ops::div(self_c, other_c);
-        cuda_ops::copy_(*this, result);
+    if (cuda_ops::usable<true>(*this, other)) {
+        const Tensor result = cuda_ops::div(*this, other);
+        at::cuda_copy_(*this, result);
         return *this;
     }
 #endif
     return native::div_(*this, other);
 }
 inline Tensor& Tensor::add_(Scalar other, Scalar alpha) {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, add(other, alpha));
+        return *this;
+    }
+#endif
     return native::add_(*this, other, alpha);
 }
 inline Tensor& Tensor::sub_(Scalar other, Scalar alpha) {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, sub(other, alpha));
+        return *this;
+    }
+#endif
     return native::sub_(*this, other, alpha);
 }
 inline Tensor& Tensor::mul_(Scalar other) {
@@ -1159,15 +1237,21 @@ inline Tensor& Tensor::mul_(Scalar other) {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor result = cuda_ops::mul_scalar(*this, other.to<float>());
-        cuda_ops::copy_(*this, result);
+    if (cuda_ops::usable(*this)) {
+        const Tensor result = cuda_ops::mul_scalar(*this, other.to<float>());
+        at::cuda_copy_(*this, result);
         return *this;
     }
 #endif
     return native::mul_(*this, other);
 }
 inline Tensor& Tensor::div_(Scalar other) {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(*this)) {
+        at::cuda_copy_(*this, div(other));
+        return *this;
+    }
+#endif
     return native::div_(*this, other);
 }
 
@@ -1180,7 +1264,7 @@ inline Tensor Tensor::addcmul(const Tensor& tensor1, const Tensor& tensor2, Scal
     if (device().is_linq()) { return linq_dispatch::addcmul(*this, tensor1, tensor2, value.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::addcmul(*this, tensor1, tensor2, value.to<float>()); }
+    if (cuda_ops::usable(*this, tensor1, tensor2)) { return cuda_ops::addcmul(*this, tensor1, tensor2, value.to<float>()); }
 #endif
     return native::addcmul(*this, tensor1, tensor2, value);
 }
@@ -1193,9 +1277,9 @@ inline Tensor& Tensor::addcmul_(const Tensor& tensor1, const Tensor& tensor2, Sc
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor result = cuda_ops::addcmul(*this, tensor1, tensor2, value.to<float>());
-        cuda_ops::copy_(*this, result);
+    if (cuda_ops::usable(*this, tensor1, tensor2)) {
+        const Tensor result = cuda_ops::addcmul(*this, tensor1, tensor2, value.to<float>());
+        at::cuda_copy_(*this, result);
         return *this;
     }
 #endif
@@ -1209,7 +1293,7 @@ inline Tensor Tensor::addcdiv(const Tensor& tensor1, const Tensor& tensor2, Scal
     if (device().is_linq()) { return linq_dispatch::addcdiv(*this, tensor1, tensor2, value.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::addcdiv(*this, tensor1, tensor2, value.to<float>()); }
+    if (cuda_ops::usable(*this, tensor1, tensor2)) { return cuda_ops::addcdiv(*this, tensor1, tensor2, value.to<float>()); }
 #endif
     return native::addcdiv(*this, tensor1, tensor2, value);
 }
@@ -1222,9 +1306,9 @@ inline Tensor& Tensor::addcdiv_(const Tensor& tensor1, const Tensor& tensor2, Sc
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor result = cuda_ops::addcdiv(*this, tensor1, tensor2, value.to<float>());
-        cuda_ops::copy_(*this, result);
+    if (cuda_ops::usable(*this, tensor1, tensor2)) {
+        const Tensor result = cuda_ops::addcdiv(*this, tensor1, tensor2, value.to<float>());
+        at::cuda_copy_(*this, result);
         return *this;
     }
 #endif
@@ -1240,7 +1324,7 @@ inline Tensor maximum(const Tensor& a, const Tensor& b) {
     if (a.device().is_linq()) { return linq_dispatch::maximum(a, b); }
 #endif
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) { return cuda_ops::maximum(a, b); }
+    if (cuda_ops::usable(a, b)) { return cuda_ops::maximum(a, b); }
 #endif
     return native::maximum(a, b);
 }
@@ -1253,7 +1337,7 @@ inline Tensor minimum(const Tensor& a, const Tensor& b) {
     if (a.device().is_linq()) { return linq_dispatch::minimum(a, b); }
 #endif
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) { return cuda_ops::minimum(a, b); }
+    if (cuda_ops::usable(a, b)) { return cuda_ops::minimum(a, b); }
 #endif
     return native::minimum(a, b);
 }
@@ -1267,7 +1351,7 @@ inline Tensor Tensor::eq(const Tensor& other) const {
     if (device().is_linq()) { return linq_dispatch::eq(*this, other); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::eq(*this, other); }
+    if (cuda_ops::usable(*this, other)) { return cuda_ops::eq(*this, other); }
 #endif
     return native::eq(*this, other);
 }
@@ -1279,7 +1363,7 @@ inline Tensor Tensor::ne(const Tensor& other) const {
     if (device().is_linq()) { return linq_dispatch::ne(*this, other); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::ne(*this, other); }
+    if (cuda_ops::usable(*this, other)) { return cuda_ops::ne(*this, other); }
 #endif
     return native::ne(*this, other);
 }
@@ -1291,7 +1375,7 @@ inline Tensor Tensor::lt(const Tensor& other) const {
     if (device().is_linq()) { return linq_dispatch::lt(*this, other); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::lt(*this, other); }
+    if (cuda_ops::usable(*this, other)) { return cuda_ops::lt(*this, other); }
 #endif
     return native::lt(*this, other);
 }
@@ -1303,7 +1387,7 @@ inline Tensor Tensor::le(const Tensor& other) const {
     if (device().is_linq()) { return linq_dispatch::le(*this, other); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::le(*this, other); }
+    if (cuda_ops::usable(*this, other)) { return cuda_ops::le(*this, other); }
 #endif
     return native::le(*this, other);
 }
@@ -1315,7 +1399,7 @@ inline Tensor Tensor::gt(const Tensor& other) const {
     if (device().is_linq()) { return linq_dispatch::gt(*this, other); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::gt(*this, other); }
+    if (cuda_ops::usable(*this, other)) { return cuda_ops::gt(*this, other); }
 #endif
     return native::gt(*this, other);
 }
@@ -1327,7 +1411,7 @@ inline Tensor Tensor::ge(const Tensor& other) const {
     if (device().is_linq()) { return linq_dispatch::ge(*this, other); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::ge(*this, other); }
+    if (cuda_ops::usable(*this, other)) { return cuda_ops::ge(*this, other); }
 #endif
     return native::ge(*this, other);
 }
@@ -1341,7 +1425,7 @@ inline Tensor Tensor::eq(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::eq_scalar(*this, other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::eq_scalar(*this, other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::eq_scalar(*this, other.to<float>()); }
 #endif
     return native::eq(*this, other);
 }
@@ -1353,7 +1437,7 @@ inline Tensor Tensor::ne(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::ne_scalar(*this, other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::ne_scalar(*this, other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::ne_scalar(*this, other.to<float>()); }
 #endif
     return native::ne(*this, other);
 }
@@ -1365,7 +1449,7 @@ inline Tensor Tensor::lt(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::lt_scalar(*this, other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::lt_scalar(*this, other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::lt_scalar(*this, other.to<float>()); }
 #endif
     return native::lt(*this, other);
 }
@@ -1377,7 +1461,7 @@ inline Tensor Tensor::le(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::le_scalar(*this, other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::le_scalar(*this, other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::le_scalar(*this, other.to<float>()); }
 #endif
     return native::le(*this, other);
 }
@@ -1389,7 +1473,7 @@ inline Tensor Tensor::gt(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::gt_scalar(*this, other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::gt_scalar(*this, other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::gt_scalar(*this, other.to<float>()); }
 #endif
     return native::gt(*this, other);
 }
@@ -1401,7 +1485,7 @@ inline Tensor Tensor::ge(Scalar other) const {
     if (device().is_linq()) { return linq_dispatch::ge_scalar(*this, other.to<float>()); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::ge_scalar(*this, other.to<float>()); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::ge_scalar(*this, other.to<float>()); }
 #endif
     return native::ge(*this, other);
 }
@@ -1415,7 +1499,7 @@ inline Tensor Tensor::sum() const {
     if (device().is_linq()) { return linq_dispatch::sum(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::sum(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::sum(*this); }
 #endif
     return native::sum(*this);
 }
@@ -1424,7 +1508,7 @@ inline Tensor Tensor::sum(int64_t dim, bool keepdim) const {
     if (is_nmcard()) { return nmc_ops::sum_dim(*this, dim, keepdim); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::sum_dim(*this, dim, keepdim); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::sum_dim(*this, dim, keepdim); }
 #endif
     return native::sum(*this, dim, keepdim);
 }
@@ -1436,7 +1520,7 @@ inline Tensor Tensor::mean() const {
     if (device().is_linq()) { return linq_dispatch::mean(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::mean(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::mean(*this); }
 #endif
     return native::mean(*this);
 }
@@ -1450,7 +1534,7 @@ inline Tensor Tensor::mean(int64_t dim, bool keepdim) const {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
+    if (cuda_ops::usable(*this)) {
         Tensor s = cuda_ops::sum_dim(*this, dim, keepdim);
         int64_t actual_dim = dim < 0 ? dim + this->dim() : dim;
         float reduce_size = static_cast<float>(this->size(actual_dim));
@@ -1466,7 +1550,7 @@ inline Tensor Tensor::max() const {
     if (is_nmcard()) { return nmc_ops::max(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::max(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::max(*this); }
 #endif
     return native::max(*this);
 }
@@ -1478,7 +1562,7 @@ inline Tensor Tensor::min() const {
     if (is_nmcard()) { return nmc_ops::min(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::min(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::min(*this); }
 #endif
     return native::min(*this);
 }
@@ -1493,7 +1577,7 @@ inline Tensor Tensor::argmax() const {
     if (device().is_linq()) { return linq_dispatch::argmax(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::argmax(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::argmax(*this); }
 #endif
     return native::argmax(*this);
 }
@@ -1506,7 +1590,7 @@ inline Tensor Tensor::argmin() const {
     if (device().is_linq()) { return linq_dispatch::argmin(*this); }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) { return cuda_ops::argmin(*this); }
+    if (cuda_ops::usable(*this)) { return cuda_ops::argmin(*this); }
 #endif
     return native::argmin(*this);
 }
@@ -1538,7 +1622,7 @@ inline Tensor Tensor::matmul(const Tensor& other) const {
     if (is_cuda()) {
         if (dim() == 2 && other.dim() == 2) return mm(other);
         if (dim() == 2 && other.dim() == 1) return mv(other);
-        if (dim() >= 3 && other.dim() >= 3) return bmm(other);
+        if (dim() == 3 && other.dim() == 3 && size(0) == other.size(0)) return bmm(other);
     }
 #endif
     return native::matmul(*this, other);
@@ -1553,11 +1637,7 @@ inline Tensor Tensor::mm(const Tensor& other) const {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor self_contig = is_contiguous() ? *this : contiguous();
-        Tensor other_contig = other.is_contiguous() ? other : other.contiguous();
-        return cuda_ops::mm(self_contig, other_contig);
-    }
+    if (cuda_ops::usable_any_shape(*this, other)) { return cuda_ops::mm(*this, other); }
 #endif
     return native::mm(*this, other);
 }
@@ -1571,11 +1651,7 @@ inline Tensor Tensor::mv(const Tensor& vec) const {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor self_c = is_contiguous() ? *this : contiguous();
-        Tensor vec_c = vec.is_contiguous() ? vec : vec.contiguous();
-        return cuda_ops::mv(self_c, vec_c);
-    }
+    if (cuda_ops::usable_any_shape(*this, vec)) { return cuda_ops::mv(*this, vec); }
 #endif
     return native::mv(*this, vec);
 }
@@ -1586,11 +1662,7 @@ inline Tensor Tensor::bmm(const Tensor& other) const {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor self_c = is_contiguous() ? *this : contiguous();
-        Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-        return cuda_ops::bmm(self_c, other_c);
-    }
+    if (cuda_ops::usable_any_shape(*this, other)) { return cuda_ops::bmm(*this, other); }
 #endif
     return native::bmm(*this, other);
 }
@@ -1604,11 +1676,7 @@ inline Tensor Tensor::dot(const Tensor& other) const {
     }
 #endif
 #ifdef PT_USE_CUDA
-    if (is_cuda()) {
-        Tensor self_c = is_contiguous() ? *this : contiguous();
-        Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-        return cuda_ops::dot(self_c, other_c);
-    }
+    if (cuda_ops::usable_any_shape(*this, other)) { return cuda_ops::dot(*this, other); }
 #endif
     return native::dot(*this, other);
 }
@@ -1704,8 +1772,13 @@ inline Tensor Tensor::to(c10::ScalarType dtype) const {
     // below has the same host-pointer loop; see the A02 report for CUDA).
     const bool reduced_float = detail_to::is_reduced_float(dtype) ||
                                detail_to::is_reduced_float(this->dtype());
-    PT_CHECK_MSG(!(reduced_float && is_cuda()),
-        "to(): Half/BFloat16 conversion of a CUDA tensor is not implemented");
+#ifdef PT_USE_CUDA
+    if (is_cuda()) {
+        Tensor converted = at::to_cuda(at::to_cpu(*this).to(dtype), this->device().index());
+        if (requires_grad()) converted.set_requires_grad(true);
+        return converted;
+    }
+#endif
 
     Tensor result = empty(sizes(), TensorOptions().dtype(dtype).device(device()));
 
@@ -1824,8 +1897,8 @@ inline void Tensor::print(std::ostream& os) const {
     if (numel() <= 20) {
         // A02: print in logical order; a linear read of a view printed physical order and, for
         // a zero-stride expanded tensor, read past its storage.
-        const Tensor printable = is_contiguous() ? *this : contiguous();
-        PT_DISPATCH_ALL_TYPES(dtype(), "print", [&] {
+        const Tensor printable = (is_cuda() ? to_cpu(*this) : *this).contiguous();
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(dtype(), "print", [&] {
             const scalar_t* data = printable.data_ptr<scalar_t>();
             os << "[";
             for (int64_t i = 0; i < numel(); ++i) {
@@ -1871,38 +1944,25 @@ using at::tensor;
 // Functional versions of operations with device dispatch
 inline Tensor add(const Tensor& a, const Tensor& b, Scalar alpha = 1) {
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) {
-        // Check for broadcasting case: [outer, inner] + [inner]
-        if (a.numel() != b.numel() && a.dim() == 2 && b.dim() == 1 && b.size(0) == a.size(1)) {
-            return at::cuda_ops::add_broadcast(a, b);
-        }
-        // Same size - use element-wise add
-        return at::cuda_ops::add(a, b);
-    }
+    if (Tensor r; at::cuda_ops::try_add(a, b, alpha.toDouble(), r)) { return r; }
 #endif
     return at::native::add(a, b, alpha);
 }
 inline Tensor sub(const Tensor& a, const Tensor& b, Scalar alpha = 1) {
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) {
-        return at::cuda_ops::sub(a, b);
-    }
+    if (Tensor r; at::cuda_ops::try_add(a, b, -alpha.toDouble(), r)) { return r; }
 #endif
     return at::native::sub(a, b, alpha);
 }
 inline Tensor mul(const Tensor& a, const Tensor& b) {
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) {
-        return at::cuda_ops::mul(a, b);
-    }
+    if (at::cuda_ops::usable<true>(a, b)) { return at::cuda_ops::mul(a, b); }
 #endif
     return at::native::mul(a, b);
 }
 inline Tensor div(const Tensor& a, const Tensor& b) {
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) {
-        return at::cuda_ops::div(a, b);
-    }
+    if (at::cuda_ops::usable<true>(a, b)) { return at::cuda_ops::div(a, b); }
 #endif
     return at::native::div(a, b);
 }
@@ -1910,27 +1970,21 @@ inline Tensor div(const Tensor& a, const Tensor& b) {
 // Activation functions with device dispatch
 inline Tensor relu(const Tensor& input) {
 #ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::relu(input);
-    }
+    if (at::cuda_ops::usable<true>(input)) { return at::cuda_ops::relu(input); }
 #endif
     return at::native::relu(input);
 }
 
 inline Tensor sigmoid(const Tensor& input) {
 #ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::sigmoid(input);
-    }
+    if (at::cuda_ops::usable<true>(input)) { return at::cuda_ops::sigmoid(input); }
 #endif
     return at::native::sigmoid(input);
 }
 
 inline Tensor tanh(const Tensor& input) {
 #ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::tanh(input);
-    }
+    if (at::cuda_ops::usable<true>(input)) { return at::cuda_ops::tanh(input); }
 #endif
     return at::native::tanh(input);
 }
@@ -1940,9 +1994,7 @@ inline Tensor silu(const Tensor& input) {
     if (input.device().is_linq()) { return at::linq_dispatch::silu(input); }
 #endif
 #ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::silu(input);
-    }
+    if (at::cuda_ops::usable<true>(input)) { return at::cuda_ops::silu(input); }
 #endif
     // CPU SiLU: x * sigmoid(x)
     return at::native::mul(input, at::native::sigmoid(input));
@@ -1953,13 +2005,12 @@ inline Tensor gelu(const Tensor& input) {
     if (input.device().is_linq()) { return at::linq_dispatch::gelu(input); }
 #endif
 #ifdef PT_USE_CUDA
-    if (input.is_cuda()) {
-        return at::cuda_ops::gelu(input);
-    }
+    if (at::cuda_ops::usable<true>(input)) { return at::cuda_ops::gelu(input); }
 #endif
     // A02 fix: the CPU path returned x * sigmoid(x) — that is SiLU, not GELU
     // (gelu(1) came out 0.731 instead of 0.8413, ~13% error). Exact GELU, PyTorch's default
     // (approximate='none'): 0.5 * x * (1 + erf(x / sqrt(2))).
+    PT_HOST_FALLBACK(gelu, input);
     Tensor x = input.is_contiguous() ? input : input.contiguous();
     Tensor out = at::empty_like(x);
     PT_DISPATCH_FLOATING_TYPES(x.dtype(), "gelu", [&] {
@@ -1979,14 +2030,7 @@ inline Tensor matmul(const Tensor& a, const Tensor& b) {
     if (a.device().is_linq()) { return at::linq_dispatch::mm(a, b); }
 #endif
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) {
-        // matmul dispatches to mm for 2D tensors
-        if (a.dim() == 2 && b.dim() == 2) {
-            return at::cuda_ops::mm(a, b);
-        } else if (a.dim() == 3 && b.dim() == 3) {
-            return at::cuda_ops::bmm(a, b);
-        }
-    }
+    if (a.is_cuda()) { return a.matmul(b); }
 #endif
     return at::native::matmul(a, b);
 }
@@ -1995,17 +2039,13 @@ inline Tensor mm(const Tensor& a, const Tensor& b) {
     if (a.device().is_linq()) { return at::linq_dispatch::mm(a, b); }
 #endif
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) {
-        return at::cuda_ops::mm(a, b);
-    }
+    if (at::cuda_ops::usable_any_shape(a, b)) { return at::cuda_ops::mm(a, b); }
 #endif
     return at::native::mm(a, b);
 }
 inline Tensor bmm(const Tensor& a, const Tensor& b) {
 #ifdef PT_USE_CUDA
-    if (a.is_cuda()) {
-        return at::cuda_ops::bmm(a, b);
-    }
+    if (at::cuda_ops::usable_any_shape(a, b)) { return at::cuda_ops::bmm(a, b); }
 #endif
     return at::native::bmm(a, b);
 }
@@ -2013,25 +2053,25 @@ inline Tensor bmm(const Tensor& a, const Tensor& b) {
 // Reduction functions with device dispatch
 inline Tensor sum(const Tensor& t) {
 #ifdef PT_USE_CUDA
-    if (t.is_cuda()) { return at::cuda_ops::sum(t); }
+    if (at::cuda_ops::usable(t)) { return at::cuda_ops::sum(t); }
 #endif
     return at::native::sum(t);
 }
 inline Tensor mean(const Tensor& t) {
 #ifdef PT_USE_CUDA
-    if (t.is_cuda()) { return at::cuda_ops::mean(t); }
+    if (at::cuda_ops::usable(t)) { return at::cuda_ops::mean(t); }
 #endif
     return at::native::mean(t);
 }
 inline Tensor max(const Tensor& t) {
 #ifdef PT_USE_CUDA
-    if (t.is_cuda()) { return at::cuda_ops::max(t); }
+    if (at::cuda_ops::usable(t)) { return at::cuda_ops::max(t); }
 #endif
     return at::native::max(t);
 }
 inline Tensor min(const Tensor& t) {
 #ifdef PT_USE_CUDA
-    if (t.is_cuda()) { return at::cuda_ops::min(t); }
+    if (at::cuda_ops::usable(t)) { return at::cuda_ops::min(t); }
 #endif
     return at::native::min(t);
 }

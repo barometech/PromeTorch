@@ -48,9 +48,11 @@
 
 // Recurrent modules
 #include "modules/rnn.h"
+#include "modules/upsampling.h"
 
 // Utilities
 #include "utils/rnn.h"
+#include "utils/clip_grad.h"
 
 // Loss functions
 #include "modules/loss.h"
@@ -134,9 +136,25 @@ inline void unfreeze(Module& module) {
 // Gradient clipping utilities
 // ============================================================================
 
+inline double clip_grad_norm_(Module& module, double max_norm, double norm_type = 2.0) {
+    return utils::clip_grad_norm_(module.parameters(), max_norm, norm_type);
+}
+
+inline void clip_grad_value_(Module& module, double clip_value) {
+    utils::clip_grad_value_(module.parameters(), clip_value);
+}
+
 // Fast L2-only clip_grad_norm: single/two-pass over raw float*, no intermediates
 // Returns the total L2 gradient norm BEFORE clipping
 inline float fast_clip_grad_norm_(std::vector<Parameter*>& params, float max_norm) {
+    // The loops below read dense float32 host memory; every other gradient
+    // (Float64, strided, CUDA) takes the general path.
+    for (auto* p : params) {
+        const Tensor& g = p->grad();
+        if (g.defined() && (!g.is_cpu() || g.dtype() != c10::ScalarType::Float || !g.is_contiguous())) {
+            return static_cast<float>(utils::clip_grad_norm_(params, max_norm, 2.0));
+        }
+    }
     float total_sq = 0.0f;
     for (auto* p : params) {
         if (!p->grad().defined()) continue;
@@ -171,117 +189,6 @@ inline float fast_clip_grad_norm_(std::vector<Parameter*>& params, float max_nor
 inline float fast_clip_grad_norm_(Module& module, float max_norm) {
     auto params = module.parameters();
     return fast_clip_grad_norm_(params, max_norm);
-}
-
-inline double clip_grad_norm_(Module& module, double max_norm, double norm_type = 2.0) {
-    std::vector<Parameter*> params = module.parameters();
-    if (params.empty()) return 0.0;
-
-    double total_norm = 0.0;
-
-    if (norm_type == std::numeric_limits<double>::infinity()) {
-        // Max norm
-        for (auto* param : params) {
-            if (param->grad().defined()) {
-                // Move grad to CPU for computing norm
-                Tensor grad_cpu = param->grad();
-#ifdef PT_USE_CUDA
-                if (grad_cpu.is_cuda()) {
-                    grad_cpu = at::to_cpu(grad_cpu);
-                }
-#endif
-                const float* grad_data = grad_cpu.data_ptr<float>();
-                int64_t numel = grad_cpu.numel();
-                for (int64_t i = 0; i < numel; ++i) {
-                    total_norm = std::max(total_norm, static_cast<double>(std::abs(grad_data[i])));
-                }
-            }
-        }
-    } else if (norm_type == 2.0) {
-        // L2 norm fast path: x*x instead of pow(abs(x), 2.0)
-#ifdef PT_USE_CUDA
-        // Device-side accumulation for CUDA grads: only a 4-byte scalar crosses
-        // PCIe instead of every gradient tensor (~params-size per step).
-        Tensor sumsq_dev;
-        bool have_dev = false;
-#endif
-        for (auto* param : params) {
-            if (param->grad().defined()) {
-#ifdef PT_USE_CUDA
-                if (param->grad().is_cuda()) {
-                    if (!have_dev) {
-                        sumsq_dev = at::empty_cuda({1});
-                        at::cuda::launch_fill(sumsq_dev.mutable_data_ptr<float>(), 0.0f, 1, nullptr);
-                        have_dev = true;
-                    }
-                    at::cuda::launch_sumsq_accumulate(
-                        param->grad().data_ptr<float>(),
-                        sumsq_dev.mutable_data_ptr<float>(),
-                        param->grad().numel(), nullptr);
-                    continue;
-                }
-#endif
-                Tensor grad_cpu = param->grad();
-                const float* grad_data = grad_cpu.data_ptr<float>();
-                int64_t numel = grad_cpu.numel();
-                for (int64_t i = 0; i < numel; ++i) {
-                    float g = grad_data[i];
-                    total_norm += static_cast<double>(g * g);
-                }
-            }
-        }
-#ifdef PT_USE_CUDA
-        if (have_dev) {
-            total_norm += static_cast<double>(at::to_cpu(sumsq_dev).data_ptr<float>()[0]);
-        }
-#endif
-        total_norm = std::sqrt(total_norm);
-    } else {
-        // General Lp norm
-        for (auto* param : params) {
-            if (param->grad().defined()) {
-                // Move grad to CPU for computing norm
-                Tensor grad_cpu = param->grad();
-#ifdef PT_USE_CUDA
-                if (grad_cpu.is_cuda()) {
-                    grad_cpu = at::to_cpu(grad_cpu);
-                }
-#endif
-                const float* grad_data = grad_cpu.data_ptr<float>();
-                int64_t numel = grad_cpu.numel();
-                for (int64_t i = 0; i < numel; ++i) {
-                    total_norm += std::pow(std::abs(grad_data[i]), norm_type);
-                }
-            }
-        }
-        total_norm = std::pow(total_norm, 1.0 / norm_type);
-    }
-
-    double clip_coef = max_norm / (total_norm + 1e-6);
-    if (clip_coef < 1.0) {
-        for (auto* param : params) {
-            if (param->grad().defined()) {
-                // mul_ with Scalar has CUDA dispatch
-                param->grad().mul_(at::Scalar(clip_coef));
-            }
-        }
-    }
-
-    return total_norm;
-}
-
-inline void clip_grad_value_(Module& module, double clip_value) {
-    for (auto* param : module.parameters()) {
-        if (param->grad().defined()) {
-            float* grad_data = param->grad().mutable_data_ptr<float>();
-            int64_t numel = param->grad().numel();
-            float clip_val = static_cast<float>(clip_value);
-
-            for (int64_t i = 0; i < numel; ++i) {
-                grad_data[i] = std::max(-clip_val, std::min(clip_val, grad_data[i]));
-            }
-        }
-    }
 }
 
 // ============================================================================

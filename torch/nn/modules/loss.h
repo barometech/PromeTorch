@@ -607,7 +607,7 @@ public:
         // Native CUDA kernel only for the configuration it implements (hard labels,
         // no weights / smoothing, mean over ALL rows): any ignored or out-of-range
         // target, other reductions, weights or smoothing go to the exact host path.
-        if (input.is_cuda() && plain) {
+        if (at::cuda_ops::usable(input) && plain) {
             Tensor tf = detail::to_index_float(target);            // kernel reads float targets
             Tensor th = detail::host_const(tf);
             bool all_valid = true;

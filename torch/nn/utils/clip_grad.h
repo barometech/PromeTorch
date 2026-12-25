@@ -2,11 +2,9 @@
 
 #include "torch/nn/parameter.h"
 #include "aten/src/ATen/ATen.h"
-#include <vector>
-#include <memory>
 #include <cmath>
-#include <limits>
-#include <algorithm>
+#include <memory>
+#include <vector>
 
 namespace torch {
 namespace nn {
@@ -14,192 +12,90 @@ namespace utils {
 
 using at::Tensor;
 
-// ============================================================================
-// clip_grad_norm_  (Parameter-vector overloads, mirroring PyTorch API)
-// ============================================================================
-// Computes the total L^p norm over all gradients and, if it exceeds max_norm,
-// multiplies each gradient in-place by max_norm / (total_norm + eps).
-// Returns the pre-clip total norm (as PyTorch does).
-//
-// `norm_type`:
-//   - 2.0  (default)           : L2 norm, fast single-pass
-//   - +inf                     : max absolute value
-//   - any other p > 0          : general Lp
+namespace detail {
+inline std::vector<Parameter*> raw_parameters(const std::vector<std::shared_ptr<Parameter>>& params) {
+    std::vector<Parameter*> raw;
+    raw.reserve(params.size());
+    for (const auto& p : params) raw.push_back(p.get());
+    return raw;
+}
+}  // namespace detail
 
-inline float clip_grad_norm_(
-    const std::vector<std::shared_ptr<Parameter>>& params,
-    float max_norm,
-    float norm_type = 2.0f
-) {
-    if (params.empty()) return 0.0f;
-
-    const float eps = 1e-6f;
-    double total_norm = 0.0;
-
-    if (std::isinf(norm_type)) {
-        for (const auto& p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            const float* gd = g.data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                total_norm = std::max(total_norm, static_cast<double>(std::abs(gd[i])));
+// Norm of all gradients taken as one vector; the gradients are scaled in place by
+// max_norm / (norm + 1e-6) when that is below 1 (torch.nn.utils.clip_grad_norm_).
+// A NaN/Inf norm reaches the gradients instead of being silently dropped.
+inline double clip_grad_norm_(const std::vector<Parameter*>& params, double max_norm, double norm_type = 2.0) {
+    const bool inf_norm = std::isinf(norm_type);
+    double total = 0.0;
+#ifdef PT_USE_CUDA
+    // Device-side accumulation for CUDA grads: only a 4-byte scalar crosses
+    // PCIe instead of every gradient tensor (~params-size per step).
+    Tensor sumsq_dev;
+#endif
+    for (auto* param : params) {
+        if (!param || !param->defined()) continue;
+        Tensor grad = param->grad();
+        if (!grad.defined()) continue;
+#ifdef PT_USE_CUDA
+        if (norm_type == 2.0 && at::cuda_ops::usable(grad) &&
+            (!sumsq_dev.defined() || sumsq_dev.device() == grad.device())) {
+            grad = grad.contiguous();
+            const c10::cuda::CUDAGuard guard(grad.device().index());
+            if (!sumsq_dev.defined()) {
+                sumsq_dev = at::empty_cuda_like({1}, grad);
+                at::cuda::launch_fill(sumsq_dev.mutable_data_ptr<float>(), 0.0f, 1, nullptr);
             }
+            at::cuda::launch_sumsq_accumulate(
+                grad.data_ptr<float>(), sumsq_dev.mutable_data_ptr<float>(), grad.numel(), nullptr);
+            continue;
         }
-    } else if (norm_type == 2.0f) {
-        double total_sq = 0.0;
-        for (const auto& p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            const float* gd = g.data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                total_sq += static_cast<double>(gd[i]) * static_cast<double>(gd[i]);
+        if (grad.is_cuda()) grad = at::to_cpu(grad);
+#endif
+        grad = grad.contiguous();
+        const int64_t numel = grad.numel();
+        PT_DISPATCH_FLOATING_TYPES(grad.dtype(), "clip_grad_norm_", [&] {
+            const scalar_t* g = grad.data_ptr<scalar_t>();
+            for (int64_t i = 0; i < numel; ++i) {
+                const double a = std::abs(static_cast<double>(g[i]));
+                if (inf_norm) {
+                    if (a > total || std::isnan(a)) total = a;   // a > NaN is false: NaN stays
+                } else {
+                    total += norm_type == 2.0 ? a * a : std::pow(a, norm_type);
+                }
             }
-        }
-        total_norm = std::sqrt(total_sq);
-    } else {
-        double acc = 0.0;
-        for (const auto& p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            const float* gd = g.data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                acc += std::pow(std::abs(static_cast<double>(gd[i])),
-                                static_cast<double>(norm_type));
-            }
-        }
-        total_norm = std::pow(acc, 1.0 / static_cast<double>(norm_type));
+        });
     }
+#ifdef PT_USE_CUDA
+    if (sumsq_dev.defined()) total += static_cast<double>(at::to_cpu(sumsq_dev).data_ptr<float>()[0]);
+#endif
+    if (!inf_norm) total = norm_type == 2.0 ? std::sqrt(total) : std::pow(total, 1.0 / norm_type);
 
-    double clip_coef = static_cast<double>(max_norm) / (total_norm + eps);
-    if (clip_coef < 1.0) {
-        float scale = static_cast<float>(clip_coef);
-        for (const auto& p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            float* gd = g.mutable_data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                gd[i] *= scale;
-            }
+    const double clip_coef = max_norm / (total + 1e-6);
+    if (!(clip_coef >= 1.0)) {
+        for (auto* param : params) {
+            if (param && param->defined() && param->grad().defined()) param->grad().mul_(at::Scalar(clip_coef));
         }
     }
-
-    return static_cast<float>(total_norm);
+    return total;
 }
 
-// Raw pointer overload (Parameter*). Useful when params came from
-// Module::parameters() which returns std::vector<Parameter*>.
-inline float clip_grad_norm_(
-    const std::vector<Parameter*>& params,
-    float max_norm,
-    float norm_type = 2.0f
-) {
-    if (params.empty()) return 0.0f;
-
-    const float eps = 1e-6f;
-    double total_norm = 0.0;
-
-    if (std::isinf(norm_type)) {
-        for (auto* p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            const float* gd = g.data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                total_norm = std::max(total_norm, static_cast<double>(std::abs(gd[i])));
-            }
-        }
-    } else if (norm_type == 2.0f) {
-        double total_sq = 0.0;
-        for (auto* p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            const float* gd = g.data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                total_sq += static_cast<double>(gd[i]) * static_cast<double>(gd[i]);
-            }
-        }
-        total_norm = std::sqrt(total_sq);
-    } else {
-        double acc = 0.0;
-        for (auto* p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            const float* gd = g.data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                acc += std::pow(std::abs(static_cast<double>(gd[i])),
-                                static_cast<double>(norm_type));
-            }
-        }
-        total_norm = std::pow(acc, 1.0 / static_cast<double>(norm_type));
-    }
-
-    double clip_coef = static_cast<double>(max_norm) / (total_norm + eps);
-    if (clip_coef < 1.0) {
-        float scale = static_cast<float>(clip_coef);
-        for (auto* p : params) {
-            if (!p || !p->defined()) continue;
-            Tensor g = p->grad();
-            if (!g.defined()) continue;
-            float* gd = g.mutable_data_ptr<float>();
-            int64_t n = g.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                gd[i] *= scale;
-            }
-        }
-    }
-
-    return static_cast<float>(total_norm);
+inline double clip_grad_norm_(const std::vector<std::shared_ptr<Parameter>>& params, double max_norm,
+                              double norm_type = 2.0) {
+    return clip_grad_norm_(detail::raw_parameters(params), max_norm, norm_type);
 }
 
-// ============================================================================
-// clip_grad_value_  — element-wise clamp of each gradient to [-clip_value, clip_value]
-// ============================================================================
-
-inline void clip_grad_value_(
-    const std::vector<std::shared_ptr<Parameter>>& params,
-    float clip_value
-) {
-    float cv = std::abs(clip_value);
-    for (const auto& p : params) {
-        if (!p || !p->defined()) continue;
-        Tensor g = p->grad();
-        if (!g.defined()) continue;
-        float* gd = g.mutable_data_ptr<float>();
-        int64_t n = g.numel();
-        for (int64_t i = 0; i < n; ++i) {
-            gd[i] = std::max(-cv, std::min(cv, gd[i]));
-        }
+// Element-wise clamp of each gradient to [-clip_value, clip_value].
+inline void clip_grad_value_(const std::vector<Parameter*>& params, double clip_value) {
+    const double bound = std::abs(clip_value);
+    for (auto* param : params) {
+        if (!param || !param->defined()) continue;
+        Tensor grad = param->grad();
+        if (grad.defined()) grad.copy_(grad.clamp(at::Scalar(-bound), at::Scalar(bound)));
     }
 }
 
-inline void clip_grad_value_(
-    const std::vector<Parameter*>& params,
-    float clip_value
-) {
-    float cv = std::abs(clip_value);
-    for (auto* p : params) {
-        if (!p || !p->defined()) continue;
-        Tensor g = p->grad();
-        if (!g.defined()) continue;
-        float* gd = g.mutable_data_ptr<float>();
-        int64_t n = g.numel();
-        for (int64_t i = 0; i < n; ++i) {
-            gd[i] = std::max(-cv, std::min(cv, gd[i]));
-        }
-    }
+inline void clip_grad_value_(const std::vector<std::shared_ptr<Parameter>>& params, double clip_value) {
+    clip_grad_value_(detail::raw_parameters(params), clip_value);
 }
 
 } // namespace utils

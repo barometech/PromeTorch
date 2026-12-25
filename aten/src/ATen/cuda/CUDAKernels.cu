@@ -130,6 +130,15 @@ __global__ void silu_kernel(const T* input, T* output, int64_t n) {
     }
 }
 
+// GELU(x) = x * Phi(x); erfcf keeps the relative precision of the negative tail.
+template<typename T>
+__global__ void gelu_exact_kernel(const T* input, T* output, int64_t n) {
+    for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += (int64_t)blockDim.x * gridDim.x) {
+        const T x = input[idx];
+        output[idx] = 0.5f * x * erfcf(-x * 0.7071067811865476f);
+    }
+}
+
 template<typename T>
 __global__ void gelu_kernel(const T* input, T* output, int64_t n) {
     for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += (int64_t)blockDim.x * gridDim.x) {
@@ -181,10 +190,18 @@ __global__ void floor_kernel(const T* input, T* output, int64_t n) {
     }
 }
 
+__global__ void float_to_bool_kernel(const float* input, bool* output, int64_t n) {
+    int64_t idx = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+    while (idx < n) {
+        output[idx] = input[idx] != 0.0f;
+        idx += gridDim.x * static_cast<int64_t>(blockDim.x);
+    }
+}
+
 template<typename T>
 __global__ void round_kernel(const T* input, T* output, int64_t n) {
     for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += (int64_t)blockDim.x * gridDim.x) {
-        output[idx] = roundf(input[idx]);
+        output[idx] = rintf(input[idx]);  // ties to even, as on the CPU and in PyTorch
     }
 }
 
@@ -625,6 +642,11 @@ void launch_silu(const float* input, float* output, int64_t n, cudaStream_t stre
     silu_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(input, output, n);
 }
 
+void launch_gelu_exact(const float* input, float* output, int64_t n, cudaStream_t stream) {
+    int blocks = get_num_blocks(n);
+    gelu_exact_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(input, output, n);
+}
+
 void launch_gelu(const float* input, float* output, int64_t n, cudaStream_t stream) {
     int blocks = get_num_blocks(n);
     gelu_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(input, output, n);
@@ -703,6 +725,11 @@ void launch_ge(const float* a, const float* b, float* out, int64_t n, cudaStream
 }
 
 // Scalar comparison operations
+void launch_float_to_bool(const float* input, bool* output, int64_t n, cudaStream_t stream) {
+    int blocks = get_num_blocks(n);
+    float_to_bool_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(input, output, n);
+}
+
 void launch_eq_scalar(const float* a, float val, float* out, int64_t n, cudaStream_t stream) {
     int blocks = get_num_blocks(n);
     eq_scalar_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(a, val, out, n);

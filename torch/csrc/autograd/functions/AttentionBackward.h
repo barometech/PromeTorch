@@ -74,7 +74,7 @@ struct SdpaBackward : public Node {
                 for (int64_t i = 0; i < nd - 3; ++i) Bp *= grad_out.size(i);
                 dO = grad_out.reshape({Bp, N_loc, H_loc, D_loc});
             }
-            dO = dO.contiguous();
+            dO = at::detail::host_dense(dO);
         }
 
         const int64_t B   = Q_.size(0);
@@ -174,7 +174,8 @@ struct SdpaBackward : public Node {
         Tensor dV_out = from_canonical(dV);
 
         release_saved_tensors();
-        return {dQ_out, dK_out, dV_out};
+        return {at::detail::on_device_of(dQ_out, grad_out), at::detail::on_device_of(dK_out, grad_out),
+                at::detail::on_device_of(dV_out, grad_out)};
     }
 
     std::string name() const override { return "SdpaBackward"; }

@@ -14,6 +14,7 @@
 // the Python bindings disambiguate.
 // ============================================================================
 
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "aten/src/ATen/native/cpu/MathOps.h"
@@ -136,6 +137,7 @@ inline std::vector<int64_t> compute_output_shape(const Tensor& self,
 inline Tensor pad_constant(const Tensor& self,
                            c10::IntArrayRef pad,
                            Scalar value = Scalar(0)) {
+    PT_HOST_FALLBACK(pad_constant, self, pad, value);
     auto out_shape = detail_pad::compute_output_shape(self, pad);
     Tensor self_c = self.is_contiguous() ? self : self.contiguous();
     Tensor out = at::full(out_shape,
@@ -178,6 +180,7 @@ inline Tensor pad(const Tensor& self,
                   c10::IntArrayRef pad,
                   const std::string& mode = "constant",
                   Scalar value = Scalar(0)) {
+    PT_HOST_FALLBACK(native::pad, self, pad, mode, value);
     if (mode == "constant") return pad_constant(self, pad, value);
     // reflect / replicate: fall through to explicit helpers below.
     PT_CHECK_MSG(mode == "reflect" || mode == "replicate",
@@ -248,6 +251,7 @@ inline Tensor unfold_window(const Tensor& self,
                             int64_t dim,
                             int64_t size,
                             int64_t step) {
+    PT_HOST_FALLBACK(unfold_window, self, dim, size, step);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -296,6 +300,7 @@ inline Tensor fold_window(const Tensor& windows,
                           int64_t dim,
                           int64_t src_len,
                           int64_t step) {
+    PT_HOST_FALLBACK(fold_window, windows, dim, src_len, step);
     int64_t ndim = windows.dim();
     PT_CHECK_MSG(ndim >= 2, "fold_window: need >=2 dim tensor");
     if (dim < 0) dim += ndim - 1;  // output has 1 fewer dims
@@ -370,6 +375,7 @@ inline std::vector<Tensor> meshgrid_ij(const std::vector<Tensor>& ts) {
 }
 
 inline Tensor cartesian_prod(const std::vector<Tensor>& ts) {
+    PT_HOST_FALLBACK(cartesian_prod, ts);
     PT_CHECK_MSG(!ts.empty(), "cartesian_prod: empty list");
     // Each input must be 1D.
     int64_t total = 1;
@@ -442,6 +448,7 @@ inline Tensor index_add(const Tensor& self,
                         int64_t dim,
                         const Tensor& index,
                         const Tensor& src) {
+    PT_HOST_FALLBACK(index_add, self, dim, index, src);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -496,6 +503,7 @@ inline Tensor index_copy(const Tensor& self,
                          int64_t dim,
                          const Tensor& index,
                          const Tensor& src) {
+    PT_HOST_FALLBACK(index_copy, self, dim, index, src);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -549,6 +557,7 @@ inline Tensor index_copy(const Tensor& self,
 inline Tensor masked_scatter(const Tensor& self,
                              const Tensor& mask,
                              const Tensor& source) {
+    PT_HOST_FALLBACK(masked_scatter, self, mask, source);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
                  "masked_scatter: mask must be Bool");
     PT_CHECK_MSG(mask.sizes() == self.sizes(),
@@ -601,6 +610,7 @@ inline std::tuple<Tensor, Tensor> topk_along_dim(const Tensor& self,
 
 // Tensor-returning flavors of all()/any() (bool scalar -> {1} Tensor)
 inline Tensor all_reduce(const Tensor& self) {
+    PT_HOST_FALLBACK(all_reduce, self);
     Tensor out = empty({1},
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
     out.mutable_data_ptr<bool>()[0] = at::native::all(self);
@@ -608,6 +618,7 @@ inline Tensor all_reduce(const Tensor& self) {
 }
 
 inline Tensor any_reduce(const Tensor& self) {
+    PT_HOST_FALLBACK(any_reduce, self);
     Tensor out = empty({1},
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
     out.mutable_data_ptr<bool>()[0] = at::native::any(self);
@@ -630,6 +641,7 @@ inline Tensor outer_product(const Tensor& a, const Tensor& b) {
 
 // Kronecker product, only 2D inputs (most common case)
 inline Tensor kron(const Tensor& a, const Tensor& b) {
+    PT_HOST_FALLBACK(kron, a, b);
     PT_CHECK_MSG(a.dim() == 2 && b.dim() == 2,
                  "kron: only 2D supported in OpsExpansion (expand later)");
     int64_t ar = a.size(0), ac = a.size(1);
@@ -712,6 +724,7 @@ inline Tensor logical_xor(const Tensor& a, const Tensor& b) {
         [](bool x, bool y) { return x != y; });
 }
 inline Tensor logical_not(const Tensor& a) {
+    PT_HOST_FALLBACK(logical_not, a);
     Tensor ac = a.is_contiguous() ? a : a.contiguous();
     Tensor out = empty(a.sizes(),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(a.device()));
@@ -729,6 +742,7 @@ inline Tensor logical_not(const Tensor& a) {
 // ============================================================================
 
 inline Tensor isfinite(const Tensor& self) {
+    PT_HOST_FALLBACK(isfinite, self);
     Tensor sc = self.is_contiguous() ? self : self.contiguous();
     Tensor out = empty(self.sizes(),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
@@ -742,6 +756,7 @@ inline Tensor isfinite(const Tensor& self) {
 }
 
 inline Tensor isinf(const Tensor& self) {
+    PT_HOST_FALLBACK(isinf, self);
     Tensor sc = self.is_contiguous() ? self : self.contiguous();
     Tensor out = empty(self.sizes(),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
@@ -755,6 +770,7 @@ inline Tensor isinf(const Tensor& self) {
 }
 
 inline Tensor isnan(const Tensor& self) {
+    PT_HOST_FALLBACK(isnan, self);
     Tensor sc = self.is_contiguous() ? self : self.contiguous();
     Tensor out = empty(self.sizes(),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
@@ -771,6 +787,7 @@ inline Tensor isclose(const Tensor& a, const Tensor& b,
                       double rtol = 1e-5,
                       double atol = 1e-8,
                       bool equal_nan = false) {
+    PT_HOST_FALLBACK(isclose, a, b, rtol, atol, equal_nan);
     PT_CHECK_MSG(a.sizes() == b.sizes(),
                  "isclose: shape mismatch (expand first)");
     // A02: `b` was read through a's scalar_t (OOB read for a narrower b). PyTorch requires
@@ -807,6 +824,7 @@ inline Tensor isclose(const Tensor& a, const Tensor& b,
 // ============================================================================
 
 inline Tensor lerp(const Tensor& start, const Tensor& end, Scalar weight) {
+    PT_HOST_FALLBACK(lerp, start, end, weight);
     PT_CHECK_MSG(start.sizes() == end.sizes(), "lerp: shape mismatch");
     // A02: `end` was read through start's scalar_t (OOB read for a narrower end). PyTorch
     // requires equal dtypes ("expected dtype double for `end` but got dtype float").
@@ -829,6 +847,7 @@ inline Tensor lerp(const Tensor& start, const Tensor& end, Scalar weight) {
 }
 
 inline Tensor hypot(const Tensor& a, const Tensor& b) {
+    PT_HOST_FALLBACK(hypot, a, b);
     PT_CHECK_MSG(a.sizes() == b.sizes(), "hypot: shape mismatch");
     // A02: hypot promotes (PyTorch: f64, f32 -> f64); b used to be read via a's scalar_t.
     const c10::ScalarType rt = c10::promoteTypes(a.dtype(), b.dtype());
@@ -847,6 +866,7 @@ inline Tensor hypot(const Tensor& a, const Tensor& b) {
 }
 
 inline Tensor atan2(const Tensor& y, const Tensor& x) {
+    PT_HOST_FALLBACK(atan2, y, x);
     PT_CHECK_MSG(y.sizes() == x.sizes(), "atan2: shape mismatch");
     // A02: atan2 promotes (PyTorch: f64, f32 -> f64); x used to be read via y's scalar_t.
     const c10::ScalarType rt = c10::promoteTypes(y.dtype(), x.dtype());
@@ -870,6 +890,7 @@ inline Tensor atan2(const Tensor& y, const Tensor& x) {
 // ============================================================================
 
 inline Tensor one_hot(const Tensor& indices, int64_t num_classes = -1) {
+    PT_HOST_FALLBACK(one_hot, indices, num_classes);
     PT_CHECK_MSG(indices.dtype() == c10::ScalarType::Long,
                  "one_hot: indices must be LongTensor");
     Tensor idx = indices.is_contiguous() ? indices : indices.contiguous();
@@ -909,6 +930,7 @@ inline bool allclose(const Tensor& a, const Tensor& b,
                      double rtol = 1e-5,
                      double atol = 1e-8,
                      bool equal_nan = false) {
+    PT_HOST_FALLBACK(allclose, a, b, rtol, atol, equal_nan);
     PT_CHECK_MSG(a.sizes() == b.sizes(), "allclose: shape mismatch");
     Tensor mask = isclose(a, b, rtol, atol, equal_nan);
     const bool* mp = mask.data_ptr<bool>();
@@ -925,6 +947,7 @@ inline bool allclose(const Tensor& a, const Tensor& b,
 // ============================================================================
 
 inline bool equal(const Tensor& a, const Tensor& b) {
+    PT_HOST_FALLBACK(equal, a, b);
     if (a.sizes() != b.sizes()) return false;
     if (a.dtype() != b.dtype()) return false;
     Tensor ac = a.is_contiguous() ? a : a.contiguous();
@@ -949,6 +972,7 @@ inline bool equal(const Tensor& a, const Tensor& b) {
 // ============================================================================
 
 inline Tensor floor_divide(const Tensor& a, const Tensor& b) {
+    PT_HOST_FALLBACK(floor_divide, a, b);
     PT_CHECK_MSG(a.sizes() == b.sizes(),
                  "floor_divide: shape mismatch (broadcast first)");
     PT_CHECK_MSG(a.dtype() == b.dtype(),

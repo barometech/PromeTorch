@@ -21,6 +21,21 @@ constexpr int WARP_SIZE = 32;
 constexpr unsigned WARP_MASK = 0xFFFFFFFF;
 #endif
 
+// Extrema propagate NaN and argmax/argmin return the first index, as on the CPU and in PyTorch.
+__device__ __forceinline__ float nan_max(float a, float b) { return isnan(a) ? a : (isnan(b) ? b : fmaxf(a, b)); }
+__device__ __forceinline__ float nan_min(float a, float b) { return isnan(a) ? a : (isnan(b) ? b : fminf(a, b)); }
+__device__ __forceinline__ bool argmax_better(float v, int64_t i, float best, int64_t best_i, int64_t n) {
+    if (i >= n || best_i >= n) return i < best_i;
+    if (isnan(v) || isnan(best)) return isnan(v) && (!isnan(best) || i < best_i);
+    return v > best || (v == best && i < best_i);
+}
+__device__ __forceinline__ bool argmin_better(float v, int64_t i, float best, int64_t best_i, int64_t n) {
+    if (i >= n || best_i >= n) return i < best_i;
+    if (isnan(v) || isnan(best)) return isnan(v) && (!isnan(best) || i < best_i);
+    return v < best || (v == best && i < best_i);
+}
+
+
 // ============================================================================
 // Warp-level reduction utilities
 // ============================================================================
@@ -36,7 +51,7 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 __device__ __forceinline__ float warp_reduce_max(float val) {
     #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-        val = max(val, __shfl_down_sync(WARP_MASK, val, offset));
+        val = nan_max(val, __shfl_down_sync(WARP_MASK, val, offset));
     }
     return val;
 }
@@ -44,7 +59,7 @@ __device__ __forceinline__ float warp_reduce_max(float val) {
 __device__ __forceinline__ float warp_reduce_min(float val) {
     #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-        val = min(val, __shfl_down_sync(WARP_MASK, val, offset));
+        val = nan_min(val, __shfl_down_sync(WARP_MASK, val, offset));
     }
     return val;
 }
@@ -90,7 +105,7 @@ __device__ float block_reduce_max(float val) {
 
     __syncthreads();
 
-    val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : -FLT_MAX;
+    val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : -INFINITY;
 
     if (wid == 0) {
         val = warp_reduce_max(val);
@@ -113,7 +128,7 @@ __device__ float block_reduce_min(float val) {
 
     __syncthreads();
 
-    val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : FLT_MAX;
+    val = (threadIdx.x < blockDim.x / WARP_SIZE) ? shared[lane] : INFINITY;
 
     if (wid == 0) {
         val = warp_reduce_min(val);
@@ -206,10 +221,10 @@ __global__ void mean_dim_kernel(
 // ============================================================================
 
 __global__ void max_kernel(const float* input, float* output, int64_t n) {
-    float max_val = -FLT_MAX;
+    float max_val = -INFINITY;
 
     for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
-        max_val = max(max_val, input[i]);
+        max_val = nan_max(max_val, input[i]);
     }
 
     max_val = block_reduce_max(max_val);
@@ -221,7 +236,7 @@ __global__ void max_kernel(const float* input, float* output, int64_t n) {
         do {
             assumed = old;
             old = atomicCAS(address_as_ui, assumed,
-                __float_as_uint(max(__uint_as_float(assumed), max_val)));
+                __float_as_uint(nan_max(__uint_as_float(assumed), max_val)));
         } while (assumed != old);
     }
 }
@@ -239,12 +254,12 @@ __global__ void max_dim_kernel(
     int64_t inner_idx = blockIdx.y * blockDim.x + threadIdx.x;
 
     if (outer_idx < outer_size && inner_idx < inner_size) {
-        float max_val = -FLT_MAX;
+        float max_val = input[outer_idx * reduce_size * inner_size + inner_idx];
         int64_t max_idx = 0;
 
-        for (int64_t r = 0; r < reduce_size; ++r) {
+        for (int64_t r = 1; r < reduce_size; ++r) {
             int64_t idx = outer_idx * reduce_size * inner_size + r * inner_size + inner_idx;
-            if (input[idx] > max_val) {
+            if (input[idx] > max_val || (isnan(input[idx]) && !isnan(max_val))) {
                 max_val = input[idx];
                 max_idx = r;
             }
@@ -263,10 +278,10 @@ __global__ void max_dim_kernel(
 // ============================================================================
 
 __global__ void min_kernel(const float* input, float* output, int64_t n) {
-    float min_val = FLT_MAX;
+    float min_val = INFINITY;
 
     for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
-        min_val = min(min_val, input[i]);
+        min_val = nan_min(min_val, input[i]);
     }
 
     min_val = block_reduce_min(min_val);
@@ -277,7 +292,7 @@ __global__ void min_kernel(const float* input, float* output, int64_t n) {
         do {
             assumed = old;
             old = atomicCAS(address_as_ui, assumed,
-                __float_as_uint(min(__uint_as_float(assumed), min_val)));
+                __float_as_uint(nan_min(__uint_as_float(assumed), min_val)));
         } while (assumed != old);
     }
 }
@@ -295,12 +310,12 @@ __global__ void min_dim_kernel(
     int64_t inner_idx = blockIdx.y * blockDim.x + threadIdx.x;
 
     if (outer_idx < outer_size && inner_idx < inner_size) {
-        float min_val = FLT_MAX;
+        float min_val = input[outer_idx * reduce_size * inner_size + inner_idx];
         int64_t min_idx = 0;
 
-        for (int64_t r = 0; r < reduce_size; ++r) {
+        for (int64_t r = 1; r < reduce_size; ++r) {
             int64_t idx = outer_idx * reduce_size * inner_size + r * inner_size + inner_idx;
-            if (input[idx] < min_val) {
+            if (input[idx] < min_val || (isnan(input[idx]) && !isnan(min_val))) {
                 min_val = input[idx];
                 min_idx = r;
             }
@@ -449,11 +464,11 @@ __global__ void argmax_kernel(const float* input, int64_t* output, int64_t n) {
     __shared__ int64_t shared_idx[REDUCE_BLOCK_SIZE];
 
     int tid = threadIdx.x;
-    float max_val = -FLT_MAX;
-    int64_t max_idx = 0;
+    float max_val = -INFINITY;
+    int64_t max_idx = n;   // n: nothing seen yet
 
     for (int64_t i = blockIdx.x * blockDim.x + tid; i < n; i += blockDim.x * gridDim.x) {
-        if (input[i] > max_val) {
+        if (argmax_better(input[i], i, max_val, max_idx, n)) {
             max_val = input[i];
             max_idx = i;
         }
@@ -465,7 +480,7 @@ __global__ void argmax_kernel(const float* input, int64_t* output, int64_t n) {
 
     // Block reduction
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s && shared_val[tid + s] > shared_val[tid]) {
+        if (tid < s && argmax_better(shared_val[tid + s], shared_idx[tid + s], shared_val[tid], shared_idx[tid], n)) {
             shared_val[tid] = shared_val[tid + s];
             shared_idx[tid] = shared_idx[tid + s];
         }
@@ -482,11 +497,11 @@ __global__ void argmin_kernel(const float* input, int64_t* output, int64_t n) {
     __shared__ int64_t shared_idx[REDUCE_BLOCK_SIZE];
 
     int tid = threadIdx.x;
-    float min_val = FLT_MAX;
-    int64_t min_idx = 0;
+    float min_val = INFINITY;
+    int64_t min_idx = n;   // n: nothing seen yet
 
     for (int64_t i = blockIdx.x * blockDim.x + tid; i < n; i += blockDim.x * gridDim.x) {
-        if (input[i] < min_val) {
+        if (argmin_better(input[i], i, min_val, min_idx, n)) {
             min_val = input[i];
             min_idx = i;
         }
@@ -497,7 +512,7 @@ __global__ void argmin_kernel(const float* input, int64_t* output, int64_t n) {
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s && shared_val[tid + s] < shared_val[tid]) {
+        if (tid < s && argmin_better(shared_val[tid + s], shared_idx[tid + s], shared_val[tid], shared_idx[tid], n)) {
             shared_val[tid] = shared_val[tid + s];
             shared_idx[tid] = shared_idx[tid + s];
         }
@@ -544,7 +559,7 @@ void launch_mean_dim(const float* input, float* output,
 }
 
 void launch_max(const float* input, float* output, int64_t n, cudaStream_t stream) {
-    float init_val = -FLT_MAX;
+    float init_val = -INFINITY;
     cudaMemcpyAsync(output, &init_val, sizeof(float), cudaMemcpyHostToDevice, stream);
     int blocks = (n + REDUCE_BLOCK_SIZE - 1) / REDUCE_BLOCK_SIZE;
     blocks = min(blocks, 1024);
@@ -560,7 +575,7 @@ void launch_max_dim(const float* input, float* output, int64_t* indices,
 }
 
 void launch_min(const float* input, float* output, int64_t n, cudaStream_t stream) {
-    float init_val = FLT_MAX;
+    float init_val = INFINITY;
     cudaMemcpyAsync(output, &init_val, sizeof(float), cudaMemcpyHostToDevice, stream);
     int blocks = (n + REDUCE_BLOCK_SIZE - 1) / REDUCE_BLOCK_SIZE;
     blocks = min(blocks, 1024);

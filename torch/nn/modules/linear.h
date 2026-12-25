@@ -29,11 +29,12 @@ struct BilinearBackward : public torch::autograd::Node {
     torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
         const Tensor& g0 = grads[0];
         if (!g0.defined()) return {Tensor(), Tensor(), Tensor(), Tensor()};
-        Tensor g = g0.is_contiguous() ? g0 : g0.contiguous();
+        const Tensor g = at::detail::host_dense(g0), x1 = at::detail::host_dense(x1_),
+                     x2 = at::detail::host_dense(x2_), wt = at::detail::host_dense(w_);
         const int64_t B = x1_.size(0), I = x1_.size(1), J = x2_.size(1), K = w_.size(0);
-        const float* a = x1_.data_ptr<float>();
-        const float* c = x2_.data_ptr<float>();
-        const float* w = w_.data_ptr<float>();
+        const float* a = x1.data_ptr<float>();
+        const float* c = x2.data_ptr<float>();
+        const float* w = wt.data_ptr<float>();
         const float* gd = g.data_ptr<float>();
         Tensor d1 = should_compute_output(0) ? at::zeros({B, I}) : Tensor();
         Tensor d2 = should_compute_output(1) ? at::zeros({B, J}) : Tensor();
@@ -63,7 +64,8 @@ struct BilinearBackward : public torch::autograd::Node {
             }
         }
         release_saved_tensors();
-        return {d1, d2, dw, db};
+        return {at::detail::on_device_of(d1, g0), at::detail::on_device_of(d2, g0),
+                at::detail::on_device_of(dw, g0), at::detail::on_device_of(db, g0)};
     }
     std::string name() const override { return "BilinearBackward"; }
 };
@@ -393,18 +395,19 @@ public:
         const int64_t B = input1.numel() / in1_features_;
         Tensor x1 = ag::reshape_autograd(input1, {B, in1_features_});
         Tensor x2 = ag::reshape_autograd(input2, {B, in2_features_});
-        Tensor x1c = x1.is_contiguous() ? x1 : x1.contiguous();
-        Tensor x2c = x2.is_contiguous() ? x2 : x2.contiguous();
+        Tensor x1c = at::detail::host_dense(x1);
+        Tensor x2c = at::detail::host_dense(x2);
         Tensor W = get_parameter("weight")->data();
-        Tensor Wc = W.is_contiguous() ? W : W.contiguous();
+        Tensor Wc = at::detail::host_dense(W);
         Tensor b = has_bias_ ? get_parameter("bias")->data() : Tensor();
+        const Tensor bc = at::detail::host_dense(b);
 
         Tensor output = at::zeros({B, out_features_});
         float* out_data = output.mutable_data_ptr<float>();
         const float* x1_data = x1c.data_ptr<float>();
         const float* x2_data = x2c.data_ptr<float>();
         const float* w_data = Wc.data_ptr<float>();
-        const float* b_data = b.defined() ? b.data_ptr<float>() : nullptr;
+        const float* b_data = b.defined() ? bc.data_ptr<float>() : nullptr;
         for (int64_t bi = 0; bi < B; ++bi) {
             for (int64_t k = 0; k < out_features_; ++k) {
                 float sum = b_data ? b_data[k] : 0.0f;
@@ -417,6 +420,7 @@ public:
                 out_data[bi * out_features_ + k] = sum;
             }
         }
+        output = at::detail::on_device_of(output, W);
         if (ag::GradMode::is_enabled() &&
             (x1.requires_grad() || x2.requires_grad() || W.requires_grad() || (b.defined() && b.requires_grad()))) {
             auto fn = std::make_shared<detail::BilinearBackward>(x1c.detach(), x2c.detach(), Wc.detach(), b.defined());
@@ -548,7 +552,7 @@ public:
         : Module("Flatten"), start_dim_(start_dim), end_dim_(end_dim) {}
 
     Tensor forward(const Tensor& input) override {
-        return input.flatten(start_dim_, end_dim_);
+        return torch::autograd::reshape_autograd(input, input.flatten(start_dim_, end_dim_).sizes());
     }
 
     std::string extra_repr() const override {
@@ -589,7 +593,7 @@ public:
             new_shape.push_back(input.size(i));
         }
 
-        return input.reshape(new_shape);
+        return torch::autograd::reshape_autograd(input, new_shape);
     }
 
     std::string extra_repr() const override {
@@ -692,23 +696,15 @@ public:
         auto* A_param = lr->get_parameter("A");
         auto* B_param = lr->get_parameter("B");
         {
-            Tensor A_src = cw.A.contiguous();  // [out, rank]
-            Tensor B_src = cw.B.contiguous();  // [rank, in]
-            float* a_dst = A_param->data().mutable_data_ptr<float>();
-            float* b_dst = B_param->data().mutable_data_ptr<float>();
-            const float* a_src = A_src.data_ptr<float>();
-            const float* b_src = B_src.data_ptr<float>();
-            std::memcpy(a_dst, a_src, A_src.numel() * sizeof(float));
-            std::memcpy(b_dst, b_src, B_src.numel() * sizeof(float));
+            A_param->data().copy_(cw.A);  // [out, rank]
+            B_param->data().copy_(cw.B);  // [rank, in]
         }
 
         // Copy bias if present
         if (has_b) {
             auto* src_bias = linear->get_parameter("bias");
             auto* dst_bias = lr->get_parameter("bias");
-            const float* src = src_bias->data().data_ptr<float>();
-            float* dst = dst_bias->data().mutable_data_ptr<float>();
-            std::memcpy(dst, src, src_bias->data().numel() * sizeof(float));
+            dst_bias->data().copy_(src_bias->data());
         }
 
         return lr;
@@ -727,7 +723,9 @@ public:
                          (input.requires_grad() || A.requires_grad() || B.requires_grad() ||
                           (has_bias_ && get_parameter("bias")->data().requires_grad()));
 
-        if (!need_grad && input.dim() >= 2 && A.dtype() == c10::ScalarType::Float) {
+        const bool raw_float = A.dtype() == c10::ScalarType::Float && A.is_cpu() && input.is_cpu() &&
+                               input.dtype() == A.dtype() && A.is_contiguous() && B.is_contiguous();
+        if (!need_grad && input.dim() >= 2 && raw_float) {
             Tensor x = input.contiguous();
             const float* x_data = x.data_ptr<float>();
             const float* b_data = B.data_ptr<float>();
@@ -770,7 +768,7 @@ public:
         // ================================================================
         // Autograd path
         // ================================================================
-        if (input.dim() == 2 && A.dtype() == c10::ScalarType::Float) {
+        if (input.dim() == 2 && raw_float) {
             Tensor bias_data;
             if (has_bias_) {
                 auto* bias_param = get_parameter("bias");

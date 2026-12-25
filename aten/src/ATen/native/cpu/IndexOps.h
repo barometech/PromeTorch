@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 
@@ -159,6 +160,7 @@ inline Tensor index(const Tensor& self, int64_t index) {
 // ============================================================================
 
 inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index) {
+    PT_HOST_FALLBACK(index_select, self, dim, index);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -236,6 +238,7 @@ inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index)
 // ============================================================================
 
 inline Tensor masked_select(const Tensor& self, const Tensor& mask) {
+    PT_HOST_FALLBACK(masked_select, self, mask);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "masked_select: mask must be BoolTensor");
     // A02 fix: PyTorch broadcasts self and mask. The kernel used to iterate over mask.numel()
@@ -287,6 +290,7 @@ inline Tensor masked_select(const Tensor& self, const Tensor& mask) {
 // ============================================================================
 
 inline Tensor& masked_fill_(Tensor& self, const Tensor& mask, Scalar value) {
+    PT_HOST_FALLBACK_INPLACE(masked_fill_, self, mask, value);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "masked_fill_: mask must be BoolTensor");
     PT_CHECK_MSG(self.sizes() == mask.sizes(),
@@ -327,6 +331,7 @@ inline Tensor masked_fill(const Tensor& self, const Tensor& mask, Scalar value) 
 // ============================================================================
 
 inline Tensor where(const Tensor& condition, const Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK(where, condition, self, other);
     PT_CHECK_MSG(condition.dtype() == c10::ScalarType::Bool,
         "where: condition must be BoolTensor");
 
@@ -385,6 +390,7 @@ inline Tensor where(const Tensor& condition, const Tensor& self, const Tensor& o
 // ============================================================================
 
 inline Tensor nonzero(const Tensor& self) {
+    PT_HOST_FALLBACK(nonzero, self);
     // Ensure contiguous for sequential data[i] access
     Tensor self_c = self.is_contiguous() ? self : self.contiguous();
 
@@ -437,6 +443,7 @@ inline Tensor nonzero(const Tensor& self) {
 // ============================================================================
 
 inline Tensor gather(const Tensor& self, int64_t dim, const Tensor& index) {
+    PT_HOST_FALLBACK(gather, self, dim, index);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -539,6 +546,7 @@ inline int64_t scatter_src_offset(const std::vector<int64_t>& coords, const Tens
 }
 
 inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+    PT_HOST_FALLBACK_INPLACE(scatter_, self, dim, index, src);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -592,6 +600,7 @@ inline Tensor scatter(const Tensor& self, int64_t dim, const Tensor& index, cons
 // ============================================================================
 
 inline Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+    PT_HOST_FALLBACK_INPLACE(scatter_add_, self, dim, index, src);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -639,6 +648,7 @@ inline Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, cons
 // ============================================================================
 
 inline Tensor index_with_tensor(const Tensor& self, int64_t dim, const Tensor& index) {
+    PT_HOST_FALLBACK(index_with_tensor, self, dim, index);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -700,6 +710,7 @@ inline Tensor index_with_tensor(const Tensor& self, int64_t dim, const Tensor& i
 // ============================================================================
 
 inline Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& values) {
+    PT_HOST_FALLBACK_INPLACE(index_put_, self, dim, index, values);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -759,6 +770,7 @@ inline Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const 
 // ============================================================================
 
 inline Tensor boolean_index(const Tensor& self, const Tensor& mask) {
+    PT_HOST_FALLBACK(boolean_index, self, mask);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "boolean_index: mask must be BoolTensor");
     PT_CHECK_MSG(mask.dim() <= self.dim(), "boolean_index: mask has more dims than self");
@@ -799,6 +811,7 @@ inline Tensor boolean_index(const Tensor& self, const Tensor& mask) {
 // ============================================================================
 
 inline Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Tensor& values) {
+    PT_HOST_FALLBACK_INPLACE(boolean_index_put_, self, mask, values);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "boolean_index_put_: mask must be BoolTensor");
     PT_CHECK_MSG(self.sizes() == mask.sizes(),
@@ -844,6 +857,7 @@ inline Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Tensor
 
 inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
                                 const Tensor& src, const std::string& reduce) {
+    PT_HOST_FALLBACK_INPLACE(scatter_reduce_, self, dim, index, src, reduce);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -932,6 +946,7 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
 // ============================================================================
 
 inline Tensor searchsorted(const Tensor& sorted_sequence, const Tensor& values, bool right = false) {
+    PT_HOST_FALLBACK(searchsorted, sorted_sequence, values, right);
     PT_CHECK_MSG(sorted_sequence.dim() == 1, "searchsorted: sorted_sequence must be 1D");
 
     Tensor result = at::empty(values.sizes(), TensorOptions().dtype(c10::ScalarType::Long));

@@ -93,7 +93,7 @@ public:
                 if (!grad.defined()) continue;
                 auto* known_state = get_state<NAdamParamState>(param);
                 const bool validated = detail::validated(known_state, *param);
-                if (!validated) detail::check_param(*param, "NAdam");
+                if (!validated) detail::check_param(*param, "NAdam", /*supports_double=*/true, /*supports_cuda=*/true);
                 detail::check_grad(*param, grad, "NAdam");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);

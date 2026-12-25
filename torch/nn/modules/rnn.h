@@ -232,7 +232,7 @@ public:
 
     // Convenience: forward with zero hidden state
     Tensor forward(const Tensor& input) override {
-        Tensor hx = at::zeros({input.size(0), hidden_size_});
+        Tensor hx = at::zeros({input.size(0), hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
         return forward(input, hx);
     }
 
@@ -402,8 +402,8 @@ public:
 
     // Convenience: single input forward
     Tensor forward(const Tensor& input) override {
-        Tensor hx = at::zeros({input.size(0), hidden_size_});
-        Tensor cx = at::zeros({input.size(0), hidden_size_});
+        Tensor hx = at::zeros({input.size(0), hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
+        Tensor cx = at::zeros({input.size(0), hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
         auto [h, c] = forward_lstm(input, hx, cx);
         return h;
     }
@@ -457,7 +457,7 @@ public:
             torch::autograd::mul_autograd(r, torch::autograd::narrow_autograd(gh_c, 1, 2 * H, H))));
 
         // h' = (1 - z) * n + z * h
-        Tensor ones = at::ones(z.sizes());
+        Tensor ones = at::ones(z.sizes(), at::TensorOptions().dtype(z.dtype()).device(z.device()));
         Tensor one_minus_z = torch::autograd::sub_autograd(ones, z);
         Tensor h_new = torch::autograd::add_autograd(
             torch::autograd::mul_autograd(one_minus_z, n),
@@ -467,7 +467,7 @@ public:
     }
 
     Tensor forward(const Tensor& input) override {
-        Tensor hx = at::zeros({input.size(0), hidden_size_});
+        Tensor hx = at::zeros({input.size(0), hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
         return forward(input, hx);
     }
 
@@ -527,7 +527,7 @@ public:
         if (h0.defined()) {
             hx = h0;
         } else {
-            hx = at::zeros({num_layers_ * num_directions, batch, hidden_size_});
+            hx = at::zeros({num_layers_ * num_directions, batch, hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
         }
         PT_CHECK_MSG(hx.dim() == 3 && hx.size(0) == num_layers_ * num_directions,
                      "RNN: h0 must be [num_layers*num_directions, batch, hidden_size]");
@@ -648,8 +648,8 @@ public:
         int64_t seq_len = x.size(0);
         int64_t batch = x.size(1);
 
-        Tensor hx = h0.defined() ? h0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_});
-        Tensor cx = c0.defined() ? c0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_});
+        Tensor hx = h0.defined() ? h0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
+        Tensor cx = c0.defined() ? c0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
         PT_CHECK_MSG(hx.dim() == 3 && hx.size(0) == num_layers_ * num_directions &&
                      cx.dim() == 3 && cx.size(0) == num_layers_ * num_directions,
                      "LSTM: h0/c0 must be [num_layers*num_directions, batch, hidden_size]");
@@ -820,7 +820,7 @@ public:
         Tensor x = detail::rnn_time_major(input, batch_first_);
         int64_t batch = x.size(1);
 
-        Tensor hx = h0.defined() ? h0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_});
+        Tensor hx = h0.defined() ? h0 : at::zeros({num_layers_ * num_directions, batch, hidden_size_}, at::TensorOptions().dtype(input.dtype()).device(input.device()));
         PT_CHECK_MSG(hx.dim() == 3 && hx.size(0) == num_layers_ * num_directions,
                      "GRU: h0 must be [num_layers*num_directions, batch, hidden_size]");
 

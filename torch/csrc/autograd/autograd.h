@@ -412,7 +412,7 @@ inline Tensor leaky_relu_autograd(const Tensor& self, double negative_slope = 0.
     // Forward: compute leaky_relu
     Tensor result;
 #ifdef PT_USE_CUDA
-    if (self.is_cuda()) {
+    if (at::cuda_ops::usable(self)) {
         result = at::cuda_ops::leaky_relu(self, static_cast<float>(negative_slope));
     } else
 #endif
@@ -587,8 +587,9 @@ inline Tensor gelu_autograd(const Tensor& self, bool approximate = false) {
     Tensor result;
 
 #ifdef PT_USE_CUDA
-    if (self.is_cuda()) {
-        result = at::cuda_ops::gelu(self_contig);
+    if (at::cuda_ops::usable</*Half=*/true>(self) &&
+        !(approximate && self.dtype() == c10::ScalarType::Half)) {   // fp16 kernel: exact GELU only
+        result = at::cuda_ops::gelu(self_contig, approximate);
         if (compute_requires_grad(self)) {
             auto grad_fn = std::make_shared<GeluBackward>(self_contig, approximate);
             grad_fn->add_input_metadata(self);
@@ -951,7 +952,7 @@ inline std::tuple<Tensor, Tensor> topk_autograd(const Tensor& self, int64_t k, i
 // Linear algebra ops - use CUDA dispatched versions from torch:: namespace
 inline Tensor mm_autograd(const Tensor& self, const Tensor& other) {
 #ifdef PT_USE_CUDA
-    if (self.is_cuda()) {
+    if (at::cuda_ops::usable_any_shape(self, other)) {
         Tensor result = at::cuda_ops::mm(self, other);
         return make_result_with_grad2<MmBackward>(result, self, other, self, other);
     }
@@ -968,7 +969,7 @@ inline Tensor mv_autograd(const Tensor& self, const Tensor& vec) {
 
 inline Tensor bmm_autograd(const Tensor& self, const Tensor& other) {
 #ifdef PT_USE_CUDA
-    if (self.is_cuda()) {
+    if (at::cuda_ops::usable_any_shape(self, other)) {
         Tensor result = at::cuda_ops::bmm(self, other);
         return make_result_with_grad2<BmmBackward>(result, self, other, self, other);
     }
@@ -979,7 +980,7 @@ inline Tensor bmm_autograd(const Tensor& self, const Tensor& other) {
 
 inline Tensor matmul_autograd(const Tensor& self, const Tensor& other) {
 #ifdef PT_USE_CUDA
-    if (self.is_cuda()) {
+    if (at::cuda_ops::usable_any_shape(self, other)) {
         // matmul dispatches to mm for 2D, bmm for 3D
         if (self.dim() == 2 && other.dim() == 2) {
             Tensor result = at::cuda_ops::mm(self, other);
@@ -1741,9 +1742,9 @@ inline Tensor scaled_dot_product_attention_autograd(
         }
     };
 
-    Tensor qc = to_canonical(query).contiguous();
-    Tensor kc = to_canonical(key).contiguous();
-    Tensor vc = to_canonical(value).contiguous();
+    Tensor qc = at::detail::host_dense(to_canonical(query));
+    Tensor kc = at::detail::host_dense(to_canonical(key));
+    Tensor vc = at::detail::host_dense(to_canonical(value));
 
     const int64_t B   = qc.size(0);
     const int64_t N_q = qc.size(1);
@@ -1763,8 +1764,9 @@ inline Tensor scaled_dot_product_attention_autograd(
     uint64_t seed = at::Generator::getDefault().random_u64();
 
     Tensor out_canonical = at::native::sdpa_forward_cpu_impl(
-        qc, kc, vc, attn_mask, dropout_p, is_causal, softmax_scale,
+        qc, kc, vc, at::detail::host_dense(attn_mask), dropout_p, is_causal, softmax_scale,
         /*training=*/(dropout_p > 0.0f), seed, &probs, &drop_mask);
+    out_canonical = at::detail::on_device_of(out_canonical, query);
 
     // Un-canonicalize output to caller's layout.
     Tensor result;

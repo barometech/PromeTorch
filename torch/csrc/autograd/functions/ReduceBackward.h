@@ -9,6 +9,8 @@ namespace autograd {
 
 using at::Tensor;
 using at::Scalar;
+using at::detail::host_dense;
+using at::detail::on_device_of;
 
 // ============================================================================
 // Sum Backward Functions
@@ -33,7 +35,7 @@ struct SumBackward : public Node {
         Tensor result = at::full(input_sizes_, grad.item(), at::TensorOptions().dtype(grad.dtype()));
 #ifdef PT_USE_CUDA
         if (grad.is_cuda()) {
-            result = at::to_cuda(result);
+            result = at::to_cuda_like(result, grad);
         }
 #endif
         return {result};
@@ -105,7 +107,7 @@ struct MeanBackward : public Node {
                                  at::TensorOptions().dtype(grad.dtype()));
 #ifdef PT_USE_CUDA
         if (grad.is_cuda()) {
-            result = at::to_cuda(result);
+            result = at::to_cuda_like(result, grad);
         }
 #endif
         return {result};
@@ -182,11 +184,11 @@ struct MaxBackward : public Node {
 
         // Distribute gradient among max elements
         // If multiple maxes, divide gradient equally
-        Tensor count = mask.to(c10::ScalarType::Float).sum();
+        Tensor count = mask.to(c10::ScalarType::Long).sum();
         double num_maxes = count.item().toDouble();
         if (num_maxes == 0) num_maxes = 1;
 
-        Tensor result = at::zeros(self_.sizes());
+        Tensor result = at::zeros_like(self_);
         auto grad_result = at::native::where(mask, at::full(self_.sizes(), Scalar(grad.item().toDouble() / num_maxes)), result);
 
 
@@ -225,7 +227,7 @@ struct MaxDimBackward : public Node {
         }
 
         // Scatter gradient to max positions
-        Tensor result = at::zeros(self_.sizes());
+        Tensor result = at::zeros_like(self_);
         auto grad_result = at::native::scatter(result, dim_, indices_expanded, grad_expanded);
 
 
@@ -255,12 +257,12 @@ struct MinBackward : public Node {
         Tensor min_val = result_;
         Tensor mask = self_.eq(min_val.expand(self_.sizes()));
 
-        Tensor count = mask.to(c10::ScalarType::Float).sum();
+        Tensor count = mask.to(c10::ScalarType::Long).sum();
         double num_mins = count.item().toDouble();
         if (num_mins == 0) num_mins = 1;
 
-        Tensor result = at::zeros(self_.sizes());
-        auto grad_result = at::native::where(mask, at::full(self_.sizes(), Scalar(grad.item().toDouble() / num_mins)), result);
+        Tensor result = at::zeros_like(self_);
+        auto grad_result = at::native::where(mask, at::full_like(self_, Scalar(grad.item().toDouble() / num_mins)), result);
 
 
         return {grad_result};
@@ -296,7 +298,7 @@ struct MinDimBackward : public Node {
             indices_expanded = indices_expanded.unsqueeze(dim_);
         }
 
-        Tensor result = at::zeros(self_.sizes());
+        Tensor result = at::zeros_like(self_);
         auto grad_result = at::native::scatter(result, dim_, indices_expanded, grad_expanded);
 
 
@@ -327,24 +329,19 @@ struct ProdBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        // Safe approach: for each element, compute product of all OTHER elements
-        // Avoids div-by-zero when input has zeros
-        Tensor grad_input = at::zeros(self_.sizes());
-        const float* self_data = self_.data_ptr<float>();
-        float* grad_data = grad_input.mutable_data_ptr<float>();
-        float grad_scalar = grad.item().toFloat();
-        int64_t n = self_.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            float prod_others = 1.0f;
-            for (int64_t j = 0; j < n; ++j) {
-                if (j != i) prod_others *= self_data[j];
-            }
-            grad_data[i] = grad_scalar * prod_others;
-        }
-
-
-        return {grad_input};
+        // Product of all OTHER elements = prefix * suffix: exact with zeros, O(n).
+        const Tensor self = host_dense(self_);
+        Tensor grad_input = at::empty(self.sizes(), at::TensorOptions().dtype(self.dtype()));
+        const int64_t n = self.numel();
+        PT_DISPATCH_FLOATING_TYPES(self.dtype(), "prod_backward", [&] {
+            const scalar_t* x = self.data_ptr<scalar_t>();
+            scalar_t* g = grad_input.mutable_data_ptr<scalar_t>();
+            scalar_t acc = grad.item().to<scalar_t>();
+            for (int64_t i = 0; i < n; ++i) { g[i] = acc; acc *= x[i]; }
+            acc = scalar_t(1);
+            for (int64_t i = n - 1; i >= 0; --i) { g[i] *= acc; acc *= x[i]; }
+        });
+        return {on_device_of(grad_input, grad)};
     }
 
     std::string name() const override { return "ProdBackward"; }
@@ -513,11 +510,11 @@ struct NormDimBackward : public Node {
         int64_t ndim = static_cast<int64_t>(input_sizes_.size());
         int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
 
-        Tensor self_c = self_.contiguous();
-        Tensor grad_c = grad.contiguous();
-        Tensor result_c = result_.contiguous();
+        Tensor self_c = host_dense(self_);
+        Tensor grad_c = host_dense(grad);
+        Tensor result_c = host_dense(result_);
         Tensor grad_in = at::empty(input_sizes_,
-            at::TensorOptions().dtype(self_.dtype()).device(self_.device()));
+            at::TensorOptions().dtype(self_.dtype()));
 
         PT_DISPATCH_FLOATING_TYPES(self_.dtype(), "norm_dim_backward", [&] {
             const scalar_t* in = self_c.data_ptr<scalar_t>();
@@ -601,7 +598,7 @@ struct NormDimBackward : public Node {
             }
         });
 
-        return {grad_in};
+        return {on_device_of(grad_in, grad)};
     }
 
     std::string name() const override { return "NormDimBackward"; }
@@ -624,8 +621,8 @@ struct CumsumBackward : public Node {
         // Reverse cumsum: for each position i, sum of grad[i..end]
         // = cumsum of reversed grad, then reverse back
         // Implement directly without flip (flip not yet available)
-        Tensor input_grad = at::empty(input_sizes_, at::TensorOptions().dtype(grad.dtype()).device(grad.device()));
-        Tensor g = grad.contiguous();
+        Tensor input_grad = at::empty(input_sizes_, at::TensorOptions().dtype(grad.dtype()));
+        Tensor g = host_dense(grad);
 
         PT_DISPATCH_FLOATING_TYPES(grad.dtype(), "cumsum_backward", [&] {
             const scalar_t* g_data = g.data_ptr<scalar_t>();
@@ -653,7 +650,7 @@ struct CumsumBackward : public Node {
             }
         });
 
-        return {input_grad};
+        return {on_device_of(input_grad, grad)};
     }
     std::string name() const override { return "CumsumBackward"; }
 };
@@ -681,56 +678,41 @@ struct CumprodBackward : public Node {
             return {Tensor()};
         }
 
-        // cumprod backward:
-        // grad_input[i] = sum_{j>=i} grad_output[j] * cumprod_output[j] / input[i]
-        // = (1/input[i]) * reverse_cumsum(grad * cumprod_output)[i]
-        // But need to handle zeros carefully. For simplicity:
-        // grad_input = reverse_cumsum(grad * result) / self
-        // where division by zero gives 0
-
-        Tensor grad_times_output = grad.mul(result_);
-
-        // Reverse cumsum
-        Tensor rev_cumsum = at::empty_like(grad_times_output);
-        Tensor gto = grad_times_output.contiguous();
-
+        // d/dx_i = prod(x[:i]) * S_i with S_i = g_i + x_{i+1} * S_{i+1}:
+        // no division, so inputs containing zeros are exact.
+        const Tensor x = host_dense(self_);
+        const Tensor g = host_dense(grad);
+        Tensor result = at::empty(x.sizes(), at::TensorOptions().dtype(grad.dtype()));
+        const int64_t ndim = x.dim();
+        const int64_t d = dim_ < 0 ? dim_ + ndim : dim_;
+        const int64_t len = ndim == 0 ? 1 : x.size(d);
+        int64_t inner = 1;
+        for (int64_t i = d + 1; i < ndim; ++i) inner *= x.size(i);
+        const int64_t outer = x.numel() == 0 ? 0 : x.numel() / (len * inner);
         PT_DISPATCH_FLOATING_TYPES(grad.dtype(), "cumprod_backward", [&] {
-            const scalar_t* g_data = gto.data_ptr<scalar_t>();
-            scalar_t* out = rev_cumsum.mutable_data_ptr<scalar_t>();
-
-            int64_t ndim = grad.dim();
-            int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
-
-            int64_t outer_size = 1;
-            for (int64_t i = 0; i < actual_dim; ++i) outer_size *= grad.size(i);
-            int64_t dim_size = grad.size(actual_dim);
-            int64_t inner_size = 1;
-            for (int64_t i = actual_dim + 1; i < ndim; ++i) inner_size *= grad.size(i);
-
-            for (int64_t outer = 0; outer < outer_size; ++outer) {
-                for (int64_t inner = 0; inner < inner_size; ++inner) {
-                    scalar_t running = 0;
-                    for (int64_t r = dim_size - 1; r >= 0; --r) {
-                        int64_t idx = (outer * dim_size + r) * inner_size + inner;
-                        running += g_data[idx];
-                        out[idx] = running;
+            const scalar_t* xp = x.data_ptr<scalar_t>();
+            const scalar_t* gp = g.data_ptr<scalar_t>();
+            scalar_t* out = result.mutable_data_ptr<scalar_t>();
+            for (int64_t o = 0; o < outer; ++o) {
+                for (int64_t in = 0; in < inner; ++in) {
+                    const int64_t base = o * len * inner + in;
+                    scalar_t tail = 0;
+                    for (int64_t r = len - 1; r >= 0; --r) {
+                        const int64_t k = base + r * inner;
+                        tail = gp[k] + (r + 1 < len ? xp[k + inner] * tail : scalar_t(0));
+                        out[k] = tail;
+                    }
+                    scalar_t prefix = 1;
+                    for (int64_t r = 0; r < len; ++r) {
+                        const int64_t k = base + r * inner;
+                        out[k] *= prefix;
+                        prefix *= xp[k];
                     }
                 }
             }
         });
 
-        // Divide by self (with safe division for zeros)
-        Tensor self_safe = self_.clone();
-        PT_DISPATCH_FLOATING_TYPES(self_safe.dtype(), "cumprod_bwd_safe", [&] {
-            scalar_t* data = self_safe.mutable_data_ptr<scalar_t>();
-            int64_t n = self_safe.numel();
-            for (int64_t i = 0; i < n; ++i) {
-                if (data[i] == 0) data[i] = 1;  // Avoid division by zero
-            }
-        });
-
-        Tensor result = rev_cumsum.div(self_safe);
-        return {result};
+        return {on_device_of(result, grad)};
     }
     std::string name() const override { return "CumprodBackward"; }
 };
@@ -758,9 +740,9 @@ struct SortBackward : public Node {
         int64_t ndim = grad.dim();
         int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
 
-        Tensor result = at::zeros(input_sizes_, at::TensorOptions().dtype(grad.dtype()).device(grad.device()));
-        Tensor g = grad.contiguous();
-        Tensor idx = indices_.contiguous();
+        Tensor result = at::zeros(input_sizes_, at::TensorOptions().dtype(grad.dtype()));
+        Tensor g = host_dense(grad);
+        Tensor idx = host_dense(indices_);
 
         PT_DISPATCH_FLOATING_TYPES(grad.dtype(), "sort_backward", [&] {
             const scalar_t* g_data = g.data_ptr<scalar_t>();
@@ -786,7 +768,7 @@ struct SortBackward : public Node {
             }
         });
 
-        return {result};
+        return {on_device_of(result, grad)};
     }
     std::string name() const override { return "SortBackward"; }
 };
@@ -814,9 +796,9 @@ struct TopkBackward : public Node {
         int64_t ndim = grad.dim();
         int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
 
-        Tensor result = at::zeros(input_sizes_, at::TensorOptions().dtype(grad.dtype()).device(grad.device()));
-        Tensor g = grad.contiguous();
-        Tensor idx = indices_.contiguous();
+        Tensor result = at::zeros(input_sizes_, at::TensorOptions().dtype(grad.dtype()));
+        Tensor g = host_dense(grad);
+        Tensor idx = host_dense(indices_);
 
         PT_DISPATCH_FLOATING_TYPES(grad.dtype(), "topk_backward", [&] {
             const scalar_t* g_data = g.data_ptr<scalar_t>();
@@ -842,7 +824,7 @@ struct TopkBackward : public Node {
             }
         });
 
-        return {result};
+        return {on_device_of(result, grad)};
     }
     std::string name() const override { return "TopkBackward"; }
 };

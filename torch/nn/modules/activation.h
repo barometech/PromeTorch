@@ -456,6 +456,15 @@ public:
     Tensor forward(const Tensor& input) override {
         const float thresh = static_cast<float>(threshold_);
         const float val = static_cast<float>(value_);
+        if (!input.is_cpu() || input.dtype() != c10::ScalarType::Float) {
+            Tensor drop = input.le(at::Scalar(threshold_));
+            Tensor out = torch::autograd::masked_fill_autograd(input, drop, at::Scalar(value_));
+            if (inplace_ && !torch::autograd::compute_requires_grad(input)) {
+                const_cast<Tensor&>(input).copy_(out);
+                return input;
+            }
+            return out;
+        }
         if (!torch::autograd::compute_requires_grad(input)) {
             // No graph: previous behaviour (in-place when requested).
             Tensor result = (inplace_ && input.is_contiguous()) ? input : input.contiguous().clone();

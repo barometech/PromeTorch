@@ -39,11 +39,7 @@ public:
         }
 
         if (p_ == 1.0) {
-            Tensor output = at::zeros(input.sizes());
-#ifdef PT_USE_CUDA
-            if (input.is_cuda()) return at::to_cuda(output);
-#endif
-            return output;
+            return torch::autograd::mul_scalar_autograd(input, at::Scalar(0.0));   // keeps the graph
         }
 
         // Generate mask on CPU (random number generation)
@@ -65,7 +61,7 @@ public:
 
 #ifdef PT_USE_CUDA
         if (input.is_cuda()) {
-            mask = at::to_cuda(mask);
+            mask = at::to_cuda_like(mask, input);
         }
 #endif
 
@@ -114,11 +110,7 @@ public:
         }
 
         if (p_ == 1.0) {
-            Tensor output = at::zeros(input.sizes());
-#ifdef PT_USE_CUDA
-            if (input.is_cuda()) return at::to_cuda(output);
-#endif
-            return output;
+            return torch::autograd::mul_scalar_autograd(input, at::Scalar(0.0));   // keeps the graph
         }
 
         // Create channel-wise mask: drop entire channels
@@ -150,7 +142,7 @@ public:
 
 #ifdef PT_USE_CUDA
         if (input.is_cuda()) {
-            mask = at::to_cuda(mask);
+            mask = at::to_cuda_like(mask, input);
         }
 #endif
 
@@ -200,11 +192,7 @@ public:
         }
 
         if (p_ == 1.0) {
-            Tensor output = at::zeros(input.sizes());
-#ifdef PT_USE_CUDA
-            if (input.is_cuda()) return at::to_cuda(output);
-#endif
-            return output;
+            return torch::autograd::mul_scalar_autograd(input, at::Scalar(0.0));   // keeps the graph
         }
 
         // Create channel-wise mask: drop entire channels
@@ -238,7 +226,7 @@ public:
 
 #ifdef PT_USE_CUDA
         if (input.is_cuda()) {
-            mask = at::to_cuda(mask);
+            mask = at::to_cuda_like(mask, input);
         }
 #endif
 
@@ -288,11 +276,7 @@ public:
         }
 
         if (p_ == 1.0) {
-            Tensor output = at::zeros(input.sizes());
-#ifdef PT_USE_CUDA
-            if (input.is_cuda()) return at::to_cuda(output);
-#endif
-            return output;
+            return torch::autograd::mul_scalar_autograd(input, at::Scalar(0.0));   // keeps the graph
         }
 
         // Create channel-wise mask: drop entire channels
@@ -327,7 +311,7 @@ public:
 
 #ifdef PT_USE_CUDA
         if (input.is_cuda()) {
-            mask = at::to_cuda(mask);
+            mask = at::to_cuda_like(mask, input);
         }
 #endif
 
@@ -340,6 +324,40 @@ public:
     double p() const { return p_; }
     bool inplace() const { return inplace_; }
 };
+
+namespace detail {
+
+// out = a * (x * keep + alpha' * (1 - keep)) + b, one Bernoulli draw per `block`
+// consecutive elements. Built from autograd ops: dropped elements get a zero gradient.
+inline Tensor alpha_dropout(const Tensor& input, double p, int64_t block) {
+    constexpr double kAlphaPrime = -1.6732632423543772848170429916717 * 1.0507009873554804934193349852946;
+    if (input.numel() == 0) return input;
+    if (p == 1.0) return torch::autograd::mul_scalar_autograd(input, at::Scalar(0.0));
+    const double a = 1.0 / std::sqrt((1.0 - p) * (1.0 + p * kAlphaPrime * kAlphaPrime));
+    const double b = -a * p * kAlphaPrime;
+    Tensor scale = at::empty(input.sizes());
+    Tensor shift = at::empty(input.sizes());
+    float* s = scale.mutable_data_ptr<float>();
+    float* t = shift.mutable_data_ptr<float>();
+    const float kept_scale = static_cast<float>(a), kept_shift = static_cast<float>(b);
+    const float dropped = static_cast<float>(a * kAlphaPrime + b);
+    std::bernoulli_distribution dist(1.0 - p);
+    {
+        // default generator: controlled by at::manual_seed / get_rng_state
+        auto& rng = at::Generator::getDefault();
+        std::lock_guard<std::mutex> rng_lock(rng.mutex());
+        for (int64_t i = 0; i < input.numel(); i += block) {
+            const bool keep = dist(rng.engine());
+            std::fill(s + i, s + i + block, keep ? kept_scale : 0.0f);
+            std::fill(t + i, t + i + block, keep ? kept_shift : dropped);
+        }
+    }
+    scale = at::detail::on_device_of(scale.to(input.dtype()), input);
+    shift = at::detail::on_device_of(shift.to(input.dtype()), input);
+    return torch::autograd::add_autograd(torch::autograd::mul_autograd(input, scale), shift);
+}
+
+}  // namespace detail
 
 // ============================================================================
 // AlphaDropout - Alpha Dropout for SELU activations
@@ -360,10 +378,6 @@ private:
     double p_;
     bool inplace_;
 
-    // SELU parameters
-    static constexpr double ALPHA = 1.6732632423543772848170429916717;
-    static constexpr double SCALE = 1.0507009873554804934193349852946;
-    static constexpr double ALPHA_PRIME = -ALPHA * SCALE;
 
 public:
     explicit AlphaDropout(double p = 0.5, bool inplace = false)
@@ -380,36 +394,7 @@ public:
             return input;
         }
 
-        // Alpha dropout parameters
-        // Maintain self-normalizing properties
-        double a = 1.0 / std::sqrt(1.0 - p_ + p_ * ALPHA_PRIME * ALPHA_PRIME);
-        double b = -a * p_ * ALPHA_PRIME;
-
-        Tensor output = inplace_ ? input : at::empty(input.sizes());
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-        int64_t numel = input.numel();
-
-        std::bernoulli_distribution dist(1.0 - p_);
-
-        float scale = static_cast<float>(a);
-        float shift = static_cast<float>(b);
-        float saturation = static_cast<float>(ALPHA_PRIME);
-
-        {
-            // default generator: controlled by at::manual_seed / get_rng_state
-            auto& rng = at::Generator::getDefault();
-            std::lock_guard<std::mutex> rng_lock(rng.mutex());
-            for (int64_t i = 0; i < numel; ++i) {
-                if (dist(rng.engine())) {
-                    out_data[i] = scale * in_data[i] + shift;
-                } else {
-                    out_data[i] = scale * saturation + shift;
-                }
-            }
-        }
-
-        return output;
+        return detail::alpha_dropout(input, p_, /*block=*/1);
     }
 
     std::string name() const override { return "AlphaDropout"; }
@@ -430,9 +415,6 @@ private:
     double p_;
     bool inplace_;
 
-    static constexpr double ALPHA = 1.6732632423543772848170429916717;
-    static constexpr double SCALE = 1.0507009873554804934193349852946;
-    static constexpr double ALPHA_PRIME = -ALPHA * SCALE;
 
 public:
     explicit FeatureAlphaDropout(double p = 0.5, bool inplace = false)
@@ -456,44 +438,8 @@ public:
             return input;
         }
 
-        double a = 1.0 / std::sqrt(1.0 - p_ + p_ * ALPHA_PRIME * ALPHA_PRIME);
-        double b = -a * p_ * ALPHA_PRIME;
-
-        int64_t batch_size = input.size(0);
-        int64_t channels = input.size(1);
-        int64_t feature_size = input.numel() / (batch_size * channels);
-
-        Tensor output = inplace_ ? input : at::empty(input.sizes());
-        const float* in_data = input.data_ptr<float>();
-        float* out_data = output.mutable_data_ptr<float>();
-
-        std::bernoulli_distribution dist(1.0 - p_);
-
-        float scale = static_cast<float>(a);
-        float shift = static_cast<float>(b);
-        float saturation = static_cast<float>(ALPHA_PRIME);
-
-        {
-            // default generator: controlled by at::manual_seed / get_rng_state
-            auto& rng = at::Generator::getDefault();
-            std::lock_guard<std::mutex> rng_lock(rng.mutex());
-            for (int64_t b_idx = 0; b_idx < batch_size; ++b_idx) {
-                for (int64_t c = 0; c < channels; ++c) {
-                    bool keep = dist(rng.engine());
-                    int64_t channel_offset = (b_idx * channels + c) * feature_size;
-
-                    for (int64_t f = 0; f < feature_size; ++f) {
-                        if (keep) {
-                            out_data[channel_offset + f] = scale * in_data[channel_offset + f] + shift;
-                        } else {
-                            out_data[channel_offset + f] = scale * saturation + shift;
-                        }
-                    }
-                }
-            }
-        }
-
-        return output;
+        // One draw per (sample, channel).
+        return detail::alpha_dropout(input, p_, input.numel() / (input.size(0) * input.size(1)));
     }
 
     std::string name() const override { return "FeatureAlphaDropout"; }

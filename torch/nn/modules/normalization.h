@@ -413,10 +413,10 @@ public:
             if (!detail::norm_needs_grad(input, w, b) && track_running_stats_) {
                 Tensor gamma = affine_ ? w : at::ones({num_features_});
                 Tensor beta = affine_ ? b : at::zeros({num_features_});
-                if (!gamma.is_cuda()) gamma = at::to_cuda(gamma);
-                if (!beta.is_cuda()) beta = at::to_cuda(beta);
-                Tensor rm = rm_buf->data().is_cuda() ? rm_buf->data() : at::to_cuda(rm_buf->data());
-                Tensor rv = rv_buf->data().is_cuda() ? rv_buf->data() : at::to_cuda(rv_buf->data());
+                gamma = at::to_cuda_like(gamma, input);
+                beta = at::to_cuda_like(beta, input);
+                Tensor rm = at::to_cuda_like(rm_buf->data(), input);
+                Tensor rv = at::to_cuda_like(rv_buf->data(), input);
 #ifdef PT_USE_CUDNN
                 if (input.dtype() == c10::ScalarType::Float) {
                     if (is_training()) {
@@ -429,7 +429,7 @@ public:
                     }
                 }
 #endif
-                if (!is_training()) {
+                if (!is_training() && at::cuda_ops::usable(input)) {
                     return at::cuda_ops::batch_norm2d_forward(
                         input, gamma, beta, rm, rv, static_cast<float>(eps_));
                 }

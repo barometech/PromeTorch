@@ -75,7 +75,7 @@ public:
                 if (!grad.defined()) continue;
                 auto* known_state = get_state<LionParamState>(param);
                 const bool validated = detail::validated(known_state, *param);
-                if (!validated) detail::check_param(*param, "Lion");
+                if (!validated) detail::check_param(*param, "Lion", /*supports_double=*/true, /*supports_cuda=*/true);
                 detail::check_grad(*param, grad, "Lion");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);

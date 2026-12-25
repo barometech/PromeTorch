@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
@@ -185,6 +186,8 @@ namespace unary_ops {
 // or, for ops closed over the integers, keeps the dtype.
 #define DEFINE_UNARY_OP(name, vec_body, scalar_fn, integral_result) \
 inline Tensor name(const Tensor& self) { \
+    PT_HOST_FALLBACK(name, self); \
+    PT_HOST_FALLBACK(name, self); \
     if (self.is_trusted()) { \
         Tensor result = at::empty(self.sizes()); \
         hot::name##_loop(self.data_ptr<float>(), \
@@ -210,6 +213,7 @@ inline Tensor name(const Tensor& self) { \
 
 #define DEFINE_UNARY_OP_INPLACE(name, vec_body, scalar_fn) \
 inline Tensor& name##_(Tensor& self) { \
+    PT_HOST_FALLBACK_INPLACE(name##_, self); \
     if (c10::isIntegralType(self.dtype(), /*include_bool=*/true)) \
         return detail::assign_inplace_result(self, name(self), #name "_"); \
     if (!self.is_contiguous()) { \
@@ -239,6 +243,7 @@ inline Tensor& name##_(Tensor& self) { \
 // neg / abs: defined manually (not via DEFINE_UNARY_OP) because they must
 // also accept complex tensors. Real path matches DEFINE_UNARY_OP exactly.
 inline Tensor neg(const Tensor& self) {
+    PT_HOST_FALLBACK(neg, self);
     if (self.is_trusted()) {
         Tensor result = at::empty(self.sizes());
         hot::neg_loop(self.data_ptr<float>(),
@@ -275,6 +280,7 @@ inline Tensor neg(const Tensor& self) {
 }
 
 inline Tensor abs(const Tensor& self) {
+    PT_HOST_FALLBACK(abs, self);
     if (self.is_trusted()) {
         Tensor result = at::empty(self.sizes());
         hot::abs_loop(self.data_ptr<float>(),
@@ -380,6 +386,7 @@ DEFINE_UNARY_OP_INPLACE(round,   tuda::round_vec(v),      unary_ops::round_val)
 
 // conj(z) = (re, -im). Defined only for complex tensors.
 inline Tensor conj(const Tensor& self) {
+    PT_HOST_FALLBACK(conj, self);
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty(input.sizes(), TensorOptions().dtype(input.dtype()).device(input.device()));
     PT_DISPATCH_COMPLEX_TYPES(input.dtype(), "conj", [&] {
@@ -393,6 +400,7 @@ inline Tensor conj(const Tensor& self) {
 
 // real(z) = re. Returns Float for ComplexFloat, Double for ComplexDouble.
 inline Tensor real(const Tensor& self) {
+    PT_HOST_FALLBACK(real, self);
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     c10::ScalarType out_dtype = (input.dtype() == c10::ScalarType::ComplexDouble)
                                 ? c10::ScalarType::Double : c10::ScalarType::Float;
@@ -409,6 +417,7 @@ inline Tensor real(const Tensor& self) {
 
 // imag(z) = im.
 inline Tensor imag(const Tensor& self) {
+    PT_HOST_FALLBACK(imag, self);
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     c10::ScalarType out_dtype = (input.dtype() == c10::ScalarType::ComplexDouble)
                                 ? c10::ScalarType::Double : c10::ScalarType::Float;
@@ -425,6 +434,7 @@ inline Tensor imag(const Tensor& self) {
 
 // Zero and fill
 inline Tensor& zero_(Tensor& self) {
+    PT_HOST_FALLBACK_INPLACE(zero_, self);
     if (self.is_contiguous()) {
         // For large tensors, parallelize via typed zero-fill
         int64_t n = self.numel();
@@ -454,6 +464,7 @@ inline Tensor& zero_(Tensor& self) {
 }
 
 inline Tensor& fill_(Tensor& self, Scalar value) {
+    PT_HOST_FALLBACK_INPLACE(fill_, self, value);
     // SIMD fast path for contiguous float
     if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
         float* data = self.mutable_data_ptr<float>();
@@ -496,6 +507,7 @@ inline Tensor& fill_(Tensor& self, Scalar value) {
 
 // clamp(self, min_val, max_val) — element-wise clamp
 inline Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
+    PT_HOST_FALLBACK(clamp, self, min_val, max_val);
     // A02: an integral tensor clamped with a floating-point bound computes in Float
     // (PyTorch: Long.clamp(0.5, 2.5) -> Float [1, 2, 2.5]); previously the bounds were
     // truncated to integers and the result stayed integral.
@@ -522,6 +534,7 @@ inline Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
 
 // clamp with optional min/max
 inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::optional<Scalar> max_opt) {
+    PT_HOST_FALLBACK(clamp, self, min_opt, max_opt);
     if (c10::isIntegralType(self.dtype(), true) &&
         ((min_opt && min_opt->isFloatingPoint()) || (max_opt && max_opt->isFloatingPoint()))) {
         return clamp(self.to(c10::ScalarType::Float), min_opt, max_opt);   // A02: see above
@@ -551,6 +564,7 @@ inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::opti
 
 // In-place clamp
 inline Tensor& clamp_(Tensor& self, Scalar min_val, Scalar max_val) {
+    PT_HOST_FALLBACK_INPLACE(clamp_, self, min_val, max_val);
     // A02: an in-place op cannot change self's dtype; for an integral self a floating bound
     // was silently truncated. PyTorch refuses (result type Float can't be cast to Long).
     PT_CHECK_MSG(!(c10::isIntegralType(self.dtype(), true) &&
@@ -591,6 +605,7 @@ inline Tensor clamp_max(const Tensor& self, Scalar max_val) {
 
 // Upper triangular
 inline Tensor triu(const Tensor& self, int64_t diagonal = 0) {
+    PT_HOST_FALLBACK(triu, self, diagonal);
     PT_CHECK(self.dim() == 2);
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = zeros_like(input);
@@ -610,6 +625,7 @@ inline Tensor triu(const Tensor& self, int64_t diagonal = 0) {
 
 // Lower triangular
 inline Tensor tril(const Tensor& self, int64_t diagonal = 0) {
+    PT_HOST_FALLBACK(tril, self, diagonal);
     PT_CHECK(self.dim() == 2);
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = zeros_like(input);
@@ -629,6 +645,7 @@ inline Tensor tril(const Tensor& self, int64_t diagonal = 0) {
 
 // Diagonal extraction (2D->1D) or diagonal matrix creation (1D->2D)
 inline Tensor diag(const Tensor& self, int64_t diagonal = 0) {
+    PT_HOST_FALLBACK(diag, self, diagonal);
     if (self.dim() == 1) {
         // Create 2D diagonal matrix from 1D
         int64_t n = self.size(0) + std::abs(diagonal);
@@ -678,6 +695,7 @@ inline Tensor diag(const Tensor& self, int64_t diagonal = 0) {
 
 // Tensor + Tensor with broadcasting
 inline Tensor add(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
+    PT_HOST_FALLBACK(add, self, other, alpha);
     // FAST PATH: trusted tensors skip all dtype/contiguous/device checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
         Tensor result = at::empty(self.sizes());
@@ -774,6 +792,7 @@ inline Tensor add(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
 }
 
 inline Tensor sub(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
+    PT_HOST_FALLBACK(sub, self, other, alpha);
     // FAST PATH: trusted tensors skip all checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes() && alpha.toDouble() == 1.0) {
         Tensor result = at::empty(self.sizes());
@@ -797,6 +816,7 @@ inline Tensor sub(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
 }
 
 inline Tensor mul(const Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK(mul, self, other);
     // FAST PATH: trusted tensors skip all checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
         Tensor result = at::empty(self.sizes());
@@ -867,6 +887,7 @@ inline Tensor mul(const Tensor& self, const Tensor& other) {
 }
 
 inline Tensor div(const Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK(div, self, other);
     // FAST PATH: trusted tensors skip all checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
         Tensor result = at::empty(self.sizes());
@@ -944,6 +965,7 @@ inline Tensor div(const Tensor& self, const Tensor& other) {
 
 // Tensor + Scalar
 inline Tensor add(const Tensor& self, Scalar other, Scalar alpha = 1) {
+    PT_HOST_FALLBACK(add, self, other, alpha);
     // FAST PATH: trusted tensors skip contiguous check & dtype dispatch
     if (self.is_trusted()) {
         Tensor result = at::empty(self.sizes());
@@ -1007,6 +1029,7 @@ inline Tensor sub(const Tensor& self, Scalar other, Scalar alpha = 1) {
 }
 
 inline Tensor mul(const Tensor& self, Scalar other) {
+    PT_HOST_FALLBACK(mul, self, other);
     // FAST PATH: trusted tensors skip contiguous check & dtype dispatch
     if (self.is_trusted()) {
         Tensor result = at::empty(self.sizes());
@@ -1065,6 +1088,7 @@ inline Tensor div(const Tensor& self, Scalar other) {
 }
 
 inline Tensor pow(const Tensor& self, Scalar exponent) {
+    PT_HOST_FALLBACK(pow, self, exponent);
     if (c10::isIntegralType(self.dtype(), /*include_bool=*/true)) {
         const c10::ScalarType dt = detail::scalar_op_dtype(self, exponent);
         if (dt != self.dtype()) return pow(self.to(dt), exponent);
@@ -1099,6 +1123,7 @@ inline Tensor pow(const Tensor& self, Scalar exponent) {
 }
 
 inline Tensor pow(const Tensor& self, const Tensor& exponent) {
+    PT_HOST_FALLBACK(pow, self, exponent);
     auto result_shape = detail::broadcast_shapes(self.sizes(), exponent.sizes());
     // A02: PyTorch promotes base/exponent to a common dtype. The exponent used to be read
     // through the base's scalar_t (OOB for a narrower exponent dtype), and the same-shape
@@ -1149,6 +1174,7 @@ inline Tensor pow(const Tensor& self, const Tensor& exponent) {
 //   * the generic path read `other` through self's scalar_t (narrower other -> OOB read).
 // The same-shape same-dtype fast paths are unchanged.
 inline Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
+    PT_HOST_FALLBACK_INPLACE(add_, self, other, alpha);
     if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
         return detail::assign_inplace_result(self, add(self, other, alpha), "add_");
     }
@@ -1206,6 +1232,7 @@ inline Tensor& sub_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
 }
 
 inline Tensor& mul_(Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK_INPLACE(mul_, self, other);
     // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
     if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
         return detail::assign_inplace_result(self, mul(self, other), "mul_");
@@ -1247,6 +1274,7 @@ inline Tensor& mul_(Tensor& self, const Tensor& other) {
 }
 
 inline Tensor& div_(Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK_INPLACE(div_, self, other);
     // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
     if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
         return detail::assign_inplace_result(self, div(self, other), "div_");
@@ -1276,6 +1304,7 @@ inline Tensor& div_(Tensor& self, const Tensor& other) {
 }
 
 inline Tensor& add_(Tensor& self, Scalar other, Scalar alpha = 1) {
+    PT_HOST_FALLBACK_INPLACE(add_, self, other, alpha);
     // FAST PATH: trusted tensor — skip dtype/contiguous checks
     if (self.is_trusted()) {
         float* data = self.mutable_data_ptr<float>();
@@ -1337,6 +1366,7 @@ inline Tensor& sub_(Tensor& self, Scalar other, Scalar alpha = 1) {
 }
 
 inline Tensor& mul_(Tensor& self, Scalar other) {
+    PT_HOST_FALLBACK_INPLACE(mul_, self, other);
     // FAST PATH: trusted tensor — skip dtype/contiguous checks
     if (self.is_trusted()) {
         hot::mul_scalar_inplace(self.mutable_data_ptr<float>(),
@@ -1415,6 +1445,7 @@ inline void prepare_pointwise_operands(const char* op, const Tensor& self,
 
 // addcmul_: self += value * tensor1 * tensor2
 inline Tensor& addcmul_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) {
+    PT_HOST_FALLBACK_INPLACE(addcmul_, self, tensor1_in, tensor2_in, value);
     PT_CHECK_MSG(self.sizes() == tensor1_in.sizes() && self.sizes() == tensor2_in.sizes(),
                  "addcmul_ requires all tensors to have the same shape");
     Tensor tensor1, tensor2;
@@ -1466,6 +1497,7 @@ inline Tensor addcmul(const Tensor& self, const Tensor& tensor1, const Tensor& t
 
 // addcdiv_: self += value * tensor1 / tensor2 (inplace)
 inline Tensor& addcdiv_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) {
+    PT_HOST_FALLBACK_INPLACE(addcdiv_, self, tensor1_in, tensor2_in, value);
     PT_CHECK_MSG(self.sizes() == tensor1_in.sizes() && self.sizes() == tensor2_in.sizes(),
                  "addcdiv_ requires all tensors to have the same shape");
     Tensor tensor1, tensor2;
@@ -1521,7 +1553,9 @@ inline Tensor addcdiv(const Tensor& self, const Tensor& tensor1, const Tensor& t
 // views, out-of-bounds reads for zero-stride expanded tensors or a narrower-dtype `other`.
 // NaN in either operand gives NaN, as in PyTorch.
 #define A02_DEFINE_MINMAX(name, op)                                                            \
-inline Tensor name(const Tensor& self, const Tensor& other) {                                   \
+inline Tensor name(const Tensor& self, const Tensor& other) { \
+    PT_HOST_FALLBACK(name, self, other); \
+    PT_HOST_FALLBACK(name, self, other);                                   \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
     c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                         \
     const Tensor a_t = detail::cast_to(self, rt);                                                \
@@ -1559,6 +1593,8 @@ A02_DEFINE_MINMAX(minimum, <)
 // (PyTorch: Long.lt(2.5) -> [T, T, F]); it used to be truncated to 2.
 #define DEFINE_COMPARISON_OP(name, op) \
 inline Tensor name(const Tensor& self, const Tensor& other) { \
+    PT_HOST_FALLBACK(name, self, other); \
+    PT_HOST_FALLBACK(name, self, other); \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes()); \
     Tensor result = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Bool).device(self.device())); \
     const c10::ScalarType ct = c10::promoteTypes(self.dtype(), other.dtype()); \
@@ -1590,6 +1626,8 @@ inline Tensor name(const Tensor& self, const Tensor& other) { \
 } \
 \
 inline Tensor name(const Tensor& self, Scalar other) { \
+    PT_HOST_FALLBACK(name, self, other); \
+    PT_HOST_FALLBACK(name, self, other); \
     Tensor result = empty(self.sizes(), TensorOptions().dtype(c10::ScalarType::Bool).device(self.device())); \
     \
     /* Ensure contiguous for sequential data[i] access */ \
@@ -1630,7 +1668,9 @@ DEFINE_COMPARISON_OP(ge, >=)
 // fmod(x[4], y[1]) read 3 floats past y (heap out-of-bounds read); a different dtype was
 // reinterpreted.
 #define A02_DEFINE_MODULO(name, expr)                                                          \
-inline Tensor name(const Tensor& self, const Tensor& other) {                                   \
+inline Tensor name(const Tensor& self, const Tensor& other) { \
+    PT_HOST_FALLBACK(name, self, other); \
+    PT_HOST_FALLBACK(name, self, other);                                   \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
     c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                         \
     const Tensor a_t = detail::cast_to(self, rt);                                                \

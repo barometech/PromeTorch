@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "aten/src/ATen/native/cpu/VectorizedOps.h"
@@ -91,6 +92,7 @@ inline bool slice_has_nan(const T* p, int64_t n, int64_t stride) {
 
 // Sum all elements
 inline Tensor sum(const Tensor& self) {
+    PT_HOST_FALLBACK(sum, self);
     if (self.dtype() == c10::ScalarType::Bool) return sum(self.to(c10::ScalarType::Byte));
     Tensor result = zeros({}, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
                                   .device(self.device()));
@@ -123,6 +125,7 @@ inline Tensor sum(const Tensor& self) {
 
 // Sum along dimension
 inline Tensor sum(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(sum, self, dim, keepdim);
     if (self.dtype() == c10::ScalarType::Bool) return sum(self.to(c10::ScalarType::Byte), dim, keepdim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -179,6 +182,7 @@ inline Tensor sum(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // Mean all elements
 inline Tensor mean(const Tensor& self) {
+    PT_HOST_FALLBACK(mean, self);
     Tensor s = sum(self);
 
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "mean", [&] {
@@ -190,6 +194,7 @@ inline Tensor mean(const Tensor& self) {
 
 // Mean along dimension
 inline Tensor mean(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(mean, self, dim, keepdim);
     Tensor s = sum(self, dim, keepdim);
 
     int64_t actual_dim = dim < 0 ? dim + self.dim() : dim;
@@ -209,6 +214,7 @@ inline Tensor mean(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // Product all elements
 inline Tensor prod(const Tensor& self) {
+    PT_HOST_FALLBACK(prod, self);
     if (self.dtype() == c10::ScalarType::Bool) return prod(self.to(c10::ScalarType::Byte));
     Tensor result = ones({}, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
                                  .device(self.device()));
@@ -237,6 +243,7 @@ inline Tensor prod(const Tensor& self) {
 
 // Max all elements
 inline Tensor max(const Tensor& self) {
+    PT_HOST_FALLBACK(max, self);
     if (self.dtype() == c10::ScalarType::Bool) return max(self.to(c10::ScalarType::Byte)).to(c10::ScalarType::Bool);
     PT_CHECK(self.numel() > 0);
 
@@ -263,6 +270,7 @@ inline Tensor max(const Tensor& self) {
 
 // Max along dimension (returns values and indices)
 inline std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(max, self, dim, keepdim);
     if (self.dtype() == c10::ScalarType::Bool) {
         auto [values, indices] = max(self.to(c10::ScalarType::Byte), dim, keepdim);
         return {values.to(c10::ScalarType::Bool), indices};
@@ -337,6 +345,7 @@ inline std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keep
 
 // Min all elements
 inline Tensor min(const Tensor& self) {
+    PT_HOST_FALLBACK(min, self);
     if (self.dtype() == c10::ScalarType::Bool) return min(self.to(c10::ScalarType::Byte)).to(c10::ScalarType::Bool);
     PT_CHECK(self.numel() > 0);
 
@@ -363,6 +372,7 @@ inline Tensor min(const Tensor& self) {
 
 // Min along dimension
 inline std::tuple<Tensor, Tensor> min(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(min, self, dim, keepdim);
     if (self.dtype() == c10::ScalarType::Bool) {
         auto [values, indices] = min(self.to(c10::ScalarType::Byte), dim, keepdim);
         return {values.to(c10::ScalarType::Bool), indices};
@@ -433,6 +443,7 @@ inline std::tuple<Tensor, Tensor> min(const Tensor& self, int64_t dim, bool keep
 
 // Argmax all elements
 inline Tensor argmax(const Tensor& self) {
+    PT_HOST_FALLBACK(argmax, self);
     PT_CHECK(self.numel() > 0);
 
     Tensor result = empty({}, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
@@ -459,6 +470,7 @@ inline Tensor argmax(const Tensor& self) {
 
 // Argmin all elements
 inline Tensor argmin(const Tensor& self) {
+    PT_HOST_FALLBACK(argmin, self);
     PT_CHECK(self.numel() > 0);
 
     Tensor result = empty({}, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
@@ -485,6 +497,7 @@ inline Tensor argmin(const Tensor& self) {
 
 // Argmax along dimension
 inline Tensor argmax(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(argmax, self, dim, keepdim);
     int64_t ndim = self.dim();
     PT_CHECK(dim >= -ndim && dim < ndim);
     if (dim < 0) dim += ndim;
@@ -541,6 +554,7 @@ inline Tensor argmax(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // Argmin along dimension
 inline Tensor argmin(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(argmin, self, dim, keepdim);
     int64_t ndim = self.dim();
     PT_CHECK(dim >= -ndim && dim < ndim);
     if (dim < 0) dim += ndim;
@@ -594,6 +608,7 @@ inline Tensor argmin(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // Variance
 inline Tensor var(const Tensor& self_in, bool unbiased = true) {
+    PT_HOST_FALLBACK(var, self_in, unbiased);
     // A02: the generic path read self linearly (wrong for views, past the storage for
     // expanded tensors); reduce over a contiguous copy.
     const Tensor self = self_in.is_contiguous() ? self_in : self_in.contiguous();
@@ -648,6 +663,7 @@ inline Tensor var(const Tensor& self_in, bool unbiased = true) {
 
 // Standard deviation
 inline Tensor std(const Tensor& self, bool unbiased = true) {
+    PT_HOST_FALLBACK(std, self, unbiased);
     Tensor v = var(self, unbiased);
 
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "std", [&] {
@@ -659,6 +675,7 @@ inline Tensor std(const Tensor& self, bool unbiased = true) {
 
 // Norm
 inline Tensor norm(const Tensor& self_in, Scalar p = 2) {
+    PT_HOST_FALLBACK(norm, self_in, p);
     // A02: the generic path read self linearly (wrong for views, past the storage for
     // expanded tensors); reduce over a contiguous copy.
     const Tensor self = self_in.is_contiguous() ? self_in : self_in.contiguous();
@@ -737,6 +754,7 @@ inline Tensor norm(const Tensor& self_in, Scalar p = 2) {
 
 // Norm along dimension
 inline Tensor norm(const Tensor& self, Scalar p, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(norm, self, p, dim, keepdim);
     double p_val = p.toDouble();
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -791,6 +809,7 @@ inline Tensor norm(const Tensor& self, Scalar p, int64_t dim, bool keepdim = fal
 
 // Var along dimension
 inline Tensor var(const Tensor& self, int64_t dim, bool unbiased = true, bool keepdim = false) {
+    PT_HOST_FALLBACK(var, self, dim, unbiased, keepdim);
     // Compute mean along dim, then (x-mean)^2 sum / (N-1 or N)
     Tensor m = mean(self, dim, /*keepdim=*/true);
     // Expand mean to match self shape for broadcasting
@@ -824,6 +843,7 @@ inline Tensor std(const Tensor& self, int64_t dim, bool unbiased = true, bool ke
 
 // Product along dimension
 inline Tensor prod(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(prod, self, dim, keepdim);
     if (self.dtype() == c10::ScalarType::Bool) return prod(self.to(c10::ScalarType::Byte), dim, keepdim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -863,6 +883,7 @@ inline Tensor prod(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // All (logical AND)
 inline bool all(const Tensor& self) {
+    PT_HOST_FALLBACK(all, self);
     bool result = true;
 
     Tensor contiguous_self = self.contiguous();
@@ -882,6 +903,7 @@ inline bool all(const Tensor& self) {
 
 // Any (logical OR)
 inline bool any(const Tensor& self) {
+    PT_HOST_FALLBACK(any, self);
     bool result = false;
 
     Tensor contiguous_self = self.contiguous();
@@ -905,6 +927,7 @@ inline bool any(const Tensor& self) {
 
 // Sort along dimension
 inline std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, bool descending = false) {
+    PT_HOST_FALLBACK(sort, self, dim, descending);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -973,6 +996,7 @@ inline Tensor argsort(const Tensor& self, int64_t dim = -1, bool descending = fa
 // Topk
 inline std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_t dim = -1,
                                          bool largest = true, bool sorted = true) {
+    PT_HOST_FALLBACK(topk, self, k, dim, largest, sorted);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -1048,6 +1072,7 @@ inline std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_t di
 
 // Cumulative sum along dimension
 inline Tensor cumsum(const Tensor& self, int64_t dim) {
+    PT_HOST_FALLBACK(cumsum, self, dim);
     if (self.dtype() == c10::ScalarType::Bool) return cumsum(self.to(c10::ScalarType::Byte), dim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -1093,6 +1118,7 @@ inline Tensor cumsum(const Tensor& self, int64_t dim) {
 // ============================================================================
 
 inline Tensor logsumexp(const Tensor& self, int64_t dim, bool keepdim = false) {
+    PT_HOST_FALLBACK(logsumexp, self, dim, keepdim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
@@ -1159,6 +1185,7 @@ inline Tensor logsumexp(const Tensor& self, int64_t dim, bool keepdim = false) {
 
 // logsumexp over the entire tensor — convenience wrapper.
 inline Tensor logsumexp(const Tensor& self) {
+    PT_HOST_FALLBACK(logsumexp, self);
     Tensor flat = self.contiguous();
     // Fold to 1D via direct computation (avoid creating a temp via .view).
     Tensor result = empty({}, TensorOptions().dtype(self.dtype()).device(self.device()));
@@ -1188,6 +1215,7 @@ inline Tensor logsumexp(const Tensor& self) {
 
 // Cumulative product along dimension
 inline Tensor cumprod(const Tensor& self, int64_t dim) {
+    PT_HOST_FALLBACK(cumprod, self, dim);
     if (self.dtype() == c10::ScalarType::Bool) return cumprod(self.to(c10::ScalarType::Byte), dim);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;

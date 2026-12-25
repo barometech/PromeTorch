@@ -106,7 +106,7 @@ public:
                 if (!grad.defined()) continue;
                 auto* known_state = get_state<ASGDParamState>(param);
                 const bool validated = detail::validated(known_state, *param);
-                if (!validated) detail::check_param(*param, "ASGD");
+                if (!validated) detail::check_param(*param, "ASGD", /*supports_double=*/true, /*supports_cuda=*/true);
                 detail::check_grad(*param, grad, "ASGD");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);

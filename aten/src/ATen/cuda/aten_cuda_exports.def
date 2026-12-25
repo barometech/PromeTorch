@@ -41,6 +41,7 @@ EXPORTS
 ?launch_flash_decode_fp16@cuda@at@@YAXPEBMPEBX1PEAM222HHHHMPEAUCUstream_st@@@Z
 ?launch_flash_decode_fp16_graph@cuda@at@@YAXPEBMPEBX1PEAM222HHHPEB_JHMPEAUCUstream_st@@@Z
 ?launch_flash_decode_graph@cuda@at@@YAXPEBM00PEAM111HHHPEB_JHMPEAUCUstream_st@@@Z
+?launch_float_to_bool@cuda@at@@YAXPEBMPEA_N_JPEAUCUstream_st@@@Z
 ?launch_floor@cuda@at@@YAXPEBMPEAM_JPEAUCUstream_st@@@Z
 ?launch_fp16_gemv@cuda@at@@YAXPEBXPEBMPEAMHHPEAUCUstream_st@@@Z
 ?launch_fp16_kv_cache_write@cuda@at@@YAXPEBMPEAX_J22PEAUCUstream_st@@@Z
@@ -49,6 +50,7 @@ EXPORTS
 ?launch_ge@cuda@at@@YAXPEBM0PEAM_JPEAUCUstream_st@@@Z
 ?launch_ge_scalar@cuda@at@@YAXPEBMMPEAM_JPEAUCUstream_st@@@Z
 ?launch_gelu@cuda@at@@YAXPEBMPEAM_JPEAUCUstream_st@@@Z
+?launch_gelu_exact@cuda@at@@YAXPEBMPEAM_JPEAUCUstream_st@@@Z
 ?launch_gelu_fp16@cuda@at@@YAXPEBU__half@@PEAU3@_JPEAUCUstream_st@@@Z
 ?launch_gemm@cuda@at@@YAXPEBM0PEAMHHHMM_N2PEAUCUstream_st@@@Z
 ?launch_gemm_native@cuda@at@@YAXPEBM0PEAMHHHMM_N2PEAUCUstream_st@@@Z

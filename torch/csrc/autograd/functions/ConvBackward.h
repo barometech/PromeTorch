@@ -451,9 +451,9 @@ struct ConvTranspose2dBackward : public Node {
 
 #ifdef PT_USE_CUDA
         if (grad_on_cuda) {
-            if (grad_input.defined())  grad_input  = at::to_cuda(grad_input);
-            if (grad_weight.defined()) grad_weight = at::to_cuda(grad_weight);
-            if (grad_bias.defined())   grad_bias   = at::to_cuda(grad_bias);
+            if (grad_input.defined())  grad_input  = at::to_cuda_like(grad_input, grad_output);
+            if (grad_weight.defined()) grad_weight = at::to_cuda_like(grad_weight, grad_output);
+            if (grad_bias.defined())   grad_bias   = at::to_cuda_like(grad_bias, grad_output);
         }
 #endif
         return {grad_input, grad_weight, grad_bias};
@@ -595,9 +595,10 @@ struct BatchNorm2dBackward : public Node {
 
 #ifdef PT_USE_CUDA
         if (was_cuda) {
-            grad_input = at::to_cuda(grad_input);
-            if (grad_weight.defined()) grad_weight = at::to_cuda(grad_weight);
-            if (grad_bias.defined())   grad_bias   = at::to_cuda(grad_bias);
+            const Tensor& on = grads[0].is_cuda() ? grads[0] : saved_input_;
+            grad_input = at::to_cuda_like(grad_input, on);
+            if (grad_weight.defined()) grad_weight = at::to_cuda_like(grad_weight, on);
+            if (grad_bias.defined())   grad_bias   = at::to_cuda_like(grad_bias, on);
         }
 #endif
         return {grad_input, grad_weight, grad_bias};

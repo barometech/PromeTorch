@@ -215,15 +215,22 @@ struct ParamSignature {
     void reset() { impl = nullptr; }
 };
 
-// Zero-initialized state buffer with the parameter's shape and dtype (CPU;
-// CUDA-capable optimizers move it with at::to_cuda as before).
+// Zero-initialized state buffer with the parameter's shape, dtype and (CPU / CUDA) device.
 inline Tensor zeros_state(const Parameter& p) {
-    return at::zeros(p.sizes(), at::TensorOptions().dtype(p.data().dtype()));
+    at::TensorOptions options = at::TensorOptions().dtype(p.data().dtype());
+    if (p.data().is_cuda()) options = options.device(p.data().device());
+    return at::zeros(p.sizes(), options);
 }
 
 // An element-wise state buffer must match its parameter in shape and dtype and
 // be contiguous (e.g. after load_optimizer_state of another model's checkpoint).
-inline void check_state_buffer(const Tensor& t, const Parameter& p, const char* opt, const char* name) {
+// A state loaded from a checkpoint is moved to the parameter's device first.
+inline void check_state_buffer(Tensor& t, const Parameter& p, const char* opt, const char* name) {
+#ifdef PT_USE_CUDA
+    if (t.defined() && t.device() != p.data().device()) {
+        t = p.data().is_cuda() ? at::to_cuda_like(t, p.data()) : at::to_cpu(t);
+    }
+#endif
     PT_CHECK_MSG(t.defined() && t.sizes() == p.data().sizes() && t.dtype() == p.data().dtype() &&
                      t.is_contiguous(),
                  opt, ": optimizer state '", name,

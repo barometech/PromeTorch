@@ -111,12 +111,12 @@ public:
                 if (!grad.defined()) continue;
                 auto* known_state = get_state<AdafactorParamState>(param);
                 const bool validated = detail::validated(known_state, *param);
-                if (!validated) detail::check_param(*param, "Adafactor");
+                if (!validated) detail::check_param(*param, "Adafactor", /*supports_double=*/true, /*supports_cuda=*/true);
                 detail::check_grad(*param, grad, "Adafactor");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);
                 Tensor& pdata = pw.get();
-                const auto state_opts = at::TensorOptions().dtype(param->data().dtype());
+                const auto state_opts = at::TensorOptions().dtype(param->data().dtype()).device(param->data().device());
 
                 auto* state = known_state != nullptr ? known_state : get_or_create_state<AdafactorParamState>(param);
                 state->step++;

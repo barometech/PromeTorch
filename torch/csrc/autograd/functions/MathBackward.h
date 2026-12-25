@@ -51,7 +51,7 @@ inline Tensor pointwise_forward(const Tensor& self, const char* name, F f) {
         for (int64_t i = 0; i < n; ++i) od[i] = f(xd[i]);
     });
 #ifdef PT_USE_CUDA
-    if (on_cuda) out = at::to_cuda(out);
+    if (on_cuda) out = at::to_cuda_like(out, self);
 #endif
     return out;
 }
@@ -78,7 +78,7 @@ inline Tensor pointwise_backward(const Tensor& self, const Tensor& grad, const c
         for (int64_t i = 0; i < n; ++i) od[i] = f(xd[i], gd[i]);
     });
 #ifdef PT_USE_CUDA
-    if (on_cuda) out = at::to_cuda(out);
+    if (on_cuda) out = at::to_cuda_like(out, self.is_cuda() ? self : grad);
 #endif
     return out;
 }
@@ -1084,14 +1084,15 @@ struct CrossEntropyBackward : public Node {
         // grad = (softmax - onehot) * scale entirely on device.
         if (softmax_.is_cuda()) {
             int64_t total_cu = softmax_.numel() / num_classes_;
-            Tensor tgt_cu = targets_.is_cuda() ? targets_ : at::to_cuda(targets_);
+            Tensor tgt_cu = at::to_cuda_like(targets_, softmax_);
             float scale_cu = 1.0f;
             if (grad.defined() && grad.numel() == 1) {
                 Tensor g_cpu = grad.is_cuda() ? at::to_cpu(grad) : grad;
                 scale_cu = g_cpu.data_ptr<float>()[0];
             }
             scale_cu /= static_cast<float>(num_valid_ > 0 ? num_valid_ : 1);
-            Tensor grad_input_cu = at::empty_cuda(softmax_.sizes().vec());
+            const c10::cuda::CUDAGuard guard(softmax_.device().index());
+            Tensor grad_input_cu = at::empty_cuda_like(softmax_.sizes(), softmax_);
             at::cuda::launch_cross_entropy_backward(
                 softmax_.data_ptr<float>(), tgt_cu.data_ptr<float>(),
                 grad_input_cu.mutable_data_ptr<float>(),
@@ -1156,7 +1157,7 @@ struct CrossEntropyBackward : public Node {
         // Move result back to CUDA if saved tensors were on CUDA
 #ifdef PT_USE_CUDA
         if (output_cuda) {
-            grad_input = at::to_cuda(grad_input);
+            grad_input = at::to_cuda(grad_input, grad.defined() && grad.is_cuda() ? grad.device().index() : 0);
         }
 #endif
 
@@ -1236,8 +1237,10 @@ struct SiLUBackward : public Node {
 
 #ifdef PT_USE_CUDA
         // Device-side fast path: elementwise SiLU backward on GPU.
-        if (is_cuda && input_.is_cuda() && sigmoid_.is_cuda()) {
-            Tensor gi = at::empty_cuda(input_.sizes().vec());
+        if (at::cuda_ops::usable(grad, input_, sigmoid_) && grad.is_contiguous() &&
+            input_.is_contiguous() && sigmoid_.is_contiguous()) {
+            const c10::cuda::CUDAGuard guard(input_.device().index());
+            Tensor gi = at::empty_cuda_like(input_.sizes(), input_);
             at::cuda::launch_silu_backward(
                 grad.data_ptr<float>(), input_.data_ptr<float>(),
                 sigmoid_.data_ptr<float>(), gi.mutable_data_ptr<float>(),
@@ -1280,7 +1283,7 @@ struct SiLUBackward : public Node {
 
 #ifdef PT_USE_CUDA
         if (is_cuda) {
-            grad_input = at::to_cuda(grad_input);
+            grad_input = at::to_cuda_like(grad_input, grad);
         }
 #endif
 
@@ -1321,18 +1324,20 @@ struct RMSNormBackward : public Node {
 
 #ifdef PT_USE_CUDA
         // Device-side fast path: dx + dw kernels on GPU, dw accumulates in place.
-        if (is_cuda && input_.is_cuda() && weight_.is_cuda() && inv_rms_.is_cuda()) {
+        if (at::cuda_ops::usable_any_shape(grad_output, input_, weight_, inv_rms_) &&
+            grad_output.is_contiguous() && input_.is_contiguous() && weight_.is_contiguous()) {
+            const c10::cuda::CUDAGuard guard(input_.device().index());
             auto szs = input_.sizes().vec();
             int64_t Dn = szs.back();
             int64_t outer = input_.numel() / Dn;
-            Tensor grad_input_cu = at::empty_cuda(szs);
+            Tensor grad_input_cu = at::empty_cuda_like(szs, input_);
             auto* meta_cu = ensure_autograd_meta_impl(const_cast<Tensor&>(weight_));
             Tensor grad_w_cu;
             if (meta_cu->grad_) {
                 grad_w_cu = Tensor(meta_cu->grad_);
-                if (!grad_w_cu.is_cuda()) grad_w_cu = at::to_cuda(grad_w_cu);
+                grad_w_cu = at::to_cuda_like(grad_w_cu, input_).contiguous();
             } else {
-                grad_w_cu = at::empty_cuda({Dn});
+                grad_w_cu = at::empty_cuda_like({Dn}, input_);
                 at::cuda::launch_fill(grad_w_cu.mutable_data_ptr<float>(), 0.0f, Dn, nullptr);
             }
             at::cuda::launch_rmsnorm_backward(
@@ -1412,8 +1417,8 @@ struct RMSNormBackward : public Node {
         // Store weight gradient (move to CUDA if needed)
 #ifdef PT_USE_CUDA
         if (is_cuda) {
-            grad_weight = at::to_cuda(grad_weight);
-            grad_input = at::to_cuda(grad_input);
+            grad_weight = at::to_cuda_like(grad_weight, grad_output);
+            grad_input = at::to_cuda_like(grad_input, grad_output);
         }
 #endif
         meta->grad_ = grad_weight.getIntrusivePtr();
@@ -1477,12 +1482,14 @@ struct ParallelScanBackward : public Node {
 #ifdef PT_USE_CUDA
         // Device-side fast path: reverse scan entirely on GPU (no PCIe round-trip).
         // Kernel mirrors the CPU loop below 1:1.
-        if (is_cuda && gates_.is_cuda() && gate_logits_.is_cuda() && hidden_.is_cuda()) {
+        if (at::cuda_ops::usable(grad_output, gates_, gate_logits_, hidden_) && grad_output.is_contiguous() &&
+            gates_.is_contiguous() && gate_logits_.is_contiguous() && hidden_.is_contiguous()) {
+            const c10::cuda::CUDAGuard guard(gates_.device().index());
             auto szs = gates_.sizes().vec();
             int64_t Bc = szs[0], Tc = szs[1], Dc = szs[2];
-            Tensor bd_cuda = base_decay_.is_cuda() ? base_decay_ : at::to_cuda(base_decay_);
-            Tensor grad_x_cu = at::empty_cuda(szs);
-            Tensor grad_gl_cu = at::empty_cuda(szs);
+            Tensor bd_cuda = at::to_cuda_like(base_decay_, gates_);
+            Tensor grad_x_cu = at::empty_cuda_like(szs, gates_);
+            Tensor grad_gl_cu = at::empty_cuda_like(szs, gates_);
             if (fused_) {
                 // input_ holds RAW values; emits d_values + full d_gate_logits
                 at::cuda::launch_parallel_scan_backward_fused(
@@ -1584,8 +1591,8 @@ struct ParallelScanBackward : public Node {
         // Move results back to CUDA if needed
 #ifdef PT_USE_CUDA
         if (is_cuda) {
-            grad_x = at::to_cuda(grad_x);
-            grad_gate_logits = at::to_cuda(grad_gate_logits);
+            grad_x = at::to_cuda_like(grad_x, grad_output);
+            grad_gate_logits = at::to_cuda_like(grad_gate_logits, grad_output);
         }
 #endif
 
@@ -1634,13 +1641,14 @@ struct RotaryEmbeddingBackward : public Node {
 
 #ifdef PT_USE_CUDA
         // Device-side fast path (batch_first layout, matches PIR usage).
-        if (output_cuda && batch_first_) {
+        if (at::cuda_ops::usable(grad) && grad.is_contiguous() && batch_first_) {
+            const c10::cuda::CUDAGuard guard(grad.device().index());
             auto szs = grad.sizes().vec();
             int64_t Bc = szs[0];
             int64_t Dc = szs.back();
-            Tensor cos_cu = cos_cache_.is_cuda() ? cos_cache_ : at::to_cuda(cos_cache_);
-            Tensor sin_cu = sin_cache_.is_cuda() ? sin_cache_ : at::to_cuda(sin_cache_);
-            Tensor gi_cu = at::empty_cuda(szs);
+            Tensor cos_cu = at::to_cuda_like(cos_cache_, grad);
+            Tensor sin_cu = at::to_cuda_like(sin_cache_, grad);
+            Tensor gi_cu = at::empty_cuda_like(szs, grad);
             at::cuda::launch_rotary_backward(
                 grad.data_ptr<float>(), cos_cu.data_ptr<float>(),
                 sin_cu.data_ptr<float>(), gi_cu.mutable_data_ptr<float>(),
@@ -1693,7 +1701,7 @@ struct RotaryEmbeddingBackward : public Node {
         // Move result back to CUDA if needed
 #ifdef PT_USE_CUDA
         if (output_cuda) {
-            grad_input = at::to_cuda(grad_input);
+            grad_input = at::to_cuda_like(grad_input, grad);
         }
 #endif
 
@@ -1789,10 +1797,11 @@ struct EmbeddingBackward : public Node {
 
 #ifdef PT_USE_CUDA
         // Device-side fast path: atomicAdd scatter into the GPU gradient.
-        if (grad_output.is_cuda() && weight_device_.is_cuda()) {
-            Tensor idx_cu = indices_.is_cuda() ? indices_ : at::to_cuda(indices_);
+        if (at::cuda_ops::usable(grad_output) && weight_device_ == grad_output.device()) {
+            const c10::cuda::CUDAGuard guard(weight_device_.index());
+            Tensor idx_cu = at::to_cuda_like(indices_, grad_output).contiguous();
             Tensor g_cu = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
-            Tensor gw_cu = at::empty_cuda({num_embeddings_, embedding_dim_});
+            Tensor gw_cu = at::empty_cuda_like({num_embeddings_, embedding_dim_}, grad_output);
             at::cuda::launch_fill(gw_cu.mutable_data_ptr<float>(), 0.0f,
                                   num_embeddings_ * embedding_dim_, nullptr);
             at::cuda::launch_embedding_backward(
@@ -1829,7 +1838,7 @@ struct EmbeddingBackward : public Node {
         }
 
 #ifdef PT_USE_CUDA
-        if (weight_device_.is_cuda()) grad_weight = at::to_cuda(grad_weight);
+        if (weight_device_.is_cuda()) grad_weight = at::to_cuda(grad_weight, weight_device_.index());
 #endif
         return {grad_weight};
     }

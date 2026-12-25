@@ -34,7 +34,7 @@ struct IndexWithTensorBackward : public Node {
         if (!grad.defined()) return {Tensor()};
 
         // Create zero tensor with original shape
-        Tensor grad_self = at::zeros(self_sizes_, at::TensorOptions().dtype(dtype_));
+        Tensor grad_self = at::zeros(self_sizes_, at::TensorOptions().dtype(dtype_).device(grad.device()));
 
         // Scatter-add gradient back to original positions
         // Need to reshape index to match grad's shape for scatter_add
@@ -92,7 +92,7 @@ struct BooleanIndexBackward : public Node {
         auto& grad = grads[0];
         if (!grad.defined()) return {Tensor()};
 
-        Tensor grad_self = at::zeros(self_sizes_, at::TensorOptions().dtype(dtype_));
+        Tensor grad_self = at::zeros(self_sizes_, at::TensorOptions().dtype(dtype_).device(grad.device()));
         at::native::boolean_index_put_(grad_self, mask_, grad);
 
         return {grad_self};

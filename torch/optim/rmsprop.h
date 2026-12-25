@@ -100,7 +100,7 @@ public:
                 if (!grad.defined()) continue;
                 auto* known_state = get_state<RMSpropParamState>(param);
                 const bool validated = detail::validated(known_state, *param);
-                if (!validated) detail::check_param(*param, "RMSprop");
+                if (!validated) detail::check_param(*param, "RMSprop", /*supports_double=*/true, /*supports_cuda=*/true);
                 detail::check_grad(*param, grad, "RMSprop");
                 grad = grad.contiguous();
                 detail::ContiguousParam pw(*param);

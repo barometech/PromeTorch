@@ -353,7 +353,7 @@ public:
                         padding_[0], padding_[1]);
                 }
 #endif
-                return at::cuda_ops::max_pool2d_forward(
+                if (at::cuda_ops::usable(input)) return at::cuda_ops::max_pool2d_forward(
                     input,
                     static_cast<int>(kernel_size_[0]), static_cast<int>(kernel_size_[1]),
                     static_cast<int>(stride_[0]), static_cast<int>(stride_[1]),

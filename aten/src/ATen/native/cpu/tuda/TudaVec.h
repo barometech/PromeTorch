@@ -186,7 +186,7 @@ struct Vec4 {
     Vec4 reciprocal() const { return {1.0f/v[0], 1.0f/v[1], 1.0f/v[2], 1.0f/v[3]}; }
     Vec4 ceil() const { return {std::ceil(v[0]), std::ceil(v[1]), std::ceil(v[2]), std::ceil(v[3])}; }
     Vec4 floor() const { return {std::floor(v[0]), std::floor(v[1]), std::floor(v[2]), std::floor(v[3])}; }
-    Vec4 round() const { return {std::round(v[0]), std::round(v[1]), std::round(v[2]), std::round(v[3])}; }
+    Vec4 round() const { return {std::nearbyint(v[0]), std::nearbyint(v[1]), std::nearbyint(v[2]), std::nearbyint(v[3])}; }
 
     float hsum() const { return v[0]+v[1]+v[2]+v[3]; }
 
@@ -240,7 +240,7 @@ struct Vec4 {
     Vec4 reciprocal() const { return {1.0f/v[0], 1.0f/v[1], 1.0f/v[2], 1.0f/v[3]}; }
     Vec4 ceil() const { return {std::ceil(v[0]), std::ceil(v[1]), std::ceil(v[2]), std::ceil(v[3])}; }
     Vec4 floor() const { return {std::floor(v[0]), std::floor(v[1]), std::floor(v[2]), std::floor(v[3])}; }
-    Vec4 round() const { return {std::round(v[0]), std::round(v[1]), std::round(v[2]), std::round(v[3])}; }
+    Vec4 round() const { return {std::nearbyint(v[0]), std::nearbyint(v[1]), std::nearbyint(v[2]), std::nearbyint(v[3])}; }
 
     float hsum() const { return v[0]+v[1]+v[2]+v[3]; }
 
@@ -284,7 +284,7 @@ struct Vec1 {
     Vec1 reciprocal() const { return Vec1(1.0f / val); }
     Vec1 ceil() const { return Vec1(std::ceil(val)); }
     Vec1 floor() const { return Vec1(std::floor(val)); }
-    Vec1 round() const { return Vec1(std::round(val)); }
+    Vec1 round() const { return Vec1(std::nearbyint(val)); }
 
     float hsum() const { return val; }
 

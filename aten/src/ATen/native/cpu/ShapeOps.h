@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include <numeric>
@@ -93,6 +94,7 @@ inline Tensor reshape(const Tensor& self, c10::IntArrayRef sizes) {
 
 inline Tensor flatten(const Tensor& self, int64_t start_dim = 0, int64_t end_dim = -1) {
     int64_t ndim = self.dim();
+    if (ndim == 0) return reshape(self, {1});   // as PyTorch
 
     if (start_dim < 0) start_dim += ndim;
     if (end_dim < 0) end_dim += ndim;
@@ -415,6 +417,7 @@ inline Tensor expand(const Tensor& self, c10::IntArrayRef sizes) {
 // ============================================================================
 
 inline Tensor repeat(const Tensor& self, c10::IntArrayRef repeats) {
+    PT_HOST_FALLBACK(repeat, self, repeats);
     int64_t ndim = self.dim();
     int64_t ndim_repeats = static_cast<int64_t>(repeats.size());
 
@@ -472,17 +475,13 @@ inline Tensor contiguous(const Tensor& self) {
     }
 
 #ifdef PT_USE_CUDA
-    bool is_cuda = self.is_cuda();
-#endif
-
-#ifdef PT_USE_CUDA
     // Fast path for CUDA transposed 2D tensors - use GPU transpose kernel.
     // A02/R07 fix: launch_transpose is a float32 kernel (float* args, 4-byte element stride).
     // Previously ANY dtype entered here, so Half/BF16 were read past the buffer (OOB) and
     // Double/Int were transposed with the wrong element size (silent corruption). Restrict the
     // fast path to Float; every other dtype falls through to the dtype-correct CPU-bounce path
     // below (PT_DISPATCH_ALL_TYPES stride copy).
-    if (is_cuda && self.dtype() == c10::ScalarType::Float && self.dim() == 2 &&
+    if (self.is_cuda() && self.numel() > 0 && self.dtype() == c10::ScalarType::Float && self.dim() == 2 &&
         self.stride(0) == 1 && self.stride(1) == self.size(0)) {
         // This is a simple 2D transpose: physical [N, K] -> logical [K, N]
         // Use CUDA transpose kernel (no CPU roundtrip!)
@@ -514,6 +513,7 @@ inline Tensor contiguous(const Tensor& self) {
         );
         Tensor result(impl);
 
+        const c10::cuda::CUDAGuard guard(dev_index);
         at::cuda::launch_transpose(
             self.data_ptr<float>(), result.mutable_data_ptr<float>(),
             static_cast<int>(phys_rows), static_cast<int>(phys_cols), nullptr);
@@ -528,28 +528,26 @@ inline Tensor contiguous(const Tensor& self) {
     }
 #endif
 
-    // CPU fallback for non-transposed or non-CUDA tensors
-    // IMPORTANT: Save original strides BEFORE to_cpu (to_cpu creates contiguous strides!)
-    auto original_strides = self.strides().vec();
-    auto original_sizes = self.sizes().vec();
-
-    Tensor self_cpu = self;
 #ifdef PT_USE_CUDA
-    if (is_cuda) {
-        // Move raw data to CPU (preserving physical layout)
-        self_cpu = at::to_cpu(self);
+    if (self.is_cuda()) {   // any other layout: to_cpu() gathers the elements in logical order
+        Tensor result = at::to_cuda(at::to_cpu(self), self.device().index());
+        if (self.requires_grad()) result.set_requires_grad(true);
+        return result;
     }
 #endif
 
-    Tensor result = empty(original_sizes, TensorOptions().dtype(self_cpu.dtype()));
+    const auto original_strides = self.strides().vec();
+    const auto original_sizes = self.sizes().vec();
 
-    // Copy data in contiguous order using ORIGINAL strides (not self_cpu strides!)
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_cpu.dtype(), "contiguous", [&] {
-        const scalar_t* src = self_cpu.data_ptr<scalar_t>();
+    Tensor result = empty(original_sizes, TensorOptions().dtype(self.dtype()));
+
+    // Copy data in contiguous order using ORIGINAL strides (not self strides!)
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "contiguous", [&] {
+        const scalar_t* src = self.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
 
         int64_t ndim = static_cast<int64_t>(original_sizes.size());
-        int64_t total = self_cpu.numel();
+        int64_t total = self.numel();
 
         // Use strided copy with ORIGINAL strides
 
@@ -568,12 +566,6 @@ inline Tensor contiguous(const Tensor& self) {
         }
     });
 
-    // Move result back to GPU if original was on GPU
-#ifdef PT_USE_CUDA
-    if (is_cuda) {
-        result = at::to_cuda(result);
-    }
-#endif
 
     if (self.requires_grad()) {
         result.set_requires_grad(true);
@@ -679,9 +671,8 @@ inline Tensor clone(const Tensor& self) {
 #ifdef PT_USE_CUDA
     if (self.is_cuda()) {
         if (self.is_contiguous()) {
-            Tensor result = at::empty_cuda(self.sizes().vec(), self.dtype(), self.device().index());
-            // Use CUDA copy
-            at::cuda::launch_copy(self.data_ptr<float>(), result.mutable_data_ptr<float>(), self.numel(), nullptr);
+            Tensor result = at::empty_cuda(self.sizes(), self.dtype(), self.device().index());
+            at::cuda_copy_(result, self);
             if (self.requires_grad()) {
                 result.set_requires_grad(true);
             }
@@ -769,6 +760,7 @@ inline std::vector<Tensor> chunk(const Tensor& self, int64_t chunks, int64_t dim
 // ============================================================================
 
 inline Tensor cat(const std::vector<Tensor>& tensors, int64_t dim = 0) {
+    PT_HOST_FALLBACK(cat, tensors, dim);
     PT_CHECK_MSG(!tensors.empty(), "cat: empty tensor list");
 
     const Tensor& first = tensors[0];
@@ -860,6 +852,7 @@ inline Tensor stack(const std::vector<Tensor>& tensors, int64_t dim = 0) {
 // ============================================================================
 
 inline Tensor flip(const Tensor& self, c10::IntArrayRef dims) {
+    PT_HOST_FALLBACK(flip, self, dims);
     Tensor input = self.contiguous();
     Tensor result = empty(input.sizes(), TensorOptions().dtype(input.dtype()).device(input.device()));
 
@@ -908,6 +901,7 @@ inline Tensor flip(const Tensor& self, c10::IntArrayRef dims) {
 // ============================================================================
 
 inline Tensor roll(const Tensor& self, c10::IntArrayRef shifts, c10::IntArrayRef dims) {
+    PT_HOST_FALLBACK(roll, self, shifts, dims);
     PT_CHECK_MSG(shifts.size() == dims.size(),
         "roll: shifts and dims must have the same size");
 
@@ -1012,6 +1006,7 @@ inline std::vector<Tensor> meshgrid(const std::vector<Tensor>& tensors, const st
 // ============================================================================
 
 inline Tensor repeat_interleave(const Tensor& self, int64_t repeats, int64_t dim = 0) {
+    PT_HOST_FALLBACK(repeat_interleave, self, repeats, dim);
     if (dim < 0) dim += self.dim();
     PT_CHECK(dim >= 0 && dim < self.dim());
 
@@ -1069,6 +1064,7 @@ inline std::tuple<Tensor, Tensor, Tensor> unique(
     bool return_inverse = false,
     bool return_counts = false
 ) {
+    PT_HOST_FALLBACK(unique, self, sorted, return_inverse, return_counts);
     Tensor input = self.contiguous();
     int64_t n = input.numel();
 
@@ -1177,6 +1173,7 @@ inline Tensor unfold_im2col(const Tensor& input,
                             std::array<int64_t, 2> dilation = {1, 1},
                             std::array<int64_t, 2> padding = {0, 0},
                             std::array<int64_t, 2> stride = {1, 1}) {
+    PT_HOST_FALLBACK(unfold_im2col, input, kernel_size, dilation, padding, stride);
     PT_CHECK_MSG(input.dim() == 4, "unfold requires 4D input (N, C, H, W)");
 
     Tensor inp = input.contiguous();
@@ -1249,6 +1246,7 @@ inline Tensor fold_col2im(const Tensor& input,
                           std::array<int64_t, 2> dilation = {1, 1},
                           std::array<int64_t, 2> padding = {0, 0},
                           std::array<int64_t, 2> stride = {1, 1}) {
+    PT_HOST_FALLBACK(fold_col2im, input, output_size, kernel_size, dilation, padding, stride);
     PT_CHECK_MSG(input.dim() == 3, "fold requires 3D input (N, C*kH*kW, L)");
 
     Tensor inp = input.contiguous();

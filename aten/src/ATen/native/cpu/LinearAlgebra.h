@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "aten/src/ATen/native/cpu/ReduceOps.h"
@@ -24,6 +25,7 @@ namespace native {
 // ============================================================================
 
 inline Tensor mm(const Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK(mm, self, other);
 #ifdef PT_USE_NMQUAD
     // NM QUAD dispatch: if either tensor is on nmquad device
     if (self.is_nmquad() || other.is_nmquad()) {
@@ -144,6 +146,7 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
 // ============================================================================
 
 inline Tensor mv(const Tensor& self, const Tensor& vec) {
+    PT_HOST_FALLBACK(mv, self, vec);
     // FAST PATH: trusted tensors skip contiguous().
     // A02 fix: trusted does not promise shape. Validate matrix/vector rank and the inner
     // dimension here too, otherwise a mismatched vector length read past vec's storage
@@ -208,6 +211,7 @@ inline Tensor mv(const Tensor& self, const Tensor& vec) {
 // ============================================================================
 
 inline Tensor bmm(const Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK(bmm, self, other);
     PT_CHECK_MSG(self.dim() == 3, "bmm requires 3D tensors");
     PT_CHECK_MSG(other.dim() == 3, "bmm requires 3D tensors");
     PT_CHECK_MSG(self.size(0) == other.size(0),
@@ -274,6 +278,7 @@ inline Tensor bmm(const Tensor& self, const Tensor& other) {
 // ============================================================================
 
 inline Tensor dot(const Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK(dot, self, other);
     PT_CHECK_MSG(self.dim() == 1, "dot requires 1D tensors");
     PT_CHECK_MSG(other.dim() == 1, "dot requires 1D tensors");
     PT_CHECK_MSG(self.size(0) == other.size(0),
@@ -454,6 +459,7 @@ inline Tensor matmul(const Tensor& self, const Tensor& other) {
 // ============================================================================
 
 inline Tensor outer(const Tensor& self, const Tensor& other) {
+    PT_HOST_FALLBACK(outer, self, other);
     PT_CHECK_MSG(self.dim() == 1, "outer requires 1D tensors");
     PT_CHECK_MSG(other.dim() == 1, "outer requires 1D tensors");
 
@@ -494,6 +500,7 @@ inline Tensor addmm(
     Scalar beta = 1,
     Scalar alpha = 1
 ) {
+    PT_HOST_FALLBACK(addmm, self, mat1, mat2, beta, alpha);
     PT_CHECK_MSG(self.dim() <= 2, "addmm: self must be at most 2D");
     PT_CHECK_MSG(mat1.dim() == 2, "addmm: mat1 must be 2D");
     PT_CHECK_MSG(mat2.dim() == 2, "addmm: mat2 must be 2D");
@@ -904,8 +911,15 @@ inline Tensor einsum(const std::string& equation, const std::vector<Tensor>& ten
 struct LUResult {
     Tensor L, U, P;
 };
+#ifdef PT_USE_CUDA
+inline LUResult to_device_result(LUResult r, int device) {
+    for (Tensor* t : {&r.L, &r.U, &r.P}) if (t->defined()) *t = at::to_cuda(*t, device);
+    return r;
+}
+#endif
 
 inline LUResult lu(const Tensor& self) {
+    PT_HOST_FALLBACK(lu, self);
     PT_CHECK_MSG(self.dim() == 2, "lu requires 2D tensor");
     PT_CHECK_MSG(self.size(0) == self.size(1), "lu requires square matrix");
 
@@ -984,6 +998,7 @@ inline LUResult lu(const Tensor& self) {
 // ============================================================================
 
 inline Tensor inverse(const Tensor& self) {
+    PT_HOST_FALLBACK(inverse, self);
     PT_CHECK_MSG(self.dim() == 2, "inverse requires 2D tensor");
     PT_CHECK_MSG(self.size(0) == self.size(1), "inverse requires square matrix");
 
@@ -1044,6 +1059,7 @@ inline Tensor inverse(const Tensor& self) {
 // ============================================================================
 
 inline Tensor solve(const Tensor& A, const Tensor& b) {
+    PT_HOST_FALLBACK(solve, A, b);
     PT_CHECK_MSG(A.dim() == 2, "solve requires 2D matrix A");
     PT_CHECK_MSG(A.size(0) == A.size(1), "solve requires square matrix A");
     // A02: b was read through A's scalar_t (Float b under a Double A: OOB read); PyTorch
@@ -1115,6 +1131,7 @@ inline Tensor solve(const Tensor& A, const Tensor& b) {
 // ============================================================================
 
 inline Tensor det(const Tensor& self) {
+    PT_HOST_FALLBACK(det, self);
     PT_CHECK_MSG(self.dim() == 2, "det requires 2D tensor");
     PT_CHECK_MSG(self.size(0) == self.size(1), "det requires square matrix");
 
@@ -1174,6 +1191,7 @@ inline Tensor det(const Tensor& self) {
 // ============================================================================
 
 inline Tensor cholesky(const Tensor& self, bool upper = false) {
+    PT_HOST_FALLBACK(cholesky, self, upper);
     PT_CHECK_MSG(self.dim() == 2, "cholesky requires 2D tensor");
     PT_CHECK_MSG(self.size(0) == self.size(1), "cholesky requires square matrix");
 
@@ -1214,8 +1232,15 @@ inline Tensor cholesky(const Tensor& self, bool upper = false) {
 struct QRResult {
     Tensor Q, R;
 };
+#ifdef PT_USE_CUDA
+inline QRResult to_device_result(QRResult r, int device) {
+    for (Tensor* t : {&r.Q, &r.R}) if (t->defined()) *t = at::to_cuda(*t, device);
+    return r;
+}
+#endif
 
 inline QRResult qr(const Tensor& self) {
+    PT_HOST_FALLBACK(qr, self);
     PT_CHECK_MSG(self.dim() == 2, "qr requires 2D tensor");
 
     int64_t m = self.size(0);
@@ -1284,6 +1309,7 @@ inline QRResult qr(const Tensor& self) {
 // ============================================================================
 
 inline Tensor trace(const Tensor& self) {
+    PT_HOST_FALLBACK(trace, self);
     PT_CHECK_MSG(self.dim() == 2, "trace requires 2D tensor");
 
     int64_t n = std::min(self.size(0), self.size(1));
@@ -1363,6 +1389,7 @@ inline Tensor matrix_norm(const Tensor& self, double ord = 2.0) {
 inline Tensor pinverse(const Tensor& self, double rcond);   // defined below (used by lstsq)
 
 inline Tensor lstsq(const Tensor& A, const Tensor& b) {
+    PT_HOST_FALLBACK(lstsq, A, b);
     PT_CHECK_MSG(A.dim() == 2, "lstsq: A must be 2D");
     PT_CHECK_MSG(b.dim() == 1 || b.dim() == 2, "lstsq: b must be 1D or 2D");
     // A02: b was read through A's scalar_t (OOB read for a narrower b).
@@ -1433,8 +1460,15 @@ inline Tensor lstsq(const Tensor& A, const Tensor& b) {
 struct SVDResult {
     Tensor U, S, Vh;
 };
+#ifdef PT_USE_CUDA
+inline SVDResult to_device_result(SVDResult r, int device) {
+    for (Tensor* t : {&r.U, &r.S, &r.Vh}) if (t->defined()) *t = at::to_cuda(*t, device);
+    return r;
+}
+#endif
 
 inline SVDResult svd(const Tensor& self, bool full_matrices = true) {
+    PT_HOST_FALLBACK(svd, self, full_matrices);
     PT_CHECK_MSG(self.dim() == 2, "svd requires 2D tensor");
 
     int64_t m = self.size(0);
@@ -1629,6 +1663,7 @@ inline SVDResult svd(const Tensor& self, bool full_matrices = true) {
 // ============================================================================
 
 inline Tensor pinverse(const Tensor& self, double rcond = 1e-15) {
+    PT_HOST_FALLBACK(pinverse, self, rcond);
     PT_CHECK_MSG(self.dim() == 2, "pinverse requires 2D tensor");
     // A02: an empty matrix has an empty pseudo-inverse of the transposed shape (PyTorch:
     // pinv([0,3]) -> [3,0]); the SVD path read S[0] of a 0-element S (null dereference).
@@ -1684,8 +1719,15 @@ struct EigResult {
     Tensor eigenvalues;
     Tensor eigenvectors;
 };
+#ifdef PT_USE_CUDA
+inline EigResult to_device_result(EigResult r, int device) {
+    for (Tensor* t : {&r.eigenvalues, &r.eigenvectors}) if (t->defined()) *t = at::to_cuda(*t, device);
+    return r;
+}
+#endif
 
 inline EigResult eig(const Tensor& self) {
+    PT_HOST_FALLBACK(eig, self);
     PT_CHECK_MSG(self.dim() == 2, "eig requires 2D tensor");
     PT_CHECK_MSG(self.size(0) == self.size(1), "eig requires square matrix");
 
@@ -1863,6 +1905,7 @@ inline SVDResult randomized_svd(const Tensor& self, int64_t k,
 
 inline SVDResult lanczos_svd(const Tensor& self, int64_t k,
                              int64_t max_iter = 100, double tol = 1e-6) {
+    PT_HOST_FALLBACK(lanczos_svd, self, k, max_iter, tol);
     PT_CHECK_MSG(self.dim() == 2, "lanczos_svd requires 2D tensor");
 
     int64_t m = self.size(0);
@@ -2106,6 +2149,7 @@ inline SVDResult svd_fast(const Tensor& self, int64_t k = -1,
 // ============================================================================
 
 inline Tensor low_rank_approx(const Tensor& self, int64_t k) {
+    PT_HOST_FALLBACK(low_rank_approx, self, k);
     PT_CHECK_MSG(self.dim() == 2, "low_rank_approx requires 2D tensor");
     PT_CHECK_MSG(k > 0, "low_rank_approx: k must be positive, got ", k);
     PT_CHECK_MSG(k <= std::min(self.size(0), self.size(1)),
@@ -2157,8 +2201,15 @@ struct CompressedWeight {
         return mm(A, B);  // [m, n]
     }
 };
+#ifdef PT_USE_CUDA
+inline CompressedWeight to_device_result(CompressedWeight r, int device) {
+    for (Tensor* t : {&r.A, &r.B}) if (t->defined()) *t = at::to_cuda(*t, device);
+    return r;
+}
+#endif
 
 inline CompressedWeight compress_weight(const Tensor& W, int64_t rank) {
+    PT_HOST_FALLBACK(compress_weight, W, rank);
     PT_CHECK_MSG(W.dim() == 2, "compress_weight requires 2D weight tensor");
     PT_CHECK_MSG(rank > 0, "compress_weight: rank must be positive, got ", rank);
     PT_CHECK_MSG(rank <= std::min(W.size(0), W.size(1)),

@@ -827,7 +827,7 @@ inline void Engine::backward(
 #endif
 #ifdef PT_USE_CUDA
         if (output.is_cuda()) {
-            ones = at::to_cuda(ones);
+            ones = at::to_cuda_like(ones, output);
         }
 #endif
         grads.push_back(ones);
@@ -890,7 +890,7 @@ inline variable_list Engine::grad(
 #endif
 #ifdef PT_USE_CUDA
             if (outputs[i].is_cuda()) {
-                ones = at::to_cuda(ones);
+                ones = at::to_cuda_like(ones, outputs[i]);
             }
 #endif
             grads.push_back(ones);
@@ -970,7 +970,7 @@ inline void backward(
 #endif
 #ifdef PT_USE_CUDA
             if (tensors[i].is_cuda()) {
-                ones = at::to_cuda(ones);
+                ones = at::to_cuda_like(ones, tensors[i]);
             }
 #endif
             grads.push_back(ones);
