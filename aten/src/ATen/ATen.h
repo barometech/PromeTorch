@@ -236,6 +236,7 @@ inline Scalar Tensor::item() const {
 #ifdef PT_USE_CUDA
     if (is_cuda()) return to_cpu(*this).item();
 #endif
+    if (at::detail::ReducedScan::is_reduced(*this)) return to(c10::ScalarType::Float).item();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         // Emulator: data is host RAM, can read directly
@@ -334,37 +335,10 @@ inline Tensor& Tensor::copy_(const Tensor& src) {
         if (nbytes() != 0) std::memcpy(data_ptr(), src.data_ptr(), nbytes());   // A02: empty -> null data
     } else {
         // Stride-aware copy. It only moves bytes, so any dtype of a given width will do.
-        const size_t item = c10::elementSize(dtype());
-        auto run = [&](auto unit) {
-            using T = decltype(unit);
-            const Tensor from = storage().unsafeGetStorageImpl() == src.storage().unsafeGetStorageImpl()
-                ? src.clone() : src;   // overlapping views
-            T* d = static_cast<T*>(data_ptr());
-            const T* s = static_cast<const T*>(from.data_ptr());
-            const auto sz = sizes(), ds = strides(), ss = from.strides();
-            const int64_t nd = dim();
-            const int64_t inner = nd ? sz[nd - 1] : 1;
-            const int64_t di = nd ? ds[nd - 1] : 0, si = nd ? ss[nd - 1] : 0;
-            std::vector<int64_t> idx(static_cast<size_t>(nd), 0);
-            for (int64_t left = numel(); left > 0; left -= inner) {
-                for (int64_t k = 0; k < inner; ++k) d[k * di] = s[k * si];
-                for (int64_t k = nd - 2; k >= 0; --k) {
-                    d += ds[k]; s += ss[k];
-                    if (++idx[k] < sz[k]) break;
-                    d -= ds[k] * sz[k]; s -= ss[k] * sz[k];
-                    idx[k] = 0;
-                }
-            }
-        };
-        struct Wide { uint64_t v[2]; };
-        switch (item) {
-            case 1:  run(uint8_t()); break;
-            case 2:  run(uint16_t()); break;
-            case 4:  run(uint32_t()); break;
-            case 8:  run(uint64_t()); break;
-            case 16: run(Wide()); break;
-            default: PT_ERROR("copy_: unsupported dtype ", c10::toString(dtype()));
-        }
+        const Tensor from = storage().unsafeGetStorageImpl() == src.storage().unsafeGetStorageImpl()
+            ? src.clone() : src;   // overlapping views
+        native::detail::strided_copy(c10::elementSize(dtype()), data_ptr(), from.data_ptr(), dim(),
+                                     sizes().data(), strides().data(), from.strides().data());
     }
     return *this;
 }
@@ -1897,8 +1871,8 @@ inline void Tensor::print(std::ostream& os) const {
     if (numel() <= 20) {
         // A02: print in logical order; a linear read of a view printed physical order and, for
         // a zero-stride expanded tensor, read past its storage.
-        const Tensor printable = (is_cuda() ? to_cpu(*this) : *this).contiguous();
-        PT_DISPATCH_ALL_TYPES_AND_BOOL(dtype(), "print", [&] {
+        const Tensor printable = at::detail::widen(is_cuda() ? to_cpu(*this) : *this).contiguous();
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(printable.dtype(), "print", [&] {
             const scalar_t* data = printable.data_ptr<scalar_t>();
             os << "[";
             for (int64_t i = 0; i < numel(); ++i) {

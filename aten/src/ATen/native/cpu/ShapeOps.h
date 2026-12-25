@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aten/src/ATen/native/cpu/StridedCopy.h"
 #include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
@@ -536,36 +537,9 @@ inline Tensor contiguous(const Tensor& self) {
     }
 #endif
 
-    const auto original_strides = self.strides().vec();
-    const auto original_sizes = self.sizes().vec();
-
-    Tensor result = empty(original_sizes, TensorOptions().dtype(self.dtype()));
-
-    // Copy data in contiguous order using ORIGINAL strides (not self strides!)
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "contiguous", [&] {
-        const scalar_t* src = self.data_ptr<scalar_t>();
-        scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
-        int64_t ndim = static_cast<int64_t>(original_sizes.size());
-        int64_t total = self.numel();
-
-        // Use strided copy with ORIGINAL strides
-
-        for (int64_t i = 0; i < total; ++i) {
-            // Convert contiguous index to strided index using original strides
-            int64_t remaining = i;
-            int64_t src_idx = 0;
-
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                int64_t idx_in_dim = remaining % original_sizes[d];
-                remaining /= original_sizes[d];
-                src_idx += idx_in_dim * original_strides[d];
-            }
-
-            dst[i] = src[src_idx];
-        }
-    });
-
+    Tensor result = empty(self.sizes(), TensorOptions().dtype(self.dtype()));
+    detail::strided_copy(c10::elementSize(self.dtype()), result.data_ptr(), self.data_ptr(), self.dim(),
+                         self.sizes().data(), result.strides().data(), self.strides().data());
 
     if (self.requires_grad()) {
         result.set_requires_grad(true);
@@ -623,37 +597,8 @@ inline Tensor contiguous(const Tensor& self, c10::MemoryFormat memory_format) {
     // Set channels-last strides
     result.unsafeGetTensorImpl()->set_sizes_and_strides(self.sizes(), new_strides);
 
-    // Copy data from source using strided access
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "contiguous_channels_last", [&] {
-        const scalar_t* src = self.data_ptr<scalar_t>();
-        scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
-        int64_t total = self.numel();
-
-        for (int64_t i = 0; i < total; ++i) {
-            // Convert from dst (channels-last) linear index to multi-dim coords
-            int64_t remaining = i;
-            int64_t src_idx = 0;
-            int64_t dst_idx = 0;
-
-            // Compute multi-dim coords from dst's linear traversal order
-            // For channels-last, the traversal goes N, H, W, C
-            // We need to convert this to source strides
-            std::vector<int64_t> coords(ndim);
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                // Traverse in order of decreasing dst stride
-                coords[d] = remaining % self.size(d);
-                remaining /= self.size(d);
-            }
-
-            for (int64_t d = 0; d < ndim; ++d) {
-                src_idx += coords[d] * self.stride(d);
-                dst_idx += coords[d] * new_strides[d];
-            }
-
-            dst[dst_idx] = src[src_idx];
-        }
-    });
+    detail::strided_copy(c10::elementSize(self.dtype()), result.data_ptr(), self.data_ptr(), ndim,
+                         self.sizes().data(), new_strides.data(), self.strides().data());
 
     if (self.requires_grad()) {
         result.set_requires_grad(true);

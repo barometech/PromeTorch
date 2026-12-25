@@ -60,7 +60,7 @@ inline Tensor _pack_cudnn_rnn_params(
     size_t bytes = at::cudnn::cudnn_rnn_flat_params_size(cfg);
     int64_t nelem = static_cast<int64_t>(bytes / sizeof(float));
     Tensor flat = at::empty({nelem},
-        at::TensorOptions().dtype(c10::ScalarType::Float).device(c10::kCUDA()));
+        at::TensorOptions().dtype(c10::ScalarType::Float).device(W_ih_list.at(0).device()));
     cudaMemset(flat.mutable_data_ptr<void>(), 0, bytes);
 
     int dirs = cfg.num_directions();

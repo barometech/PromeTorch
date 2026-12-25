@@ -125,21 +125,13 @@ inline bool unscale_cpu_kernel(const T* src, T* dst, int64_t n, Acc inv) {
 // Throws (before anything is modified) if `grad` cannot be unscaled.
 inline void check_grad_supported(const at::Tensor& grad) {
     const auto dt = grad.dtype();
-    if (grad.is_cpu()) {
+    if (grad.is_cpu() || grad.is_cuda()) {
         PT_CHECK_MSG(dt == c10::ScalarType::Float || dt == c10::ScalarType::Double ||
                      dt == c10::ScalarType::Half || dt == c10::ScalarType::BFloat16,
                      "GradScaler: unsupported gradient dtype ", c10::toString(dt),
-                     " (supported on CPU: Float, Double, Half, BFloat16)");
+                     " (supported: Float, Double, Half, BFloat16)");
         return;
     }
-#ifdef PT_USE_CUDA
-    if (grad.is_cuda()) {
-        PT_CHECK_MSG(dt == c10::ScalarType::Float,
-                     "GradScaler: unscaling ", c10::toString(dt),
-                     " gradients on CUDA is not supported (Float32 only)");
-        return;
-    }
-#endif
     PT_CHECK_MSG(false, "GradScaler: gradients on device ", grad.device().str(),
                  " are not supported");
 }
@@ -184,27 +176,15 @@ inline bool unscale_grad_cpu(const at::Tensor& grad, double inv_scale, at::Tenso
 inline bool cuda_has_nonfinite_fp32(const at::Tensor& t) {
     const int64_t n = t.numel();
     if (n == 0) return false;
-    int* d_found = nullptr;
-    cudaError_t err = cudaMalloc(&d_found, sizeof(int));
-    PT_CHECK_MSG(err == cudaSuccess && d_found != nullptr,
-                 "GradScaler: cudaMalloc for the inf/nan flag failed: ",
-                 cudaGetErrorString(err));
-    struct FlagFree {
-        int* p;
-        ~FlagFree() { if (p) cudaFree(p); }
-    } flag_guard{d_found};
-    err = cudaMemset(d_found, 0, sizeof(int));
-    PT_CHECK_MSG(err == cudaSuccess, "GradScaler: cudaMemset failed: ",
-                 cudaGetErrorString(err));
-    at::cuda::launch_check_inf_nan_fp32(t.data_ptr<float>(), n, d_found, nullptr);
-    err = cudaGetLastError();
+    // From the caching allocator, on the gradient's own GPU (cudaMalloc per gradient
+    // stalls the device and always used the current one).
+    at::Tensor flag = at::zeros({1}, at::TensorOptions().dtype(c10::ScalarType::Int).device(t.device()));
+    const c10::cuda::CUDAGuard guard(t.device().index());
+    at::cuda::launch_check_inf_nan_fp32(t.data_ptr<float>(), n, flag.mutable_data_ptr<int>(), nullptr);
+    const cudaError_t err = cudaGetLastError();
     PT_CHECK_MSG(err == cudaSuccess, "GradScaler: inf/nan check kernel launch failed: ",
                  cudaGetErrorString(err));
-    int h_found = 0;
-    err = cudaMemcpy(&h_found, d_found, sizeof(int), cudaMemcpyDeviceToHost);
-    PT_CHECK_MSG(err == cudaSuccess, "GradScaler: reading the inf/nan flag failed: ",
-                 cudaGetErrorString(err));
-    return h_found != 0;
+    return flag.item().toInt() != 0;   // the copy to the host is checked in to_cpu
 }
 #endif
 
@@ -316,7 +296,11 @@ public:
                     found_inf = detail::unscale_grad_cpu(grad, inv_scale, unscaled) || found_inf;
                 }
 #ifdef PT_USE_CUDA
-                else {  // CUDA Float32 (validated in pass 1)
+                else if (grad.dtype() != c10::ScalarType::Float) {   // no device kernel
+                    found_inf = detail::unscale_grad_cpu(at::to_cpu(grad), inv_scale, unscaled) || found_inf;
+                    unscaled = at::to_cuda_like(unscaled, grad);
+                }
+                else {
                     c10::cuda::CUDAGuard device_guard(grad.device().index());
                     at::Tensor src = grad.is_contiguous() ? grad : grad.contiguous();
                     found_inf = detail::cuda_has_nonfinite_fp32(src) || found_inf;
