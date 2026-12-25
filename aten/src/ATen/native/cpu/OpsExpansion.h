@@ -678,63 +678,37 @@ inline Tensor kron(const Tensor& a, const Tensor& b) {
 // Logical ops
 // ============================================================================
 
+// Any nonzero value (NaN included) is true; operands broadcast; the result is Bool.
 namespace detail_logical {
 
-inline Tensor bool_binary(const Tensor& a, const Tensor& b,
-                          const char* name,
-                          bool (*fn)(bool, bool)) {
-    PT_CHECK_MSG(a.sizes() == b.sizes(),
-                 "logical op: shape mismatch (broadcasting via expand first)");
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor bc = b.is_contiguous() ? b : b.contiguous();
-    Tensor out = empty(a.sizes(),
+inline Tensor truth(const Tensor& t) { return t.dtype() == c10::ScalarType::Bool ? t : ne(t, Scalar(0)); }
+
+template <typename Fn>
+Tensor bool_binary(const Tensor& a, const Tensor& b, Fn fn) {
+    const Tensor x = truth(a), y = truth(b);
+    Tensor out = empty(detail::broadcast_shapes(a.sizes(), b.sizes()),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(a.device()));
-    bool* op = out.mutable_data_ptr<bool>();
-    int64_t n = a.numel();
-
-    auto to_bool = [](const Tensor& t, int64_t i) -> bool {
-        // Any-nonzero interpretation, like torch.
-        bool r = false;
-        PT_DISPATCH_ALL_TYPES(t.dtype(), "to_bool", [&] {
-            const scalar_t* d = t.data_ptr<scalar_t>();
-            r = d[i] != static_cast<scalar_t>(0);
-        });
-        return r;
-    };
-    (void)name;
-
-    for (int64_t i = 0; i < n; ++i) {
-        op[i] = fn(to_bool(ac, i), to_bool(bc, i));
-    }
+    detail::map_elements<bool, bool, bool>(out, detail::kCheapGrain, fn, x, y);
     return out;
 }
 
 }  // namespace detail_logical
 
 inline Tensor logical_and(const Tensor& a, const Tensor& b) {
-    return detail_logical::bool_binary(a, b, "logical_and",
-        [](bool x, bool y) { return x && y; });
+    PT_HOST_FALLBACK(logical_and, a, b);
+    return detail_logical::bool_binary(a, b, [](bool x, bool y) { return x && y; });
 }
 inline Tensor logical_or(const Tensor& a, const Tensor& b) {
-    return detail_logical::bool_binary(a, b, "logical_or",
-        [](bool x, bool y) { return x || y; });
+    PT_HOST_FALLBACK(logical_or, a, b);
+    return detail_logical::bool_binary(a, b, [](bool x, bool y) { return x || y; });
 }
 inline Tensor logical_xor(const Tensor& a, const Tensor& b) {
-    return detail_logical::bool_binary(a, b, "logical_xor",
-        [](bool x, bool y) { return x != y; });
+    PT_HOST_FALLBACK(logical_xor, a, b);
+    return detail_logical::bool_binary(a, b, [](bool x, bool y) { return x != y; });
 }
 inline Tensor logical_not(const Tensor& a) {
     PT_HOST_FALLBACK(logical_not, a);
-    Tensor ac = a.is_contiguous() ? a : a.contiguous();
-    Tensor out = empty(a.sizes(),
-                       TensorOptions().dtype(c10::ScalarType::Bool).device(a.device()));
-    bool* op = out.mutable_data_ptr<bool>();
-    int64_t n = a.numel();
-    PT_DISPATCH_ALL_TYPES(a.dtype(), "logical_not", [&] {
-        const scalar_t* d = ac.data_ptr<scalar_t>();
-        for (int64_t i = 0; i < n; ++i) op[i] = !(d[i] != static_cast<scalar_t>(0));
-    });
-    return out;
+    return eq(a, Scalar(0));
 }
 
 // ============================================================================

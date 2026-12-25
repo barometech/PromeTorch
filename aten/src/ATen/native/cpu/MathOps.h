@@ -6,6 +6,7 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
 #include "aten/src/ATen/native/cpu/hot_loops.h"
+#include "aten/src/ATen/native/cpu/ElementLoops.h"
 #include "c10/core/ScalarType.h"
 #include <cmath>
 #include <algorithm>
@@ -45,7 +46,7 @@ inline std::vector<int64_t> broadcast_shapes(
         PT_CHECK_MSG(dim_a == dim_b || dim_a == 1 || dim_b == 1,
             "Shapes are not broadcastable: ", dim_a, " vs ", dim_b);
 
-        result[i] = std::max(dim_a, dim_b);
+        result[i] = dim_a == 1 ? dim_b : dim_a;   // 1 against 0 is 0
     }
 
     return result;
@@ -100,6 +101,12 @@ inline Tensor cast_to(const Tensor& t, c10::ScalarType dt) {
     return t.dtype() == dt ? t : t.to(dt);
 }
 
+// `other` shares self's storage but is not the very same view.
+inline bool reads_other_order(const Tensor& self, const Tensor& other) {
+    return self.storage().unsafeGetStorageImpl() == other.storage().unsafeGetStorageImpl() &&
+           !(self.data_ptr() == other.data_ptr() && self.strides() == other.strides());
+}
+
 // Tensor (op) Scalar: PyTorch's "wrapped number" rule — an integral/bool tensor combined with a
 // floating-point Scalar computes (and returns) the default float dtype; otherwise the
 // tensor's own dtype is kept (e.g. Long * 2 -> Long, Long * 0.5 -> Float).
@@ -118,10 +125,7 @@ inline Tensor unary_integral(const Tensor& self, const char* name, Fn&& fn) {
     PT_CHECK_MSG(c10::isIntegralType(input.dtype(), /*include_bool=*/false),
         name, ": not supported for dtype ", c10::toString(input.dtype()));
     PT_DISPATCH_ALL_TYPES(input.dtype(), name, [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        const int64_t n = input.numel();
-        for (int64_t i = 0; i < n; ++i) out[i] = static_cast<scalar_t>(fn(in[i]));
+        map_elements<scalar_t, scalar_t>(result, kCheapGrain, [&fn](scalar_t x) { return static_cast<scalar_t>(fn(x)); }, input);
     });
     return result;
 }
@@ -203,10 +207,8 @@ inline Tensor name(const Tensor& self) { \
         return result; \
     } \
     PT_DISPATCH_FLOATING_TYPES(input.dtype(), #name, [&] { \
-        const scalar_t* in = input.data_ptr<scalar_t>(); \
-        scalar_t* out = result.mutable_data_ptr<scalar_t>(); \
-        int64_t n = input.numel(); \
-        for (int64_t i = 0; i < n; ++i) out[i] = scalar_fn<scalar_t>(in[i]); \
+        detail::map_elements<scalar_t, scalar_t>(result, detail::kCostlyGrain, \
+            [](scalar_t x) { return scalar_fn<scalar_t>(x); }, input); \
     }); \
     return result; \
 }
@@ -222,20 +224,12 @@ inline Tensor& name##_(Tensor& self) { \
         return self; \
     } \
     if (self.dtype() == c10::ScalarType::Float) { \
-        float* data = self.mutable_data_ptr<float>(); \
-        int64_t n = self.numel(); \
-        constexpr int W = tuda::VecF::width; \
-        for (int64_t i = 0; i < n - (n % W); i += W) { \
-            tuda::VecF v = tuda::VecF::load(data + i); \
-            (vec_body).store(data + i); \
-        } \
-        for (int64_t i = n - (n % W); i < n; ++i) data[i] = scalar_fn<float>(data[i]); \
+        hot::name##_loop(self.data_ptr<float>(), self.mutable_data_ptr<float>(), self.numel()); \
         return self; \
     } \
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), #name "_", [&] { \
-        scalar_t* data = self.mutable_data_ptr<scalar_t>(); \
-        int64_t n = self.numel(); \
-        for (int64_t i = 0; i < n; ++i) data[i] = scalar_fn<scalar_t>(data[i]); \
+        detail::map_elements<scalar_t, scalar_t>(self, detail::kCostlyGrain, \
+            [](scalar_t x) { return scalar_fn<scalar_t>(x); }, self); \
     }); \
     return self; \
 }
@@ -274,7 +268,7 @@ inline Tensor neg(const Tensor& self) {
         const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t n = input.numel();
-        for (int64_t i = 0; i < n; ++i) out[i] = unary_ops::neg_val<scalar_t>(in[i]);
+        c10::parallel_for_1d(n, [&](int64_t b, int64_t e) { for (int64_t i = b; i < e; ++i) out[i] = unary_ops::neg_val<scalar_t>(in[i]); });
     });
     return result;
 }
@@ -318,7 +312,7 @@ inline Tensor abs(const Tensor& self) {
         const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
         int64_t n = input.numel();
-        for (int64_t i = 0; i < n; ++i) out[i] = unary_ops::abs_val<scalar_t>(in[i]);
+        c10::parallel_for_1d(n, [&](int64_t b, int64_t e) { for (int64_t i = b; i < e; ++i) out[i] = unary_ops::abs_val<scalar_t>(in[i]); });
     });
     return result;
 }
@@ -443,21 +437,7 @@ inline Tensor& zero_(Tensor& self) {
         }
     } else {
         PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "zero_", [&] {
-            scalar_t* base = self.mutable_data_ptr<scalar_t>();
-            int64_t n = self.numel();
-            int64_t ndim = self.dim();
-            auto sz = self.sizes();
-            auto st = self.strides();
-            for (int64_t flat = 0; flat < n; ++flat) {
-                int64_t offset = 0;
-                int64_t rem = flat;
-                for (int64_t d = ndim - 1; d >= 0; --d) {
-                    int64_t idx = rem % sz[d];
-                    rem /= sz[d];
-                    offset += idx * st[d];
-                }
-                base[offset] = 0;
-            }
+            detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain, [](scalar_t) { return scalar_t(0); }, self);
         });
     }
     return self;
@@ -481,21 +461,7 @@ inline Tensor& fill_(Tensor& self, Scalar value) {
             int64_t numel = self.numel();
             for (int64_t i = 0; i < numel; ++i) data[i] = val;
         } else {
-            scalar_t* base = self.mutable_data_ptr<scalar_t>();
-            int64_t n = self.numel();
-            int64_t ndim = self.dim();
-            auto sz = self.sizes();
-            auto st = self.strides();
-            for (int64_t flat = 0; flat < n; ++flat) {
-                int64_t offset = 0;
-                int64_t rem = flat;
-                for (int64_t d = ndim - 1; d >= 0; --d) {
-                    int64_t idx = rem % sz[d];
-                    rem /= sz[d];
-                    offset += idx * st[d];
-                }
-                base[offset] = val;
-            }
+            detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain, [val](scalar_t) { return val; }, self);
         }
     });
     return self;
@@ -519,15 +485,11 @@ inline Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
     PT_DISPATCH_ALL_TYPES(input.dtype(), "clamp", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
         scalar_t lo = min_val.to<scalar_t>();
         scalar_t hi = max_val.to<scalar_t>();
-        int64_t n = input.numel();
 
-        for (int64_t i = 0; i < n; ++i) {
-            out[i] = std::min(std::max(in[i], lo), hi);
-        }
+        detail::map_elements<scalar_t, scalar_t>(result, detail::kCheapGrain,
+            [lo, hi](scalar_t x) { return std::min(std::max(x, lo), hi); }, input);
     });
     return result;
 }
@@ -543,21 +505,17 @@ inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::opti
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
     PT_DISPATCH_ALL_TYPES(input.dtype(), "clamp_opt", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        int64_t n = input.numel();
         bool has_min = min_opt.has_value();
         bool has_max = max_opt.has_value();
         scalar_t lo = has_min ? min_opt->to<scalar_t>() : scalar_t(0);
         scalar_t hi = has_max ? max_opt->to<scalar_t>() : scalar_t(0);
         // A02: apply only the bounds that were given (an absent bound used to be a finite
         // numeric_limits value, which clipped +/-inf for floating tensors).
-        for (int64_t i = 0; i < n; ++i) {
-            scalar_t v = in[i];
-            if (has_min) v = std::max(v, lo);
-            if (has_max) v = std::min(v, hi);
-            out[i] = v;
-        }
+        auto apply = [&](auto f) { detail::map_elements<scalar_t, scalar_t>(result, detail::kCheapGrain, f, input); };
+        if (has_min && has_max) apply([lo, hi](scalar_t x) { return std::min(std::max(x, lo), hi); });
+        else if (has_min)       apply([lo](scalar_t x) { return std::max(x, lo); });
+        else if (has_max)       apply([hi](scalar_t x) { return std::min(x, hi); });
+        else                    apply([](scalar_t x) { return x; });
     });
     return result;
 }
@@ -577,13 +535,10 @@ inline Tensor& clamp_(Tensor& self, Scalar min_val, Scalar max_val) {
         return self;
     }
     PT_DISPATCH_ALL_TYPES(self.dtype(), "clamp_", [&] {
-        scalar_t* data = self.mutable_data_ptr<scalar_t>();
-        scalar_t lo = min_val.to<scalar_t>();
-        scalar_t hi = max_val.to<scalar_t>();
-        int64_t n = self.numel();
-        for (int64_t i = 0; i < n; ++i) {
-            data[i] = std::min(std::max(data[i], lo), hi);
-        }
+        const scalar_t lo = min_val.to<scalar_t>();
+        const scalar_t hi = max_val.to<scalar_t>();
+        detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain,
+            [lo, hi](scalar_t x) { return std::min(std::max(x, lo), hi); }, self);
     });
     return self;
 }
@@ -743,49 +698,18 @@ inline Tensor add(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
     const Tensor other_p = detail::cast_to(other, result_dtype);
 
     if (c10::isComplexType(result_dtype)) {
-        Tensor a_c = self_p.contiguous();
-        Tensor b_c = other_p.contiguous();
-        double alpha_d = alpha.toDouble();
         PT_DISPATCH_COMPLEX_TYPES(result_dtype, "add_complex", [&] {
-            // c10::complex has a complex(double) ctor.
-            scalar_t alpha_val(alpha_d);
-            const scalar_t* ap = a_c.data_ptr<scalar_t>();
-            const scalar_t* bp = b_c.data_ptr<scalar_t>();
-            scalar_t* out = result.mutable_data_ptr<scalar_t>();
-            int64_t n = result.numel();
-            if (a_c.sizes() == b_c.sizes()) {
-                for (int64_t i = 0; i < n; ++i) out[i] = ap[i] + alpha_val * bp[i];
-            } else {
-                for (int64_t i = 0; i < n; ++i) {
-                    int64_t idx_a = detail::broadcast_index(i, result.sizes(), a_c.sizes(), a_c.strides());
-                    int64_t idx_b = detail::broadcast_index(i, result.sizes(), b_c.sizes(), b_c.strides());
-                    out[i] = ap[idx_a] + alpha_val * bp[idx_b];
-                }
-            }
+            const scalar_t alpha_val(alpha.toDouble());
+            detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCheapGrain,
+                [alpha_val](scalar_t x, scalar_t y) { return x + alpha_val * y; }, self_p, other_p);
         });
         return result;
     }
 
     PT_DISPATCH_ALL_TYPES_AND_BOOL(result_dtype, "add", [&] {
-        scalar_t alpha_val = alpha.to<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        int64_t n = result.numel();
-
-        if (self_p.sizes() == other_p.sizes() && self_p.is_contiguous() && other_p.is_contiguous()) {
-            const scalar_t* a = self_p.data_ptr<scalar_t>();
-            const scalar_t* b = other_p.data_ptr<scalar_t>();
-
-            for (int64_t i = 0; i < n; ++i) out[i] = a[i] + alpha_val * b[i];
-        } else {
-            const scalar_t* a = self_p.data_ptr<scalar_t>();
-            const scalar_t* b = other_p.data_ptr<scalar_t>();
-
-            for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
-                out[i] = a[idx_a] + alpha_val * b[idx_b];
-            }
-        }
+        const scalar_t alpha_val = alpha.to<scalar_t>();
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCheapGrain,
+            [alpha_val](scalar_t x, scalar_t y) { return static_cast<scalar_t>(x + alpha_val * y); }, self_p, other_p);
     });
 
     return result;
@@ -842,45 +766,16 @@ inline Tensor mul(const Tensor& self, const Tensor& other) {
     const Tensor other_p = detail::cast_to(other, result_dtype);
 
     if (c10::isComplexType(result_dtype)) {
-        Tensor a_c = self_p.contiguous();
-        Tensor b_c = other_p.contiguous();
         PT_DISPATCH_COMPLEX_TYPES(result_dtype, "mul_complex", [&] {
-            const scalar_t* ap = a_c.data_ptr<scalar_t>();
-            const scalar_t* bp = b_c.data_ptr<scalar_t>();
-            scalar_t* out = result.mutable_data_ptr<scalar_t>();
-            int64_t n = result.numel();
-            if (a_c.sizes() == b_c.sizes()) {
-                for (int64_t i = 0; i < n; ++i) out[i] = ap[i] * bp[i];
-            } else {
-                for (int64_t i = 0; i < n; ++i) {
-                    int64_t idx_a = detail::broadcast_index(i, result.sizes(), a_c.sizes(), a_c.strides());
-                    int64_t idx_b = detail::broadcast_index(i, result.sizes(), b_c.sizes(), b_c.strides());
-                    out[i] = ap[idx_a] * bp[idx_b];
-                }
-            }
+            detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCheapGrain,
+                [](scalar_t x, scalar_t y) { return x * y; }, self_p, other_p);
         });
         return result;
     }
 
     PT_DISPATCH_ALL_TYPES_AND_BOOL(result_dtype, "mul", [&] {
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        int64_t n = result.numel();
-
-        if (self_p.sizes() == other_p.sizes() && self_p.is_contiguous() && other_p.is_contiguous()) {
-            const scalar_t* a = self_p.data_ptr<scalar_t>();
-            const scalar_t* b = other_p.data_ptr<scalar_t>();
-
-            for (int64_t i = 0; i < n; ++i) out[i] = a[i] * b[i];
-        } else {
-            const scalar_t* a = self_p.data_ptr<scalar_t>();
-            const scalar_t* b = other_p.data_ptr<scalar_t>();
-
-            for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
-                out[i] = a[idx_a] * b[idx_b];
-            }
-        }
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCheapGrain,
+            [](scalar_t x, scalar_t y) { return static_cast<scalar_t>(x * y); }, self_p, other_p);
     });
 
     return result;
@@ -919,45 +814,16 @@ inline Tensor div(const Tensor& self, const Tensor& other) {
     const Tensor other_p = detail::cast_to(other, result_dtype);
 
     if (c10::isComplexType(result_dtype)) {
-        Tensor a_c = self_p.contiguous();
-        Tensor b_c = other_p.contiguous();
         PT_DISPATCH_COMPLEX_TYPES(result_dtype, "div_complex", [&] {
-            const scalar_t* ap = a_c.data_ptr<scalar_t>();
-            const scalar_t* bp = b_c.data_ptr<scalar_t>();
-            scalar_t* out = result.mutable_data_ptr<scalar_t>();
-            int64_t n = result.numel();
-            if (a_c.sizes() == b_c.sizes()) {
-                for (int64_t i = 0; i < n; ++i) out[i] = ap[i] / bp[i];
-            } else {
-                for (int64_t i = 0; i < n; ++i) {
-                    int64_t idx_a = detail::broadcast_index(i, result.sizes(), a_c.sizes(), a_c.strides());
-                    int64_t idx_b = detail::broadcast_index(i, result.sizes(), b_c.sizes(), b_c.strides());
-                    out[i] = ap[idx_a] / bp[idx_b];
-                }
-            }
+            detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCheapGrain,
+                [](scalar_t x, scalar_t y) { return x / y; }, self_p, other_p);
         });
         return result;
     }
 
     PT_DISPATCH_FLOATING_TYPES(result_dtype, "div", [&] {
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        int64_t n = result.numel();
-
-        if (self_p.sizes() == other_p.sizes() && self_p.is_contiguous() && other_p.is_contiguous()) {
-            const scalar_t* a = self_p.data_ptr<scalar_t>();
-            const scalar_t* b = other_p.data_ptr<scalar_t>();
-
-            for (int64_t i = 0; i < n; ++i) out[i] = a[i] / b[i];
-        } else {
-            const scalar_t* a = self_p.data_ptr<scalar_t>();
-            const scalar_t* b = other_p.data_ptr<scalar_t>();
-
-            for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
-                out[i] = a[idx_a] / b[idx_b];
-            }
-        }
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCheapGrain,
+            [](scalar_t x, scalar_t y) { return static_cast<scalar_t>(x / y); }, self_p, other_p);
     });
 
     return result;
@@ -966,21 +832,6 @@ inline Tensor div(const Tensor& self, const Tensor& other) {
 // Tensor + Scalar
 inline Tensor add(const Tensor& self, Scalar other, Scalar alpha = 1) {
     PT_HOST_FALLBACK(add, self, other, alpha);
-    // FAST PATH: trusted tensors skip contiguous check & dtype dispatch
-    if (self.is_trusted()) {
-        Tensor result = at::empty(self.sizes());
-        const float* in = self.data_ptr<float>();
-        float* out = result.mutable_data_ptr<float>();
-        float fval = static_cast<float>(other.toDouble() * alpha.toDouble());
-        tuda::VecF vval = tuda::VecF::broadcast(fval);
-        constexpr int W = tuda::VecF::width;
-        int64_t n = self.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(in+i) + vval).store(out+i);
-        for (; i < n; ++i) out[i] = in[i] + fval;
-        return result;
-    }
-
     // A02: an integral tensor plus a floating-point scalar computes in Float (PyTorch:
     // Long + 2.5 -> Float [3.5, ...]); previously 2.5 was truncated to 2 and the result stayed Long.
     const c10::ScalarType dt = c10::promoteTypes(detail::scalar_op_dtype(self, other),
@@ -991,30 +842,14 @@ inline Tensor add(const Tensor& self, Scalar other, Scalar alpha = 1) {
     Tensor result = empty_like(input);
     double val = other.toDouble() * alpha.toDouble();
 
-    if (input.dtype() == c10::ScalarType::Float) {
-        const float* in = input.data_ptr<float>();
-        float* out = result.mutable_data_ptr<float>();
-        float fval = static_cast<float>(val);
-        tuda::VecF vval = tuda::VecF::broadcast(fval);
-        constexpr int W = tuda::VecF::width;
-        int64_t n = input.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(in+i) + vval).store(out+i);
-        for (; i < n; ++i) out[i] = in[i] + fval;
-        return result;
-    }
-
     PT_DISPATCH_ALL_TYPES(input.dtype(), "add_scalar", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
         // A02: integral scalars are combined in int64 (exact beyond 2^53; an out-of-range
         // value wraps like PyTorch instead of an undefined double->uint8 conversion).
-        scalar_t scalar_val = (!other.isFloatingPoint() && !alpha.isFloatingPoint())
+        const scalar_t scalar_val = (!other.isFloatingPoint() && !alpha.isFloatingPoint())
             ? static_cast<scalar_t>(other.toLong() * alpha.toLong())
             : static_cast<scalar_t>(val);
-        int64_t n = input.numel();
-
-        for (int64_t i = 0; i < n; ++i) out[i] = in[i] + scalar_val;
+        detail::map_elements<scalar_t, scalar_t>(result, detail::kCheapGrain,
+            [scalar_val](scalar_t x) { return static_cast<scalar_t>(x + scalar_val); }, input);
     });
 
     return result;
@@ -1030,21 +865,6 @@ inline Tensor sub(const Tensor& self, Scalar other, Scalar alpha = 1) {
 
 inline Tensor mul(const Tensor& self, Scalar other) {
     PT_HOST_FALLBACK(mul, self, other);
-    // FAST PATH: trusted tensors skip contiguous check & dtype dispatch
-    if (self.is_trusted()) {
-        Tensor result = at::empty(self.sizes());
-        const float* in = self.data_ptr<float>();
-        float* out = result.mutable_data_ptr<float>();
-        float fval = static_cast<float>(other.toDouble());
-        tuda::VecF vval = tuda::VecF::broadcast(fval);
-        constexpr int W = tuda::VecF::width;
-        int64_t n = self.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(in+i) * vval).store(out+i);
-        for (; i < n; ++i) out[i] = in[i] * fval;
-        return result;
-    }
-
     // A02: Long * 0.5 -> Float (PyTorch); previously 0.5 was truncated to 0 -> all zeros.
     if (detail::scalar_op_dtype(self, other) != self.dtype()) {
         return mul(self.to(detail::scalar_op_dtype(self, other)), other);
@@ -1053,26 +873,10 @@ inline Tensor mul(const Tensor& self, Scalar other) {
     Tensor input = self.is_contiguous() ? self : self.contiguous();
     Tensor result = empty_like(input);
 
-    if (input.dtype() == c10::ScalarType::Float) {
-        const float* in = input.data_ptr<float>();
-        float* out = result.mutable_data_ptr<float>();
-        float fval = static_cast<float>(other.toDouble());
-        tuda::VecF vval = tuda::VecF::broadcast(fval);
-        constexpr int W = tuda::VecF::width;
-        int64_t n = input.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(in+i) * vval).store(out+i);
-        for (; i < n; ++i) out[i] = in[i] * fval;
-        return result;
-    }
-
     PT_DISPATCH_ALL_TYPES(input.dtype(), "mul_scalar", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        scalar_t scalar_val = other.to<scalar_t>();
-        int64_t n = input.numel();
-
-        for (int64_t i = 0; i < n; ++i) out[i] = in[i] * scalar_val;
+        const scalar_t scalar_val = other.to<scalar_t>();
+        detail::map_elements<scalar_t, scalar_t>(result, detail::kCheapGrain,
+            [scalar_val](scalar_t x) { return static_cast<scalar_t>(x * scalar_val); }, input);
     });
 
     return result;
@@ -1100,14 +904,11 @@ inline Tensor pow(const Tensor& self, Scalar exponent) {
     Tensor result = empty_like(input);
 
     PT_DISPATCH_FLOATING_TYPES(input.dtype(), "pow", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
         double exp_val = exponent.toDouble();
-        int64_t n = input.numel();
 
         // Common exponents without libm: vectorizable, and 0.5 is sqrt (NaN for -inf) as in PyTorch.
         auto apply = [&](auto f) {
-            for (int64_t i = 0; i < n; ++i) out[i] = static_cast<scalar_t>(f(in[i]));
+            detail::map_elements<scalar_t, scalar_t>(result, detail::kCheapGrain, f, input);
         };
         if (exp_val == 2.0)       apply([](scalar_t x) { return x * x; });
         else if (exp_val == 1.0)  apply([](scalar_t x) { return x; });
@@ -1116,7 +917,8 @@ inline Tensor pow(const Tensor& self, Scalar exponent) {
         else if (exp_val == -0.5) apply([](scalar_t x) { return 1.0 / std::sqrt(static_cast<double>(x)); });
         else if (exp_val == -1.0) apply([](scalar_t x) { return scalar_t(1) / x; });
         else if (exp_val == -2.0) apply([](scalar_t x) { const double d = static_cast<double>(x); return 1.0 / (d * d); });
-        else apply([exp_val](scalar_t x) { return std::pow(static_cast<double>(x), exp_val); });
+        else detail::map_elements<scalar_t, scalar_t>(result, detail::kCostlyGrain,
+            [exp_val](scalar_t x) { return std::pow(static_cast<double>(x), exp_val); }, input);
     });
 
     return result;
@@ -1135,28 +937,9 @@ inline Tensor pow(const Tensor& self, const Tensor& exponent) {
     Tensor result = empty(result_shape, TensorOptions().dtype(result_dtype).device(self.device()));
 
     PT_DISPATCH_FLOATING_TYPES(result_dtype, "pow_tensor", [&] {
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        const scalar_t* base = self_p.data_ptr<scalar_t>();
-        const scalar_t* exp = exp_p.data_ptr<scalar_t>();
-        int64_t n = result.numel();
-
-        if (self_p.sizes() == exp_p.sizes() && self_p.is_contiguous() && exp_p.is_contiguous()) {
-            for (int64_t i = 0; i < n; ++i) {
-                out[i] = static_cast<scalar_t>(std::pow(
-                    static_cast<double>(base[i]),
-                    static_cast<double>(exp[i])
-                ));
-            }
-        } else {
-            for (int64_t i = 0; i < n; ++i) {
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), exp_p.sizes(), exp_p.strides());
-                out[i] = static_cast<scalar_t>(std::pow(
-                    static_cast<double>(base[idx_a]),
-                    static_cast<double>(exp[idx_b])
-                ));
-            }
-        }
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCostlyGrain,
+            [](scalar_t x, scalar_t y) { return std::pow(static_cast<double>(x), static_cast<double>(y)); },
+            self_p, exp_p);
     });
 
     return result;
@@ -1191,39 +974,13 @@ inline Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
                    alpha.toDouble() != std::trunc(alpha.toDouble())),
         "add_: for integral input tensors, alpha must be an integer, got ", alpha.toDouble());
 
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous() && other.is_contiguous()) {
-        float* data = self.mutable_data_ptr<float>();
-        const float* other_data = other.data_ptr<float>();
-        float alpha_val = static_cast<float>(alpha.toDouble());
-        constexpr int W = tuda::VecF::width;
-        int64_t n = self.numel(), i = 0;
-        if (alpha_val == 1.0f) {
-            for (; i + W <= n; i += W)
-                (tuda::VecF::load(data+i) + tuda::VecF::load(other_data+i)).store(data+i);
-        } else {
-            tuda::VecF va = tuda::VecF::broadcast(alpha_val);
-            for (; i + W <= n; i += W)
-                tuda::VecF::fmadd(va, tuda::VecF::load(other_data+i), tuda::VecF::load(data+i)).store(data+i);
-        }
-        for (; i < n; ++i) data[i] += alpha_val * other_data[i];
-        return self;
-    }
-
-    // Generic path: ensure contiguous for sequential data[i] access
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
-    Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "add_", [&] {
-        scalar_t* data = self_c.mutable_data_ptr<scalar_t>();
-        const scalar_t* other_data = other_c.data_ptr<scalar_t>();
-        scalar_t alpha_val = alpha.to<scalar_t>();
-        int64_t n = self_c.numel();
-
-        for (int64_t i = 0; i < n; ++i) data[i] += alpha_val * other_data[i];
+    // A view that shares self's memory in another order (x.add_(x.t())) is read before it is overwritten.
+    const Tensor other_p = detail::reads_other_order(self, other) ? other.clone() : other;
+    PT_DISPATCH_ALL_TYPES(self.dtype(), "add_", [&] {
+        const scalar_t alpha_val = alpha.to<scalar_t>();
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(self, detail::kCheapGrain,
+            [alpha_val](scalar_t x, scalar_t y) { return static_cast<scalar_t>(x + alpha_val * y); }, self, other_p);
     });
-    if (!self.is_contiguous()) {
-        self.copy_(self_c);
-    }
-
     return self;
 }
 
@@ -1245,31 +1002,12 @@ inline Tensor& mul_(Tensor& self, const Tensor& other) {
         return self;
     }
 
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous() && other.is_contiguous()) {
-        float* data = self.mutable_data_ptr<float>();
-        const float* other_data = other.data_ptr<float>();
-        constexpr int W = tuda::VecF::width;
-        int64_t n = self.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(data+i) * tuda::VecF::load(other_data+i)).store(data+i);
-        for (; i < n; ++i) data[i] *= other_data[i];
-        return self;
-    }
-
-    // Generic path: ensure contiguous for sequential data[i] access
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
-    Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-    PT_DISPATCH_ALL_TYPES(self_c.dtype(), "mul_", [&] {
-        scalar_t* data = self_c.mutable_data_ptr<scalar_t>();
-        const scalar_t* other_data = other_c.data_ptr<scalar_t>();
-        int64_t n = self_c.numel();
-
-        for (int64_t i = 0; i < n; ++i) data[i] *= other_data[i];
+    // A view that shares self's memory in another order (x.add_(x.t())) is read before it is overwritten.
+    const Tensor other_p = detail::reads_other_order(self, other) ? other.clone() : other;
+    PT_DISPATCH_ALL_TYPES(self.dtype(), "mul_", [&] {
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(self, detail::kCheapGrain,
+            [](scalar_t x, scalar_t y) { return static_cast<scalar_t>(x * y); }, self, other_p);
     });
-    if (!self.is_contiguous()) {
-        self.copy_(self_c);
-    }
-
     return self;
 }
 
@@ -1284,75 +1022,29 @@ inline Tensor& div_(Tensor& self, const Tensor& other) {
         "div_: result type Float can't be cast to the desired output type ",
         c10::toString(self.dtype()));
 
-    // Generic path: ensure contiguous for sequential data[i] access
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
-    Tensor other_c = other.is_contiguous() ? other : other.contiguous();
-    PT_DISPATCH_FLOATING_TYPES(self_c.dtype(), "div_", [&] {
-        scalar_t* data = self_c.mutable_data_ptr<scalar_t>();
-        const scalar_t* other_data = other_c.data_ptr<scalar_t>();
-        int64_t n = self_c.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            data[i] /= other_data[i];
-        }
+    // A view that shares self's memory in another order (x.add_(x.t())) is read before it is overwritten.
+    const Tensor other_p = detail::reads_other_order(self, other) ? other.clone() : other;
+    PT_DISPATCH_FLOATING_TYPES(self.dtype(), "div_", [&] {
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(self, detail::kCheapGrain,
+            [](scalar_t x, scalar_t y) { return static_cast<scalar_t>(x / y); }, self, other_p);
     });
-    if (!self.is_contiguous()) {
-        self.copy_(self_c);
-    }
-
     return self;
 }
 
 inline Tensor& add_(Tensor& self, Scalar other, Scalar alpha = 1) {
     PT_HOST_FALLBACK_INPLACE(add_, self, other, alpha);
-    // FAST PATH: trusted tensor — skip dtype/contiguous checks
-    if (self.is_trusted()) {
-        float* data = self.mutable_data_ptr<float>();
-        float val = static_cast<float>(other.toDouble() * alpha.toDouble());
-        tuda::VecF vval = tuda::VecF::broadcast(val);
-        constexpr int W = tuda::VecF::width;
-        int64_t n = self.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(data+i) + vval).store(data+i);
-        for (; i < n; ++i) data[i] += val;
-        return self;
-    }
-
     // A02: in-place keeps self's dtype; Long += 2.5 used to add a silently truncated 2.
     PT_CHECK_MSG(detail::scalar_op_dtype(self, other) == self.dtype() &&
                  detail::scalar_op_dtype(self, alpha) == self.dtype(),
         "add_: result type Float can't be cast to the desired output type ",
         c10::toString(self.dtype()));
 
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
-        float* data = self.mutable_data_ptr<float>();
-        float val = static_cast<float>(other.toDouble() * alpha.toDouble());
-        tuda::VecF vval = tuda::VecF::broadcast(val);
-        constexpr int W = tuda::VecF::width;
-        int64_t n = self.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(data+i) + vval).store(data+i);
-        for (; i < n; ++i) data[i] += val;
-        return self;
-    }
-
-    // A02: a non-contiguous self was updated linearly (data[i] over numel) — wrong elements
-    // for transposed/sliced views and past the storage for expanded ones. Update a contiguous
-    // copy and write it back through the strides.
-    if (!self.is_contiguous()) {
-        Tensor tmp = add(self, other, alpha);
-        self.copy_(tmp);
-        return self;
-    }
-
     PT_DISPATCH_ALL_TYPES(self.dtype(), "add_scalar_", [&] {
-        scalar_t* data = self.mutable_data_ptr<scalar_t>();
-        scalar_t val = (!other.isFloatingPoint() && !alpha.isFloatingPoint())
+        const scalar_t val = (!other.isFloatingPoint() && !alpha.isFloatingPoint())
             ? static_cast<scalar_t>(other.toLong() * alpha.toLong())
             : static_cast<scalar_t>(other.toDouble() * alpha.toDouble());
-        int64_t n = self.numel();
-
-        for (int64_t i = 0; i < n; ++i) data[i] += val;
+        detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain,
+            [val](scalar_t x) { return static_cast<scalar_t>(x + val); }, self);
     });
 
     return self;
@@ -1367,43 +1059,15 @@ inline Tensor& sub_(Tensor& self, Scalar other, Scalar alpha = 1) {
 
 inline Tensor& mul_(Tensor& self, Scalar other) {
     PT_HOST_FALLBACK_INPLACE(mul_, self, other);
-    // FAST PATH: trusted tensor — skip dtype/contiguous checks
-    if (self.is_trusted()) {
-        hot::mul_scalar_inplace(self.mutable_data_ptr<float>(),
-                                static_cast<float>(other.toDouble()), self.numel());
-        return self;
-    }
-
     // A02: in-place keeps self's dtype; Long *= 0.5 used to multiply by a truncated 0.
     PT_CHECK_MSG(detail::scalar_op_dtype(self, other) == self.dtype(),
         "mul_: result type Float can't be cast to the desired output type ",
         c10::toString(self.dtype()));
 
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
-        float* data = self.mutable_data_ptr<float>();
-        float val = static_cast<float>(other.toDouble());
-        tuda::VecF vval = tuda::VecF::broadcast(val);
-        constexpr int W = tuda::VecF::width;
-        int64_t n = self.numel(), i = 0;
-        for (; i + W <= n; i += W)
-            (tuda::VecF::load(data+i) * vval).store(data+i);
-        for (; i < n; ++i) data[i] *= val;
-        return self;
-    }
-
-    // A02: non-contiguous self was updated linearly (see add_(Scalar)).
-    if (!self.is_contiguous()) {
-        Tensor tmp = mul(self, other);
-        self.copy_(tmp);
-        return self;
-    }
-
     PT_DISPATCH_ALL_TYPES(self.dtype(), "mul_scalar_", [&] {
-        scalar_t* data = self.mutable_data_ptr<scalar_t>();
-        scalar_t val = other.to<scalar_t>();
-        int64_t n = self.numel();
-
-        for (int64_t i = 0; i < n; ++i) data[i] *= val;
+        const scalar_t val = other.to<scalar_t>();
+        detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain,
+            [val](scalar_t x) { return static_cast<scalar_t>(x * val); }, self);
     });
 
     return self;
@@ -1555,26 +1219,14 @@ inline Tensor addcdiv(const Tensor& self, const Tensor& tensor1, const Tensor& t
 #define A02_DEFINE_MINMAX(name, op)                                                            \
 inline Tensor name(const Tensor& self, const Tensor& other) { \
     PT_HOST_FALLBACK(name, self, other); \
-    PT_HOST_FALLBACK(name, self, other);                                   \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
     c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                         \
     const Tensor a_t = detail::cast_to(self, rt);                                                \
     const Tensor b_t = detail::cast_to(other, rt);                                               \
     Tensor result = empty(result_shape, TensorOptions().dtype(rt).device(self.device()));       \
     PT_DISPATCH_ALL_TYPES_AND_BOOL(rt, #name, [&] {                                                       \
-        const scalar_t* a = a_t.data_ptr<scalar_t>();                                            \
-        const scalar_t* b = b_t.data_ptr<scalar_t>();                                            \
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();                                     \
-        int64_t n = result.numel();                                                              \
-        if (a_t.sizes() == b_t.sizes() && a_t.is_contiguous() && b_t.is_contiguous()) {         \
-            for (int64_t i = 0; i < n; ++i) out[i] = (a[i] op b[i] || a[i] != a[i]) ? a[i] : b[i];            \
-        } else {                                                                                 \
-            for (int64_t i = 0; i < n; ++i) {                                                    \
-                const scalar_t x = a[detail::broadcast_index(i, result.sizes(), a_t.sizes(), a_t.strides())]; \
-                const scalar_t y = b[detail::broadcast_index(i, result.sizes(), b_t.sizes(), b_t.strides())]; \
-                out[i] = (x op y || x != x) ? x : y;                                             \
-            }                                                                                    \
-        }                                                                                        \
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCheapGrain,          \
+            [](scalar_t x, scalar_t y) { return (x op y || x != x) ? x : y; }, a_t, b_t);        \
     });                                                                                          \
     return result;                                                                               \
 }
@@ -1594,57 +1246,33 @@ A02_DEFINE_MINMAX(minimum, <)
 #define DEFINE_COMPARISON_OP(name, op) \
 inline Tensor name(const Tensor& self, const Tensor& other) { \
     PT_HOST_FALLBACK(name, self, other); \
-    PT_HOST_FALLBACK(name, self, other); \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes()); \
     Tensor result = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Bool).device(self.device())); \
     const c10::ScalarType ct = c10::promoteTypes(self.dtype(), other.dtype()); \
     \
-    /* Ensure contiguous for sequential data[i] access */ \
-    Tensor self_c = detail::cast_to(self, ct); \
-    Tensor other_c = detail::cast_to(other, ct); \
-    if (!self_c.is_contiguous()) self_c = self_c.contiguous(); \
-    if (!other_c.is_contiguous()) other_c = other_c.contiguous(); \
+    const Tensor self_c = detail::cast_to(self, ct); \
+    const Tensor other_c = detail::cast_to(other, ct); \
     PT_DISPATCH_ALL_TYPES_AND_BOOL(ct, #name, [&] { \
-        bool* out = result.mutable_data_ptr<bool>(); \
-        const scalar_t* a = self_c.data_ptr<scalar_t>(); \
-        const scalar_t* b = other_c.data_ptr<scalar_t>(); \
-        int64_t n = result.numel(); \
-        \
-        if (self_c.sizes() == other_c.sizes()) { \
-            for (int64_t i = 0; i < n; ++i) { \
-                out[i] = a[i] op b[i]; \
-            } \
-        } else { \
-            for (int64_t i = 0; i < n; ++i) { \
-                int64_t idx_a = detail::broadcast_index(i, result.sizes(), self_c.sizes(), self_c.strides()); \
-                int64_t idx_b = detail::broadcast_index(i, result.sizes(), other_c.sizes(), other_c.strides()); \
-                out[i] = a[idx_a] op b[idx_b]; \
-            } \
-        } \
+        detail::map_elements<bool, scalar_t, scalar_t>(result, detail::kCheapGrain, \
+            [](scalar_t x, scalar_t y) { return x op y; }, self_c, other_c); \
     }); \
     return result; \
 } \
 \
 inline Tensor name(const Tensor& self, Scalar other) { \
     PT_HOST_FALLBACK(name, self, other); \
-    PT_HOST_FALLBACK(name, self, other); \
     Tensor result = empty(self.sizes(), TensorOptions().dtype(c10::ScalarType::Bool).device(self.device())); \
     \
-    /* Ensure contiguous for sequential data[i] access */ \
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous(); \
-    const bool compare_in_double = c10::isIntegralType(self_c.dtype(), true) && other.isFloatingPoint(); \
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), #name "_scalar", [&] { \
-        bool* out = result.mutable_data_ptr<bool>(); \
-        const scalar_t* a = self_c.data_ptr<scalar_t>(); \
-        int64_t n = self_c.numel(); \
+    const bool compare_in_double = c10::isIntegralType(self.dtype(), true) && other.isFloatingPoint(); \
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), #name "_scalar", [&] { \
         if (compare_in_double) { \
             const double dval = other.toDouble(); \
-            for (int64_t i = 0; i < n; ++i) out[i] = static_cast<double>(a[i]) op dval; \
+            detail::map_elements<bool, scalar_t>(result, detail::kCheapGrain, \
+                [dval](scalar_t x) { return static_cast<double>(x) op dval; }, self); \
         } else { \
-            scalar_t val = other.to<scalar_t>(); \
-            for (int64_t i = 0; i < n; ++i) { \
-                out[i] = a[i] op val; \
-            } \
+            const scalar_t val = other.to<scalar_t>(); \
+            detail::map_elements<bool, scalar_t>(result, detail::kCheapGrain, \
+                [val](scalar_t x) { return x op val; }, self); \
         } \
     }); \
     return result; \
@@ -1667,31 +1295,40 @@ DEFINE_COMPARISON_OP(ge, >=)
 // shape and `other` was read linearly for self.numel() elements through self's scalar_t:
 // fmod(x[4], y[1]) read 3 floats past y (heap out-of-bounds read); a different dtype was
 // reinterpreted.
-#define A02_DEFINE_MODULO(name, expr)                                                          \
-inline Tensor name(const Tensor& self, const Tensor& other) { \
-    PT_HOST_FALLBACK(name, self, other); \
-    PT_HOST_FALLBACK(name, self, other);                                   \
-    auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
-    c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                         \
+namespace detail {
+template <typename T> T fmod_value(T x, T y) {
+    if constexpr (std::is_integral<T>::value) {
+        PT_CHECK_MSG(y != 0, "ZeroDivisionError");
+        if constexpr (std::is_signed<T>::value) { if (y == T(-1)) return T(0); }   // MIN % -1 traps
+        return static_cast<T>(x % y);
+    } else {
+        return std::fmod(x, y);
+    }
+}
+// The result has the sign of the divisor (Python %).
+template <typename T> T remainder_value(T x, T y) {
+    const T r = fmod_value(x, y);
+    return r != 0 && ((r < 0) != (y < 0)) ? static_cast<T>(r + y) : r;
+}
+}  // namespace detail
+
+#define A02_DEFINE_MODULO(name)                                                                  \
+inline Tensor name(const Tensor& self, const Tensor& other) {                                    \
+    PT_HOST_FALLBACK(name, self, other);                                                         \
+    const c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                   \
     const Tensor a_t = detail::cast_to(self, rt);                                                \
     const Tensor b_t = detail::cast_to(other, rt);                                               \
-    Tensor result = empty(result_shape, TensorOptions().dtype(rt).device(self.device()));       \
-    PT_DISPATCH_FLOATING_TYPES(rt, #name, [&] {                                                  \
-        const scalar_t* ap = a_t.data_ptr<scalar_t>();                                           \
-        const scalar_t* bp = b_t.data_ptr<scalar_t>();                                           \
-        scalar_t* rp = result.mutable_data_ptr<scalar_t>();                                      \
-        int64_t n = result.numel();                                                              \
-        for (int64_t i = 0; i < n; ++i) {                                                        \
-            const scalar_t x = ap[detail::broadcast_index(i, result.sizes(), a_t.sizes(), a_t.strides())]; \
-            const scalar_t y = bp[detail::broadcast_index(i, result.sizes(), b_t.sizes(), b_t.strides())]; \
-            rp[i] = (expr);                                                                      \
-        }                                                                                        \
+    Tensor result = empty(detail::broadcast_shapes(self.sizes(), other.sizes()),                 \
+                          TensorOptions().dtype(rt).device(self.device()));                      \
+    PT_DISPATCH_ALL_TYPES(rt, #name, [&] {                                                       \
+        detail::map_elements<scalar_t, scalar_t, scalar_t>(result, detail::kCostlyGrain,         \
+            [](scalar_t x, scalar_t y) { return detail::name##_value(x, y); }, a_t, b_t);        \
     });                                                                                          \
     return result;                                                                               \
 }
 
-A02_DEFINE_MODULO(fmod, std::fmod(x, y))
-A02_DEFINE_MODULO(remainder, x - std::floor(x / y) * y)
+A02_DEFINE_MODULO(fmod)
+A02_DEFINE_MODULO(remainder)
 #undef A02_DEFINE_MODULO
 
 } // namespace native

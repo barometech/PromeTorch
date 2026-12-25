@@ -250,19 +250,11 @@ inline Tensor masked_select(const Tensor& self, const Tensor& mask) {
     Tensor self_c = (self.sizes() == shape_ref && self.is_contiguous())
                         ? self : self.expand(shape_ref).contiguous();
 
-    // Materialize the (possibly broadcast / strided) Bool mask with a stride walk — contiguous()
-    // has no Bool kernel.
-    int64_t n = 1;
-    for (int64_t s : shape) n *= s;
-    std::vector<uint8_t> mask_flat(static_cast<size_t>(n));
-    const bool* mask_src = mask.data_ptr<bool>();
+    const Tensor mask_c = mask.expand(shape_ref).contiguous();
+    const int64_t n = mask_c.numel();
+    const bool* mask_data = mask_c.data_ptr<bool>();
     int64_t count = 0;
-    for (int64_t i = 0; i < n; ++i) {
-        const bool m = mask_src[detail::broadcast_index(i, shape_ref, mask.sizes(), mask.strides())];
-        mask_flat[static_cast<size_t>(i)] = m ? 1 : 0;
-        if (m) ++count;
-    }
-    const uint8_t* mask_data = mask_flat.data();
+    for (int64_t i = 0; i < n; ++i) count += mask_data[i];
 
     Tensor result = empty({count}, TensorOptions().dtype(self.dtype()).device(self.device()));
 
@@ -293,29 +285,14 @@ inline Tensor& masked_fill_(Tensor& self, const Tensor& mask, Scalar value) {
     PT_HOST_FALLBACK_INPLACE(masked_fill_, self, mask, value);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "masked_fill_: mask must be BoolTensor");
-    PT_CHECK_MSG(self.sizes() == mask.sizes(),
-        "masked_fill_: mask and tensor must have same shape");
+    PT_CHECK_MSG(c10::IntArrayRef(detail::broadcast_shapes(self.sizes(), mask.sizes())) == self.sizes(),
+        "masked_fill_: the mask is not broadcastable to the tensor's shape");
 
-    // Ensure contiguous for sequential data[i] access
-    Tensor mask_c = mask.is_contiguous() ? mask : mask.contiguous();
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
-    const bool* mask_data = mask_c.data_ptr<bool>();
-
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "masked_fill_", [&] {
-        scalar_t* data = self_c.mutable_data_ptr<scalar_t>();
-        scalar_t fill_val = value.to<scalar_t>();
-        int64_t n = self_c.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            if (mask_data[i]) {
-                data[i] = fill_val;
-            }
-        }
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "masked_fill_", [&] {
+        const scalar_t fill_val = value.to<scalar_t>();
+        detail::map_elements<scalar_t, scalar_t, bool>(self, detail::kCheapGrain,
+            [fill_val](scalar_t x, bool m) { return m ? fill_val : x; }, self, mask);
     });
-
-    if (!self.is_contiguous()) {
-        self.copy_(self_c);
-    }
 
     return self;
 }
@@ -353,33 +330,9 @@ inline Tensor where(const Tensor& condition, const Tensor& self, const Tensor& o
     Tensor self_p  = (self.dtype()  == result_dtype) ? self  : self.to(result_dtype);
     Tensor other_p = (other.dtype() == result_dtype) ? other : other.to(result_dtype);
 
-    const bool* cond_data = condition.data_ptr<bool>();
-
     PT_DISPATCH_ALL_TYPES_AND_BOOL(result_dtype, "where", [&] {
-        const scalar_t* self_data = self_p.data_ptr<scalar_t>();
-        const scalar_t* other_data = other_p.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-
-        int64_t n = result.numel();
-
-        // Fast path: all three inputs same shape AND all contiguous → linear indexing.
-        // The previous check only compared shapes and silently miscomputed when any input
-        // was a non-contig view (transpose / slice).
-        const bool same_shape = (condition.sizes() == self_p.sizes() && self_p.sizes() == other_p.sizes());
-        const bool all_contig = condition.is_contiguous() && self_p.is_contiguous() && other_p.is_contiguous();
-        if (same_shape && all_contig) {
-            for (int64_t i = 0; i < n; ++i) {
-                out[i] = cond_data[i] ? self_data[i] : other_data[i];
-            }
-        } else {
-            // Broadcasting / non-contiguous case: resolve each element via stride walk.
-            for (int64_t i = 0; i < n; ++i) {
-                int64_t cond_idx = detail::broadcast_index(i, result.sizes(), condition.sizes(), condition.strides());
-                int64_t self_idx = detail::broadcast_index(i, result.sizes(), self_p.sizes(), self_p.strides());
-                int64_t other_idx = detail::broadcast_index(i, result.sizes(), other_p.sizes(), other_p.strides());
-                out[i] = cond_data[cond_idx] ? self_data[self_idx] : other_data[other_idx];
-            }
-        }
+        detail::map_elements<scalar_t, bool, scalar_t, scalar_t>(result, detail::kCheapGrain,
+            [](bool c, scalar_t x, scalar_t y) { return c ? x : y; }, condition, self_p, other_p);
     });
 
     return result;
@@ -790,9 +743,10 @@ inline Tensor boolean_index(const Tensor& self, const Tensor& mask) {
     std::vector<int64_t> out_shape{0};
     for (int64_t d = mask.dim(); d < self.dim(); ++d) { inner *= self.size(d); out_shape.push_back(self.size(d)); }
     std::vector<int64_t> picked;
-    const bool* m = mask.data_ptr<bool>();
+    const Tensor mask_c = mask.contiguous();
+    const bool* m = mask_c.data_ptr<bool>();
     for (int64_t i = 0; i < lead; ++i) {
-        if (m[detail::broadcast_index(i, mask.sizes(), mask.sizes(), mask.strides())]) picked.push_back(i);
+        if (m[i]) picked.push_back(i);
     }
     out_shape[0] = static_cast<int64_t>(picked.size());
     Tensor self_c = self.is_contiguous() ? self : self.contiguous();

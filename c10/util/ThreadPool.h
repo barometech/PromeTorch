@@ -48,6 +48,7 @@
 #include <functional>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +57,10 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+
+#if defined(_M_X64) || defined(_M_IX86)
+#include <intrin.h>
+#endif
 
 #include "Futex.h"
 
@@ -210,6 +215,9 @@ public:
             if (num_threads <= 0) num_threads = 4;
         }
         num_workers_ = num_threads;
+        // Вызывающий поток исполняет чанки наравне с воркерами, поэтому своих
+        // потоков на один меньше: иначе на N ядрах работали бы N+1 поток.
+        helpers_ = num_workers_ - 1;
         slots_ = std::unique_ptr<Slot[]>(new Slot[num_workers_]);
         for (int i = 0; i < num_workers_; ++i) {
             slots_[i].ack.store(0, std::memory_order_relaxed);
@@ -219,7 +227,13 @@ public:
         const char* wd = std::getenv("PT_TP_TIMEOUT_MS");
         watchdog_ms_ = (wd && wd[0]) ? static_cast<uint32_t>(std::atoi(wd)) : 0;
 
-        for (int i = 0; i < num_workers_; ++i) {
+        // Сколько воркер крутится в ожидании следующего вызова до сна в futex.
+        // Пробуждение спящего стоит десятки мкс — дольше, чем сама операция над
+        // тензором в сотни тысяч элементов. PT_TP_SPIN_US=0 — спать сразу.
+        const char* spin = std::getenv("PT_TP_SPIN_US");
+        spin_ = std::chrono::microseconds(spin && spin[0] ? std::max(0, std::atoi(spin)) : 100);
+
+        for (int i = 0; i < helpers_; ++i) {
             workers_.emplace_back(&ThreadPool::worker_loop, this, i);
         }
     }
@@ -279,7 +293,7 @@ public:
 
         // I1: ждём пока все воркеры ack'нули предыдущий gen.
         const uint32_t prev_gen = gen_.load(std::memory_order_relaxed);
-        for (int i = 0; i < num_workers_; ++i) {
+        for (int i = 0; i < helpers_; ++i) {
             // Простой spin — обычно занят 0 циклов в steady state
             for (int spin = 0; spin < 256; ++spin) {
                 if (slots_[i].ack.load(std::memory_order_acquire) == prev_gen) goto next_slot;
@@ -306,8 +320,10 @@ public:
         // Бампим gen и будим всех — release-store пары с acquire-load
         // в worker_loop'е.
         const uint32_t new_gen = prev_gen + 1;
-        gen_.store(new_gen, std::memory_order_release);
-        futex_wake_all(&gen_);
+        // seq_cst: пара с sleepers_ в worker_loop — либо воркер увидит новый gen,
+        // либо мы увидим, что он собрался спать.
+        gen_.store(new_gen, std::memory_order_seq_cst);
+        if (sleepers_.load(std::memory_order_seq_cst) != 0) futex_wake_all(&gen_);
 
         // Master тоже работает (не ждёт впустую).
         {
@@ -326,10 +342,8 @@ public:
         }
 
         // Ждём пока все chunks dispatched. Spin → futex_wait.
-        for (int spin = 0; spin < 1024; ++spin) {
-            if (done_count_.load(std::memory_order_acquire)
-                >= static_cast<uint32_t>(n_chunks)) goto done_wait;
-        }
+        if (spin_until([&] { return done_count_.load(std::memory_order_acquire)
+                                    >= static_cast<uint32_t>(n_chunks); })) goto done_wait;
         for (;;) {
             const uint32_t cur = done_count_.load(std::memory_order_acquire);
             if (cur >= static_cast<uint32_t>(n_chunks)) break;
@@ -396,6 +410,31 @@ private:
         }
     }
 
+    static void cpu_relax() {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(_M_X64) || defined(_M_IX86)
+        _mm_pause();
+#elif defined(__aarch64__) && defined(__GNUC__)
+        __asm__ __volatile__("yield");
+#endif
+    }
+
+    // true — условие наступило за время spin_.
+    template <typename Ready>
+    bool spin_until(Ready ready) const {
+        if (ready()) return true;
+        if (spin_.count() == 0) return false;
+        const auto deadline = std::chrono::steady_clock::now() + spin_;
+        do {
+            for (int i = 0; i < 64; ++i) {
+                if (ready()) return true;
+                cpu_relax();
+            }
+        } while (std::chrono::steady_clock::now() < deadline);
+        return ready();
+    }
+
     void worker_loop(int worker_id) {
 #if defined(__linux__) && !defined(_WIN32)
         // PT_PIN_THREADS=1: воркер i закрепляется на i-м CPU из РАЗРЕШЁННОГО
@@ -420,7 +459,10 @@ private:
                 if (stop_.load(std::memory_order_acquire)) return;
                 const uint32_t g = gen_.load(std::memory_order_acquire);
                 if (g != observed_gen) { observed_gen = g; break; }
-                futex_wait(&gen_, observed_gen);
+                if (spin_until([&] { return gen_.load(std::memory_order_acquire) != observed_gen; })) continue;
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                if (gen_.load(std::memory_order_seq_cst) == observed_gen) futex_wait(&gen_, observed_gen);
+                sleepers_.fetch_sub(1, std::memory_order_relaxed);
             }
 
             if (stop_.load(std::memory_order_acquire)) return;
@@ -451,6 +493,8 @@ private:
     }
 
     int num_workers_ = 0;
+    int helpers_ = 0;                 // собственных потоков (num_workers_ - 1)
+    std::chrono::microseconds spin_{0};
     uint32_t watchdog_ms_ = 0;
     std::vector<int> allowed_cpus_;   // affinity процесса на момент создания
 
@@ -463,6 +507,7 @@ private:
 
     // Synchronization
     std::atomic<uint32_t> gen_{0};
+    std::atomic<uint32_t> sleepers_{0};   // воркеры, уснувшие (или засыпающие) на gen_
     std::atomic<uint32_t> next_chunk_{0};
     std::atomic<uint32_t> done_count_{0};
     std::atomic<int>      cur_n_chunks_{0};
