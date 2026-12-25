@@ -27,8 +27,12 @@
 //       предыдущий gen — `slot.ack == prev_gen` для всех слотов.
 //   I2. Воркер всегда перечитывает `state_.n_chunks` ПОСЛЕ observed gen
 //       change, не кеширует между gen.
-//   I3. `next_chunk` reset master'ом ТОЛЬКО после всех ack — workers
-//       не могут случайно claim chunks от prev gen.
+//   I3. Чанк k закреплён за потоком k (0 — вызывающий, i+1 — воркер i), как
+//       static-расписание OpenMP: повторные операции над тем же тензором
+//       находят свою часть данных в кэше своего ядра. Раздача «кто первый»
+//       гоняла строки между L3 ядер (fill 4 МБ: 56 мкс против 15). Чужой чанк
+//       поток берёт, только закончив свой, — на случай занятого ядра.
+//       Захват — slots_[k].taken == gen, поэтому сбрасывать его не нужно.
 //   I4. `tp_in_parallel` thread_local флаг блокирует nested parallel_for
 //       (превращает его в serial), предотвращая deadlock self-recursion.
 //       Флаг ставится/снимается RAII-guard'ом — исключение его не «залипает».
@@ -314,7 +318,6 @@ public:
         cur_end_    = end;
         cur_chunk_  = chunk_size;
         cur_n_chunks_.store(n_chunks, std::memory_order_relaxed);
-        next_chunk_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_relaxed);
         error_flag_.store(false, std::memory_order_relaxed);
         error_ = nullptr;
@@ -328,20 +331,7 @@ public:
         if (sleepers_.load(std::memory_order_seq_cst) != 0) futex_wake_all(&gen_);
 
         // Master тоже работает (не ждёт впустую).
-        {
-            ParallelRegionGuard in_parallel;
-            for (;;) {
-                const uint32_t k = next_chunk_.fetch_add(1, std::memory_order_acq_rel);
-                if (static_cast<int>(k) >= n_chunks) break;
-                const int64_t s = begin + (int64_t)k * chunk_size;
-                const int64_t e = std::min(s + chunk_size, end);
-                run_chunk(fn, s, e);
-                const uint32_t d = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (d == static_cast<uint32_t>(n_chunks)) {
-                    futex_wake_all(&done_count_);
-                }
-            }
-        }
+        drain(0, new_gen, n_chunks);
 
         // Ждём пока все chunks dispatched. Spin → futex_wait.
         if (spin_until([&] { return done_count_.load(std::memory_order_acquire)
@@ -388,7 +378,8 @@ public:
 private:
     struct alignas(64) Slot {
         std::atomic<uint32_t> ack{0};
-        uint32_t pad[15];  // pad до 64 байт
+        std::atomic<uint32_t> taken{0};   // gen, в котором чанк с номером слота уже взят
+        uint32_t pad[14];  // pad до 64 байт
     };
 
     // I4: t_in_parallel на время drain'а; снимается и при исключении.
@@ -409,6 +400,21 @@ private:
             std::lock_guard<std::mutex> g(error_mu_);
             if (!error_) error_ = std::current_exception();
             error_flag_.store(true, std::memory_order_release);
+        }
+    }
+
+    // I3: сначала свой чанк, потом оставшиеся чужие.
+    void drain(int self, uint32_t gen, int n_chunks) {
+        ParallelRegionGuard in_parallel;
+        for (int i = 0; i < n_chunks; ++i) {
+            const int k = (self + i) % n_chunks;
+            std::atomic<uint32_t>& taken = slots_[k].taken;
+            if (taken.load(std::memory_order_relaxed) == gen ||
+                taken.exchange(gen, std::memory_order_acq_rel) == gen) continue;
+            const int64_t s = cur_begin_ + static_cast<int64_t>(k) * cur_chunk_;
+            run_chunk(*cur_fn_, s, std::min(s + cur_chunk_, cur_end_));
+            const uint32_t d = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (d == static_cast<uint32_t>(n_chunks)) futex_wake_all(&done_count_);
         }
     }
 
@@ -472,22 +478,7 @@ private:
             // I2: перечитываем descriptor КАЖДЫЙ wake — не кешируем.
             const int n_chunks = cur_n_chunks_.load(std::memory_order_acquire);
 
-            // Drain chunks. master также drain'ит — race на next_chunk_
-            // отрабатывается atomic fetch_add.
-            {
-                ParallelRegionGuard in_parallel;
-                for (;;) {
-                    const uint32_t k = next_chunk_.fetch_add(1, std::memory_order_acq_rel);
-                    if (static_cast<int>(k) >= n_chunks) break;
-                    const int64_t s = cur_begin_ + (int64_t)k * cur_chunk_;
-                    const int64_t e = std::min(s + cur_chunk_, cur_end_);
-                    run_chunk(*cur_fn_, s, e);
-                    const uint32_t d = done_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                    if (d == static_cast<uint32_t>(n_chunks)) {
-                        futex_wake_all(&done_count_);
-                    }
-                }
-            }
+            drain(worker_id + 1, observed_gen, n_chunks);
 
             // Ack текущий gen → master разрешит следующий dispatch
             slots_[worker_id].ack.store(observed_gen, std::memory_order_release);
@@ -510,7 +501,6 @@ private:
     // Synchronization
     std::atomic<uint32_t> gen_{0};
     std::atomic<uint32_t> sleepers_{0};   // воркеры, уснувшие (или засыпающие) на gen_
-    std::atomic<uint32_t> next_chunk_{0};
     std::atomic<uint32_t> done_count_{0};
     std::atomic<int>      cur_n_chunks_{0};
     std::atomic<uint32_t> stop_{0};
