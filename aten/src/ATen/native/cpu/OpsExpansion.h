@@ -139,40 +139,20 @@ inline Tensor pad_constant(const Tensor& self,
                            Scalar value = Scalar(0)) {
     PT_HOST_FALLBACK(pad_constant, self, pad, value);
     auto out_shape = detail_pad::compute_output_shape(self, pad);
-    Tensor self_c = self.is_contiguous() ? self : self.contiguous();
     Tensor out = at::full(out_shape,
                           value,
                           TensorOptions().dtype(self.dtype()).device(self.device()));
-    int64_t ndim = self.dim();
-    int64_t npad = static_cast<int64_t>(pad.size() / 2);
-    std::vector<int64_t> begin(ndim, 0);
-    for (int64_t i = 0; i < npad; ++i) {
-        int64_t d = ndim - 1 - i;
-        begin[d] = pad[2 * i];
+    // The part of self that stays (a negative pad crops) goes to its place in the output.
+    Tensor src = self, dst = out;
+    for (int64_t i = 0; i < static_cast<int64_t>(pad.size() / 2); ++i) {
+        const int64_t d = self.dim() - 1 - i, before = pad[2 * i];
+        const int64_t from = std::max<int64_t>(0, -before), to = std::max<int64_t>(0, before);
+        const int64_t n = std::min(self.size(d) - from, out.size(d) - to);
+        if (n <= 0) return out;
+        src = src.narrow(d, from, n);
+        dst = dst.narrow(d, to, n);
     }
-
-    // A02 fix: iterate over OUTPUT positions and copy the source element when it exists.
-    // The old loop walked the source and wrote dst[(c + begin) * stride]; with a negative
-    // (cropping) pad that offset went below 0 or past the end (heap out-of-bounds write) and
-    // corrupted neighbouring rows in multi-dim tensors.
-    PT_DISPATCH_ALL_TYPES(self.dtype(), "pad_constant", [&] {
-        const scalar_t* src = self_c.data_ptr<scalar_t>();
-        scalar_t* dst = out.mutable_data_ptr<scalar_t>();
-        const int64_t on = out.numel();
-        for (int64_t i = 0; i < on; ++i) {
-            int64_t rem = i;
-            int64_t src_off = 0;
-            bool inside = true;
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                const int64_t oc = rem % out.size(d);
-                rem /= out.size(d);
-                const int64_t sc = oc - begin[d];
-                if (sc < 0 || sc >= self_c.size(d)) { inside = false; break; }
-                src_off += sc * self_c.stride(d);
-            }
-            if (inside) dst[i] = src[src_off];
-        }
-    });
+    if (src.numel() > 0) dst.copy_(src);
     return out;
 }
 
@@ -717,42 +697,33 @@ inline Tensor logical_not(const Tensor& a) {
 
 inline Tensor isfinite(const Tensor& self) {
     PT_HOST_FALLBACK(isfinite, self);
-    Tensor sc = self.is_contiguous() ? self : self.contiguous();
     Tensor out = empty(self.sizes(),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
-    bool* op = out.mutable_data_ptr<bool>();
-    int64_t n = self.numel();
+    if (c10::isIntegralType(self.dtype(), true)) return out.fill_(Scalar(true));
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "isfinite", [&] {
-        const scalar_t* d = sc.data_ptr<scalar_t>();
-        for (int64_t i = 0; i < n; ++i) op[i] = std::isfinite(d[i]);
+        detail::map_elements<bool, scalar_t>(out, detail::kCheapGrain, [](scalar_t d) { return d - d == scalar_t(0); }, self);
     });
     return out;
 }
 
 inline Tensor isinf(const Tensor& self) {
     PT_HOST_FALLBACK(isinf, self);
-    Tensor sc = self.is_contiguous() ? self : self.contiguous();
     Tensor out = empty(self.sizes(),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
-    bool* op = out.mutable_data_ptr<bool>();
-    int64_t n = self.numel();
+    if (c10::isIntegralType(self.dtype(), true)) return out.fill_(Scalar(false));
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "isinf", [&] {
-        const scalar_t* d = sc.data_ptr<scalar_t>();
-        for (int64_t i = 0; i < n; ++i) op[i] = std::isinf(d[i]);
+        detail::map_elements<bool, scalar_t>(out, detail::kCheapGrain, [](scalar_t d) { return std::abs(d) == std::numeric_limits<scalar_t>::infinity(); }, self);
     });
     return out;
 }
 
 inline Tensor isnan(const Tensor& self) {
     PT_HOST_FALLBACK(isnan, self);
-    Tensor sc = self.is_contiguous() ? self : self.contiguous();
     Tensor out = empty(self.sizes(),
                        TensorOptions().dtype(c10::ScalarType::Bool).device(self.device()));
-    bool* op = out.mutable_data_ptr<bool>();
-    int64_t n = self.numel();
+    if (c10::isIntegralType(self.dtype(), true)) return out.fill_(Scalar(false));
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "isnan", [&] {
-        const scalar_t* d = sc.data_ptr<scalar_t>();
-        for (int64_t i = 0; i < n; ++i) op[i] = std::isnan(d[i]);
+        detail::map_elements<bool, scalar_t>(out, detail::kCheapGrain, [](scalar_t d) { return d != d; }, self);
     });
     return out;
 }

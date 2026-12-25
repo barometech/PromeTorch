@@ -6,6 +6,8 @@
 // ============================================================================
 
 #include "aten/src/ATen/native/cpu/hot_loops.h"
+#include "aten/src/ATen/native/cpu/ReduceLoops.h"
+#include "aten/src/ATen/native/cpu/tuda/TudaGemm.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaBLAS.h"
@@ -492,8 +494,27 @@ void sgemv(int64_t M, int64_t N, float alpha, const float* A, int64_t lda, const
     cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)M, (int)N,
                 alpha, A, (int)lda, x, 1, beta, y, 1);
 #else
-    tuda::blas::sgemv(M, N, alpha, A, lda, x, beta, y);
+    if (M * N < 65536) { tuda::blas::sgemv(M, N, alpha, A, lda, x, beta, y); return; }
+    c10::get_thread_pool().parallel_for(0, (M + 3) / 4, [&](int64_t b, int64_t e) {   // rows go in fours
+        tuda::blas::sgemv(std::min(M, e * 4) - b * 4, N, alpha, A + b * 4 * lda, lda, x, beta, y + b * 4);
+    }, 1);
 #endif
+}
+void sgemm_batch(int64_t batch, int64_t M, int64_t K, int64_t N, const float* A, const float* B, float* C) {
+    auto run = [&](int64_t b, int64_t e) {
+        for (; b < e; ++b) sgemm(M, K, N, 1.0f, A + b * M * K, K, B + b * K * N, N, 0.0f, C + b * M * N, N);
+    };
+#if defined(PT_USE_EML_BLAS) || defined(PT_USE_SYSTEM_BLAS)
+    run(0, batch);   // the library threads each product itself; EML must not run on pool threads
+#else
+    auto& pool = c10::get_thread_pool();
+    if (batch >= pool.num_threads() && batch * M * K * N >= 65536) pool.parallel_for(0, batch, run, 1);
+    else run(0, batch);
+#endif
+}
+void dgemm(int64_t M, int64_t K, int64_t N, const double* A, int64_t rsa, int64_t csa,
+           const double* B, int64_t rsb, int64_t csb, double* C, int64_t ldc) {
+    tuda::blas::dgemm(M, K, N, A, rsa, csa, B, rsb, csb, C, ldc);
 }
 float sdot(int64_t n, const float* a, const float* b) {
 #if defined(PT_USE_EML_BLAS)
@@ -679,48 +700,19 @@ DEFINE_HOT_UNARY(sign,       tuda::sign_vec(v),       ((x > 0.0f) ? 1.0f : ((x <
 // ============================================================================
 
 float sum_loop(const float* data, int64_t n) {
-    if (n >= 65536) {
-        auto& pool = c10::get_thread_pool();
-        int nt = pool.num_threads();
-        std::vector<float> partial(nt, 0.0f);
-        std::atomic<int> cid{0};
-        pool.parallel_for(n, [&](int64_t s, int64_t e) {
-            float ls = tuda::vec_sum(data + s, e - s);
-            int id = cid.fetch_add(1, std::memory_order_relaxed);
-            partial[id] = ls;
-        });
-        float t = 0; for (int i = 0; i < nt; ++i) t += partial[i];
-        return t;
-    }
-    return tuda::vec_sum(data, n);
+    return detail::fold_blocks<float>(n, 0.0f,
+        [&](int64_t b, int64_t e) { return tuda::vec_sum(data + b, e - b); },
+        [](float a, float b) { return a + b; });
 }
 
 void sum_dim_loop(const float* in, float* out, int64_t outer_size, int64_t reduce_size, int64_t inner_size) {
-    constexpr int W = VecF::width;
+    const detail::DimBlock block({outer_size, reduce_size, inner_size}, 1);
     if (inner_size == 1) {
-        c10::parallel_for_1d(outer_size, [&](int64_t start, int64_t end) {
-            for (int64_t o = start; o < end; ++o)
-                out[o] = tuda::vec_sum(in + o * reduce_size, reduce_size);
-        }, 16);
+        detail::for_dim_blocks(block, [&](int64_t o, int64_t, int64_t) {
+            out[o] = tuda::vec_sum(in + o * reduce_size, reduce_size);
+        });
     } else {
-        c10::parallel_for_1d(outer_size, [&](int64_t start, int64_t end) {
-            for (int64_t o = start; o < end; ++o) {
-                float* orow = out + o * inner_size;
-                std::memset(orow, 0, inner_size * sizeof(float));
-                for (int64_t r = 0; r < reduce_size; ++r) {
-                    const float* irow = in + (o * reduce_size + r) * inner_size;
-                    int64_t j = 0;
-                    for (; j + 4*W <= inner_size; j += 4*W) {
-                        (VecF::load(orow+j) + VecF::load(irow+j)).store(orow+j);
-                        (VecF::load(orow+j+W) + VecF::load(irow+j+W)).store(orow+j+W);
-                        (VecF::load(orow+j+2*W) + VecF::load(irow+j+2*W)).store(orow+j+2*W);
-                        (VecF::load(orow+j+3*W) + VecF::load(irow+j+3*W)).store(orow+j+3*W);
-                    }
-                    for (; j + W <= inner_size; j += W) (VecF::load(orow+j) + VecF::load(irow+j)).store(orow+j);
-                    for (; j < inner_size; ++j) orow[j] += irow[j];
-                }
-            }
-        }, 16);
+        detail::fold_dim<float>(in, out, block, 0.0f, [](float a, float b) { return a + b; });
     }
 }
 
@@ -878,16 +870,7 @@ void sgemm_tn(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int6
                 alpha, A, (int)lda, B, (int)ldb,
                 beta, C, (int)ldc);
 #else
-    // Fallback: use thread-local buffer to avoid heap alloc per call
-    // For MNIST sizes (M=64, K=512): 64*512*4 = 128KB — fits in stack/TLS
-    static thread_local std::vector<float> At_buf;
-    int64_t sz = K * M;
-    if ((int64_t)At_buf.size() < sz) At_buf.resize(sz);
-    float* At = At_buf.data();
-    for (int64_t m = 0; m < M; ++m)
-        for (int64_t k = 0; k < K; ++k)
-            At[k * M + m] = A[m * lda + k];
-    tuda::blas::sgemm(K, M, N, alpha, At, M, B, ldb, beta, C, ldc);
+    tuda::blas::sgemm_tn(K, M, N, alpha, A, lda, B, ldb, beta, C, ldc);
 #endif
 }
 

@@ -61,7 +61,7 @@ inline Tensor narrow(const Tensor& self, int64_t dim, int64_t start, int64_t len
 
     int64_t dim_size = self.size(dim);
     if (start < 0) start += dim_size;
-    PT_CHECK_MSG(start >= 0 && start < dim_size,
+    PT_CHECK_MSG(start >= 0 && start <= dim_size,   // start == size is a valid empty range
         "narrow: start ", start, " out of range");
     // A02 / R14: `start + length` overflowed int64 for a huge length (UB) and could pass the
     // bound, producing a view far larger than the storage. Compare without adding.
@@ -159,6 +159,51 @@ inline Tensor index(const Tensor& self, int64_t index) {
 // Index Select - Select specific indices along a dimension
 // ============================================================================
 
+namespace detail {
+
+// Walks `index` in runs along its last dimension: run(pos, n, a, b) gets the position of the run in
+// the (contiguous) index and the matching offsets under the strides sa / sb, `dim` excluded.
+template <typename Run>
+void for_index_runs(const Tensor& index, int64_t dim, c10::IntArrayRef sa, c10::IntArrayRef sb, bool parallel, Run run) {
+    const int64_t last = index.dim() - 1, n = index.size(last);
+    if (index.numel() == 0) return;
+    const int64_t runs = index.numel() / n;
+    auto walk = [&](int64_t begin, int64_t end) {
+        for (int64_t r = begin; r < end; ++r) {
+            int64_t rest = r, a = 0, b = 0;
+            for (int64_t d = last - 1; d >= 0; --d) {
+                const int64_t at = rest % index.size(d);
+                rest /= index.size(d);
+                if (d != dim) a += at * sa[d];
+                b += at * sb[d];
+            }
+            run(r * n, n, a, b);
+        }
+    };
+    if (!parallel || index.numel() < kCostlyGrain) walk(0, runs);
+    else c10::get_thread_pool().parallel_for(0, runs, walk, /*min_grain=*/1);
+}
+
+// put(self[..., index[i], ...], src[i]) for every element of index, in order. Rows can go to
+// different threads when `dim` is the last dimension (they never meet in self).
+template <typename T, typename Put>
+void scatter_loop(const char* op, Tensor& self, int64_t dim, const Tensor& index_c, const Tensor& src, Put put) {
+    T* const dst = self.mutable_data_ptr<T>();
+    const T* const from = src.data_ptr<T>();
+    const int64_t* const idx = index_c.data_ptr<int64_t>();
+    const int64_t last = self.dim() - 1, size = self.size(dim), along = self.stride(dim);
+    const int64_t da = last == dim ? 0 : self.stride(last), db = src.stride(last);
+    for_index_runs(index_c, dim, self.strides(), src.strides(), last == dim, [&](int64_t pos, int64_t n, int64_t a, int64_t b) {
+        for (int64_t j = 0; j < n; ++j) {
+            const int64_t i = idx[pos + j];
+            PT_CHECK_MSG(i >= 0 && i < size, op, ": index out of bounds");
+            put(dst[a + i * along + j * da], from[b + j * db]);
+        }
+    });
+}
+
+}  // namespace detail
+
 inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index) {
     PT_HOST_FALLBACK(index_select, self, dim, index);
     int64_t ndim = self.dim();
@@ -186,48 +231,31 @@ inline Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index)
     const Tensor index_c = index.is_contiguous() ? index : index.contiguous();
     const int64_t* idx_data = index_c.data_ptr<int64_t>();
 
+    for (int64_t k = 0; k < num_indices; ++k) {
+        PT_CHECK_MSG(idx_data[k] >= 0 && idx_data[k] < self_c.size(dim), "index_select: index out of bounds");
+    }
+    if (result.numel() == 0) return result;
+    const detail::DimBlock block(self_c.sizes(), dim);
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "index_select", [&] {
         const scalar_t* src = self_c.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
-        int64_t outer_size = 1;
-        for (int64_t i = 0; i < dim; ++i) outer_size *= self_c.size(i);
-        int64_t inner_size = 1;
-        for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self_c.size(i);
-
-        const int64_t src_dim_stride = self_c.stride(dim);
-        const int64_t dst_dim_stride = result.stride(dim);
-
-        for (int64_t outer = 0; outer < outer_size; ++outer) {
-            // Decompose outer linear index into per-dim offsets honoring strides.
-            int64_t src_outer_off = 0, dst_outer_off = 0;
-            {
-                int64_t t = outer;
-                for (int64_t d = dim - 1; d >= 0; --d) {
-                    src_outer_off += (t % self_c.size(d)) * self_c.stride(d);
-                    dst_outer_off += (t % result.size(d)) * result.stride(d);
-                    t /= self_c.size(d);
+        const int64_t inner = block.inner;
+        auto run = [&](int64_t begin, int64_t end) {
+            for (int64_t u = begin; u < end;) {
+                const int64_t o = u / num_indices, k0 = u % num_indices, k1 = std::min(num_indices, k0 + end - u);
+                const scalar_t* from = src + o * block.n * inner;
+                scalar_t* to = dst + o * num_indices * inner;
+                if (inner == 1) {
+                    for (int64_t k = k0; k < k1; ++k) to[k] = from[idx_data[k]];
+                } else {
+                    for (int64_t k = k0; k < k1; ++k) std::copy_n(from + idx_data[k] * inner, inner, to + k * inner);
                 }
+                u += k1 - k0;
             }
-            for (int64_t idx = 0; idx < num_indices; ++idx) {
-                int64_t src_idx = idx_data[idx];
-                PT_CHECK_MSG(src_idx >= 0 && src_idx < self_c.size(dim),
-                    "index_select: index out of bounds");
-                // Inner dims: walk inner linear index → proper stride offset.
-                for (int64_t inner = 0; inner < inner_size; ++inner) {
-                    int64_t src_inner_off = 0, dst_inner_off = 0;
-                    int64_t t = inner;
-                    for (int64_t d = ndim - 1; d > dim; --d) {
-                        src_inner_off += (t % self_c.size(d)) * self_c.stride(d);
-                        dst_inner_off += (t % result.size(d)) * result.stride(d);
-                        t /= self_c.size(d);
-                    }
-                    int64_t src_offset = src_outer_off + src_idx * src_dim_stride + src_inner_off;
-                    int64_t dst_offset = dst_outer_off + idx * dst_dim_stride + dst_inner_off;
-                    dst[dst_offset] = src[src_offset];
-                }
-            }
-        }
+        };
+        const int64_t units = block.outer * num_indices;
+        if (units * inner <= detail::kCheapGrain) run(0, units);
+        else c10::get_thread_pool().parallel_for(0, units, run, /*min_grain=*/1);
     });
 
     return result;
@@ -354,11 +382,7 @@ inline Tensor nonzero(const Tensor& self) {
         const scalar_t* data = self_c.data_ptr<scalar_t>();
         int64_t n = self_c.numel();
 
-        for (int64_t i = 0; i < n; ++i) {
-            if (data[i] != static_cast<scalar_t>(0)) {
-                ++count;
-            }
-        }
+        for (int64_t i = 0; i < n; ++i) count += data[i] != static_cast<scalar_t>(0);
     });
 
     int64_t ndim = self.dim();
@@ -372,18 +396,21 @@ inline Tensor nonzero(const Tensor& self) {
 
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self_c.dtype(), "nonzero", [&] {
         const scalar_t* data = self_c.data_ptr<scalar_t>();
-        int64_t n = self_c.numel();
-        int64_t out_idx = 0;
-
-        for (int64_t i = 0; i < n; ++i) {
-            if (data[i] != static_cast<scalar_t>(0)) {
-                // Convert linear index to multi-dimensional
-                int64_t remaining = i;
-                for (int64_t d = ndim - 1; d >= 0; --d) {
-                    out[out_idx * ndim + d] = remaining % self_c.size(d);
-                    remaining /= self_c.size(d);
-                }
-                ++out_idx;
+        // Coordinates of the current row are kept, only the last one runs. The row is written for
+        // every element and kept when the element is nonzero, which avoids a hard-to-predict branch.
+        const int64_t last = ndim - 1, len = ndim ? self_c.size(last) : 1;
+        std::vector<int64_t> at(static_cast<size_t>(std::max<int64_t>(ndim, 1)), 0);
+        int64_t found = 0;
+        for (int64_t base = 0; found < count; base += len) {
+            for (int64_t j = 0; j < len && found < count; ++j) {
+                int64_t* row = out + found * ndim;
+                for (int64_t d = 0; d < last; ++d) row[d] = at[static_cast<size_t>(d)];
+                if (ndim) row[last] = j;
+                found += data[base + j] != static_cast<scalar_t>(0);
+            }
+            for (int64_t d = last - 1; d >= 0; --d) {
+                if (++at[static_cast<size_t>(d)] < self_c.size(d)) break;
+                at[static_cast<size_t>(d)] = 0;
             }
         }
     });
@@ -424,33 +451,16 @@ inline Tensor gather(const Tensor& self, int64_t dim, const Tensor& index) {
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "gather", [&] {
         const scalar_t* src = self.data_ptr<scalar_t>();
         scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
-        int64_t n = index.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            // Convert linear index to multi-dimensional for index tensor
-            int64_t remaining = i;
-            std::vector<int64_t> idx_coords(ndim);
-
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                idx_coords[d] = remaining % index.size(d);
-                remaining /= index.size(d);
+        const int64_t size = self.size(dim), along = self.stride(dim);
+        const int64_t step = dim == ndim - 1 ? 0 : self.stride(ndim - 1);
+        detail::for_index_runs(index_c, dim, self.strides(), result.strides(), /*parallel=*/true,
+                               [&](int64_t pos, int64_t n, int64_t a, int64_t) {
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t i = idx_data[pos + j];
+                PT_CHECK_MSG(i >= 0 && i < size, "gather: index out of bounds");
+                dst[pos + j] = src[a + i * along + j * step];
             }
-
-            // Get the index value for gather dimension
-            int64_t gather_idx = idx_data[i];
-            PT_CHECK_MSG(gather_idx >= 0 && gather_idx < self.size(dim),
-                "gather: index out of bounds");
-
-            // Compute source index
-            int64_t src_idx = 0;
-            for (int64_t d = 0; d < ndim; ++d) {
-                int64_t coord = (d == dim) ? gather_idx : idx_coords[d];
-                src_idx += coord * self.stride(d);
-            }
-
-            dst[i] = src[src_idx];
-        }
+        });
     });
 
     return result;
@@ -491,13 +501,6 @@ inline void check_and_prepare_scatter(const char* op, const Tensor& self, int64_
     index_c = index.is_contiguous() ? index : index.contiguous();
 }
 
-// Offset of the src element that corresponds to index coordinates `coords`.
-inline int64_t scatter_src_offset(const std::vector<int64_t>& coords, const Tensor& src) {
-    int64_t off = 0;
-    for (size_t d = 0; d < coords.size(); ++d) off += coords[d] * src.stride(static_cast<int64_t>(d));
-    return off;
-}
-
 inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
     PT_HOST_FALLBACK_INPLACE(scatter_, self, dim, index, src);
     int64_t ndim = self.dim();
@@ -508,35 +511,9 @@ inline Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Te
 
     Tensor index_cc;
     check_and_prepare_scatter("scatter_", self, dim, index, src, index_cc);
-    const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "scatter_", [&] {
-        scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src.data_ptr<scalar_t>();
-
-        int64_t n = index.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            int64_t remaining = i;
-            std::vector<int64_t> idx_coords(ndim);
-
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                idx_coords[d] = remaining % index.size(d);
-                remaining /= index.size(d);
-            }
-
-            int64_t scatter_idx = idx_data[i];
-            PT_CHECK_MSG(scatter_idx >= 0 && scatter_idx < self.size(dim),
-                "scatter_: index out of bounds");
-
-            int64_t dst_idx = 0;
-            for (int64_t d = 0; d < ndim; ++d) {
-                int64_t coord = (d == dim) ? scatter_idx : idx_coords[d];
-                dst_idx += coord * self.stride(d);
-            }
-
-            dst[dst_idx] = src_data[scatter_src_offset(idx_coords, src)];
-        }
+        detail::scatter_loop<scalar_t>("scatter_", self, dim, index_cc, src, [](scalar_t& a, scalar_t b) { a = b; });
     });
 
     return self;
@@ -562,35 +539,9 @@ inline Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, cons
 
     Tensor index_cc;
     check_and_prepare_scatter("scatter_add_", self, dim, index, src, index_cc);
-    const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "scatter_add_", [&] {
-        scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src.data_ptr<scalar_t>();
-
-        int64_t n = index.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            int64_t remaining = i;
-            std::vector<int64_t> idx_coords(ndim);
-
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                idx_coords[d] = remaining % index.size(d);
-                remaining /= index.size(d);
-            }
-
-            int64_t scatter_idx = idx_data[i];
-            PT_CHECK_MSG(scatter_idx >= 0 && scatter_idx < self.size(dim),
-                "scatter_add_: index out of bounds");
-
-            int64_t dst_idx = 0;
-            for (int64_t d = 0; d < ndim; ++d) {
-                int64_t coord = (d == dim) ? scatter_idx : idx_coords[d];
-                dst_idx += coord * self.stride(d);
-            }
-
-            dst[dst_idx] += src_data[scatter_src_offset(idx_coords, src)];
-        }
+        detail::scatter_loop<scalar_t>("scatter_add_", self, dim, index_cc, src, [](scalar_t& a, scalar_t b) { a = static_cast<scalar_t>(a + b); });
     });
 
     return self;
@@ -824,7 +775,6 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
 
     Tensor index_cc;
     check_and_prepare_scatter("scatter_reduce_", self, dim, index, src, index_cc);
-    const int64_t* idx_data = index_cc.data_ptr<int64_t>();
 
     // For "mean" we track counts in a buffer indexed by the SAME strided dst_idx as self.
     // A02 fix: that buffer must have self's strides, else a non-contiguous self makes dst_idx
@@ -838,45 +788,16 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
 
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "scatter_reduce_", [&] {
         scalar_t* dst = self.mutable_data_ptr<scalar_t>();
-        const scalar_t* src_data = src.data_ptr<scalar_t>();
         int64_t* cnt_data = (reduce == "mean") ? counts.mutable_data_ptr<int64_t>() : nullptr;
 
-        int64_t n = index.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            int64_t remaining = i;
-            std::vector<int64_t> idx_coords(ndim);
-
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                idx_coords[d] = remaining % index.size(d);
-                remaining /= index.size(d);
-            }
-
-            int64_t scatter_idx = idx_data[i];
-            PT_CHECK_MSG(scatter_idx >= 0 && scatter_idx < self.size(dim),
-                "scatter_reduce_: index out of bounds");
-
-            int64_t dst_idx = 0;
-            for (int64_t d = 0; d < ndim; ++d) {
-                int64_t coord = (d == dim) ? scatter_idx : idx_coords[d];
-                dst_idx += coord * self.stride(d);
-            }
-
-            scalar_t val = src_data[scatter_src_offset(idx_coords, src)];
-
-            if (reduce == "sum" || reduce == "add") {
-                dst[dst_idx] += val;
-            } else if (reduce == "prod") {
-                dst[dst_idx] *= val;
-            } else if (reduce == "amax") {
-                dst[dst_idx] = std::max(dst[dst_idx], val);
-            } else if (reduce == "amin") {
-                dst[dst_idx] = std::min(dst[dst_idx], val);
-            } else if (reduce == "mean") {
-                dst[dst_idx] += val;
-                cnt_data[dst_idx] += 1;
-            }
-        }
+        auto put = [&](auto fn) { detail::scatter_loop<scalar_t>("scatter_reduce_", self, dim, index_cc, src, fn); };
+        if (reduce == "prod") put([](scalar_t& a, scalar_t b) { a = static_cast<scalar_t>(a * b); });
+        else if (reduce == "amax") put([](scalar_t& a, scalar_t b) { if (detail::max_improves(b, a)) a = b; });
+        else if (reduce == "amin") put([](scalar_t& a, scalar_t b) { if (detail::min_improves(b, a)) a = b; });
+        else put([&](scalar_t& a, scalar_t b) {
+            a = static_cast<scalar_t>(a + b);
+            if (cnt_data) ++cnt_data[&a - dst];
+        });
 
         // For mean, divide by counts.
         // A02 fix: PyTorch's default include_self=True averages the original self value
@@ -886,7 +807,15 @@ inline Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
             int64_t total = self.numel();
             for (int64_t j = 0; j < total; ++j) {
                 if (cnt_data[j] > 0) {
-                    dst[j] /= static_cast<scalar_t>(cnt_data[j] + 1);
+                    // The divisor stays int64: cast to uint8 the 256th element made it zero
+                    // (SIGFPE). Integers round down, as in PyTorch.
+                    const int64_t c = cnt_data[j] + 1;
+                    if constexpr (std::is_integral<scalar_t>::value) {
+                        const int64_t v = static_cast<int64_t>(dst[j]);
+                        dst[j] = static_cast<scalar_t>(v / c - (v % c < 0 ? 1 : 0));
+                    } else {
+                        dst[j] /= static_cast<scalar_t>(c);
+                    }
                 }
             }
         }

@@ -437,31 +437,18 @@ inline Tensor repeat(const Tensor& self, c10::IntArrayRef repeats) {
 
     Tensor result = empty(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
 
-    // Copy data with tiling
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "repeat", [&] {
-        const scalar_t* src = self.data_ptr<scalar_t>();
-        scalar_t* dst = result.mutable_data_ptr<scalar_t>();
+    if (result.numel() == 0) return result;
 
-        // Simple implementation: iterate over result and compute source index
-        int64_t total = result.numel();
-        for (int64_t i = 0; i < total; ++i) {
-            // Convert linear index to multi-dimensional
-            int64_t remaining = i;
-            int64_t src_idx = 0;
-            int64_t src_stride = 1;
-
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                int64_t result_dim = d + offset;
-                int64_t idx_in_dim = remaining % result_shape[result_dim];
-                remaining /= result_shape[result_dim];
-
-                int64_t src_idx_in_dim = idx_in_dim % self.size(d);
-                src_idx += src_idx_in_dim * self.stride(d);
-            }
-
-            dst[i] = src[src_idx];
-        }
-    });
+    // Every dimension splits into (copies, size): the copies re-read the same source.
+    std::vector<int64_t> sizes, dst_strides, src_strides;
+    for (int64_t i = 0; i < ndim_repeats; ++i) {
+        const int64_t size = i < offset ? 1 : self.size(i - offset);
+        sizes.insert(sizes.end(), {repeats[i], size});
+        dst_strides.insert(dst_strides.end(), {result.stride(i) * size, result.stride(i)});
+        src_strides.insert(src_strides.end(), {0, i < offset ? 0 : self.stride(i - offset)});
+    }
+    detail::strided_copy(self.itemsize(), result.data_ptr(), self.data_ptr(), static_cast<int64_t>(sizes.size()),
+                         sizes.data(), dst_strides.data(), src_strides.data());
 
     return result;
 }
@@ -747,32 +734,8 @@ inline Tensor cat(const std::vector<Tensor>& tensors, int64_t dim = 0) {
     // Copy data
     int64_t offset = 0;
     for (const Tensor& t_in : tensors) {
-        const Tensor t = (t_in.dtype() == result_dtype) ? t_in : t_in.to(result_dtype);
-        // Use narrow to get view into result, then copy
-        Tensor dst = result.narrow(dim, offset, t.size(dim));
-
-        PT_DISPATCH_ALL_TYPES_AND_BOOL(result.dtype(), "cat_copy", [&] {
-            // Simple copy for contiguous case
-            if (t.is_contiguous() && dst.is_contiguous()) {
-                const scalar_t* src_data = t.data_ptr<scalar_t>();
-                scalar_t* dst_data = dst.mutable_data_ptr<scalar_t>();
-                if (t.nbytes() > 0) std::memcpy(dst_data, src_data, t.nbytes());   // A02: empty input
-            } else {
-                // Non-contiguous: make source contiguous, then copy
-                Tensor t_c = t.contiguous();
-                Tensor dst_c = dst.contiguous();
-                const scalar_t* src_data = t_c.data_ptr<scalar_t>();
-                scalar_t* dst_data = dst_c.mutable_data_ptr<scalar_t>();
-                int64_t n = t_c.numel();
-                for (int64_t i = 0; i < n; ++i) {
-                    dst_data[i] = src_data[i];
-                }
-                // Copy back to the (possibly non-contiguous) dst view
-                dst.copy_(dst_c);
-            }
-        });
-
-        offset += t.size(dim);
+        result.narrow(dim, offset, t_in.size(dim)).copy_(t_in);   // converts the dtype as well
+        offset += t_in.size(dim);
     }
 
     return result;
@@ -798,46 +761,27 @@ inline Tensor stack(const std::vector<Tensor>& tensors, int64_t dim = 0) {
 
 inline Tensor flip(const Tensor& self, c10::IntArrayRef dims) {
     PT_HOST_FALLBACK(flip, self, dims);
-    Tensor input = self.contiguous();
-    Tensor result = empty(input.sizes(), TensorOptions().dtype(input.dtype()).device(input.device()));
+    const int64_t ndim = self.dim();
+    Tensor result = empty(self.sizes(), TensorOptions().dtype(self.dtype()).device(self.device()));
 
-    int64_t ndim = input.dim();
-    int64_t total = input.numel();
-    auto sizes = input.sizes();
-    auto strides = input.strides();
-
-    // Build a set of dims to flip
-    std::vector<bool> flip_dim(ndim, false);
-    for (auto d : dims) {
-        int64_t dim = d < 0 ? d + ndim : d;
+    // A flipped dimension is read from its last element with the stride negated.
+    std::vector<int64_t> strides(self.strides().begin(), self.strides().end());
+    const char* src = static_cast<const char*>(self.data_ptr());
+    std::vector<bool> flipped(static_cast<size_t>(ndim), false);
+    for (int64_t d : dims) {
+        const int64_t dim = d < 0 ? d + ndim : d;
         PT_CHECK(dim >= 0 && dim < ndim);
-        flip_dim[dim] = true;
+        PT_CHECK_MSG(!flipped[static_cast<size_t>(dim)], "flip: dim ", dim, " appears multiple times in the list of dims");
+        flipped[static_cast<size_t>(dim)] = true;
     }
-
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "flip", [&] {
-        const scalar_t* src = input.data_ptr<scalar_t>();
-        scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
-        for (int64_t i = 0; i < total; ++i) {
-            // Convert flat index to multi-dim index
-            int64_t remaining = i;
-            int64_t src_offset = 0;
-
-            for (int64_t d = ndim - 1; d >= 0; --d) {
-                int64_t idx = remaining % sizes[d];
-                remaining /= sizes[d];
-
-                if (flip_dim[d]) {
-                    src_offset += (sizes[d] - 1 - idx) * strides[d];
-                } else {
-                    src_offset += idx * strides[d];
-                }
-            }
-
-            dst[i] = src[src_offset];
-        }
-    });
-
+    if (result.numel() == 0) return result;
+    for (int64_t d = 0; d < ndim; ++d) {
+        if (!flipped[static_cast<size_t>(d)]) continue;
+        src += (self.size(d) - 1) * self.stride(d) * static_cast<int64_t>(self.itemsize());
+        strides[static_cast<size_t>(d)] = -strides[static_cast<size_t>(d)];
+    }
+    detail::strided_copy(self.itemsize(), result.data_ptr(), src, ndim, self.sizes().data(),
+                         result.strides().data(), strides.data());
     return result;
 }
 
@@ -850,55 +794,20 @@ inline Tensor roll(const Tensor& self, c10::IntArrayRef shifts, c10::IntArrayRef
     PT_CHECK_MSG(shifts.size() == dims.size(),
         "roll: shifts and dims must have the same size");
 
-    Tensor result = self.contiguous().clone();
-
+    Tensor result = self;
     for (size_t i = 0; i < shifts.size(); ++i) {
-        int64_t shift = shifts[i];
-        int64_t dim = dims[i] < 0 ? dims[i] + result.dim() : dims[i];
-        PT_CHECK(dim >= 0 && dim < result.dim());
-
-        int64_t dim_size = result.size(dim);
-        // A02: rolling an empty dimension is a no-op (PyTorch returns the empty tensor);
-        // `shift % 0` was an integer division by zero (SIGFPE).
-        if (dim_size == 0) continue;
-        shift = ((shift % dim_size) + dim_size) % dim_size;  // normalize
+        const int64_t dim = dims[i] < 0 ? dims[i] + self.dim() : dims[i];
+        PT_CHECK(dim >= 0 && dim < self.dim());
+        const int64_t n = self.size(dim);
+        if (n == 0) continue;
+        const int64_t shift = ((shifts[i] % n) + n) % n;
         if (shift == 0) continue;
-
-        Tensor tmp = result.clone();
-        int64_t total = result.numel();
-        auto sizes = result.sizes();
-
-        PT_DISPATCH_ALL_TYPES_AND_BOOL(result.dtype(), "roll", [&] {
-            const scalar_t* src = tmp.data_ptr<scalar_t>();
-            scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-
-            for (int64_t idx = 0; idx < total; ++idx) {
-                // Convert flat index to multi-dim coords
-                int64_t remaining = idx;
-                std::vector<int64_t> coords(result.dim());
-                for (int64_t d = result.dim() - 1; d >= 0; --d) {
-                    coords[d] = remaining % sizes[d];
-                    remaining /= sizes[d];
-                }
-
-                // Compute source coord (shift backwards)
-                int64_t src_coord = ((coords[dim] - shift) % dim_size + dim_size) % dim_size;
-                coords[dim] = src_coord;
-
-                // Convert back to flat index
-                int64_t src_idx = 0;
-                int64_t stride = 1;
-                for (int64_t d = result.dim() - 1; d >= 0; --d) {
-                    src_idx += coords[d] * stride;
-                    stride *= sizes[d];
-                }
-
-                dst[idx] = src[src_idx];
-            }
-        });
+        Tensor next = empty(self.sizes(), TensorOptions().dtype(self.dtype()).device(self.device()));
+        next.narrow(dim, 0, shift).copy_(result.narrow(dim, n - shift, shift));
+        next.narrow(dim, shift, n - shift).copy_(result.narrow(dim, 0, n - shift));
+        result = next;
     }
-
-    return result;
+    return result.unsafeGetTensorImpl() == self.unsafeGetTensorImpl() ? self.clone() : result;
 }
 
 // ============================================================================

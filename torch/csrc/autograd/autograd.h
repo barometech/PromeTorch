@@ -562,14 +562,10 @@ inline Tensor silu_autograd(const Tensor& self) {
     Tensor result = at::empty(self_contig.sizes(), at::TensorOptions().dtype(self_contig.dtype()));
     sigmoid_x = at::empty(self_contig.sizes(), at::TensorOptions().dtype(self_contig.dtype()));
     PT_DISPATCH_FLOATING_TYPES(self_contig.dtype(), "silu", [&] {
-        const scalar_t* in_data = self_contig.data_ptr<scalar_t>();
-        scalar_t* out_data = result.mutable_data_ptr<scalar_t>();
-        scalar_t* sig_data = sigmoid_x.mutable_data_ptr<scalar_t>();
-        for (int64_t i = 0; i < self_contig.numel(); ++i) {
-            scalar_t sig = scalar_t(1) / (scalar_t(1) + std::exp(-in_data[i]));
-            sig_data[i] = sig;
-            out_data[i] = in_data[i] * sig;
-        }
+        at::native::detail::map_elements<scalar_t, scalar_t>(sigmoid_x, at::native::detail::kCostlyGrain,
+            [](scalar_t x) { return at::native::vmath::sigmoid(x); }, self_contig);
+        at::native::detail::map_elements<scalar_t, scalar_t, scalar_t>(result, at::native::detail::kCheapGrain,
+            [](scalar_t x, scalar_t s) { return x * s; }, self_contig, sigmoid_x);
     });
 
     if (compute_requires_grad(self)) {
@@ -609,14 +605,12 @@ inline Tensor gelu_autograd(const Tensor& self, bool approximate = false) {
         result = detail::pointwise_forward(self_contig, "gelu_tanh", [](auto x) {
             using T = decltype(x);
             const T k = T(0.7978845608028654);
-            return T(0.5) * x * (T(1) + std::tanh(k * (x + T(0.044715) * x * x * x)));
+            return x * at::native::vmath::sigmoid(T(2) * k * (x + T(0.044715) * x * x * x));
         });
     } else {
         // float/double (other dtypes used to be reinterpreted as float)
         result = detail::pointwise_forward(self_contig, "gelu", [](auto x) {
-            using T = decltype(x);
-            const T sqrt_half = detail::pick<T>(0.7071067811865476f, 0.7071067811865476);
-            return T(0.5) * x * (T(1) + std::erf(x * sqrt_half));
+            return x * at::native::vmath::normal_cdf(x);
         });
     }
 

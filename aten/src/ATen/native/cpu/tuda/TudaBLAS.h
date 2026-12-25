@@ -8,6 +8,7 @@
 
 #include "aten/src/ATen/native/cpu/tuda/TudaConfig.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
+#include "c10/util/ThreadPool.h"
 
 // EML / OpenBLAS на Эльбрусе: объявления cblas_* и eml_disabled() — только
 // из TudaCblas.h (почему именно так — см. шапку того файла).
@@ -315,8 +316,90 @@ static inline void macro_kernel(
 }
 
 // ============================================================================
+// Blocked driver shared by sgemm / sgemm_nt / sgemm_tn
+// ============================================================================
+// pack_a_at(ic, mc, pc, kc, dst) and pack_b_at(jc, nc, pc, kc, dst) pack a block of op(A) / op(B).
+// B is packed once per block by all threads; tiles of C are then independent, so the result does
+// not depend on the number of threads.
+template <typename PackA, typename PackB>
+static void gemm_blocked(int64_t M, int64_t K, int64_t N, float alpha, PackA pack_a_at, PackB pack_b_at,
+                         float beta, float* C, int64_t ldc) {
+    auto& pool = c10::get_thread_pool();
+    const int64_t nt = pool.num_threads();
+    const int64_t grain = M * K * N < 200000 ? INT64_MAX / 1024 : 1;   // too small to share
+    float* const shared_b = get_pack_buffers().b;
+    for (int64_t jc = 0; jc < N; jc += NC) {
+        const int64_t nc = std::min(NC, N - jc), panels = (nc + NR - 1) / NR;
+        for (int64_t pc = 0; pc < K; pc += KC) {
+            const int64_t kc = std::min(KC, K - pc);
+            const float beta_k = pc == 0 ? beta : 1.0f;
+            pool.parallel_for(0, panels, [&](int64_t b, int64_t e) {
+                pack_b_at(jc + b * NR, std::min(e * NR, nc) - b * NR, pc, kc, shared_b + b * NR * kc);
+            }, grain);
+            const int64_t row_step = std::max(MR, std::min(MC / MR * MR, (M / nt + MR - 1) / MR * MR));
+            const int64_t rows = (M + row_step - 1) / row_step;
+            const int64_t cols = rows >= nt ? 1 : std::max<int64_t>(1, std::min(panels / 4, nt / rows));
+            const int64_t col_step = (panels + cols - 1) / cols;
+            pool.parallel_for(0, rows * cols, [&](int64_t b, int64_t e) {
+                float* const pa = get_pack_buffers().a;
+                for (int64_t u = b, packed = -1; u < e; ++u) {
+                    const int64_t ic = (u / cols) * row_step, mc = std::min(row_step, M - ic);
+                    if (packed != ic) { pack_a_at(ic, mc, pc, kc, pa); packed = ic; }
+                    const int64_t j0 = (u % cols) * col_step * NR;
+                    const int64_t j1 = std::min(nc, j0 + col_step * NR);
+                    if (j0 >= j1) continue;
+                    macro_kernel(mc, j1 - j0, kc, pa, shared_b + j0 * kc, C, ldc, ic, jc + j0, alpha, beta_k);
+                }
+            }, grain);
+        }
+    }
+}
+
+// Splits [0, n) among the threads in multiples of `step` when the product is worth it.
+template <typename F>
+static void gemm_split(int64_t work, int64_t n, int64_t step, F f) {
+    if (work < 200000 || n <= step) { f(0, n); return; }
+    c10::get_thread_pool().parallel_for(0, (n + step - 1) / step, [&](int64_t b, int64_t e) {
+        f(b * step, std::min(n, e * step));
+    }, 1);
+}
+
+// ============================================================================
 // sgemm: C = alpha * A @ B + beta * C
 // ============================================================================
+
+static void sgemm_unpacked(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int64_t lda,
+                           const float* B, int64_t ldb, float beta, float* C, int64_t ldc) {
+    // Simple accumulation with VecF
+    constexpr int W = VecF::width;
+    if (beta == 0.0f) {
+        for (int64_t i = 0; i < M; ++i) {
+            int64_t j = 0;
+            for (; j + W <= N; j += W) VecF::zero().store(C + i * ldc + j);
+            for (; j < N; ++j) C[i * ldc + j] = 0.0f;
+        }
+    } else if (beta != 1.0f) {
+        VecF vbeta = VecF::broadcast(beta);
+        for (int64_t i = 0; i < M; ++i) {
+            int64_t j = 0;
+            for (; j + W <= N; j += W)
+                (VecF::load(C + i*ldc + j) * vbeta).store(C + i*ldc + j);
+            for (; j < N; ++j) C[i*ldc + j] *= beta;
+        }
+    }
+    for (int64_t i = 0; i < M; ++i) {
+        for (int64_t p = 0; p < K; ++p) {
+            float aval = alpha * A[i * lda + p];
+            VecF va = VecF::broadcast(aval);
+            const float* b_row = B + p * ldb;
+            float* c_row = C + i * ldc;
+            int64_t j = 0;
+            for (; j + W <= N; j += W)
+                VecF::fmadd(va, VecF::load(b_row + j), VecF::load(c_row + j)).store(c_row + j);
+            for (; j < N; ++j) c_row[j] += aval * b_row[j];
+        }
+    }
+}
 
 [[maybe_unused]] static void sgemm(
     int64_t M, int64_t K, int64_t N,
@@ -344,52 +427,23 @@ static inline void macro_kernel(
 #endif
     // Small matrix fast path
     if (K < 64 || (M * K < MC * KC && M < MR * 2)) {
-        // Simple accumulation with VecF
-        constexpr int W = VecF::width;
-        if (beta == 0.0f) {
-            for (int64_t i = 0; i < M; ++i) {
-                int64_t j = 0;
-                for (; j + W <= N; j += W) VecF::zero().store(C + i * ldc + j);
-                for (; j < N; ++j) C[i * ldc + j] = 0.0f;
-            }
-        } else if (beta != 1.0f) {
-            VecF vbeta = VecF::broadcast(beta);
-            for (int64_t i = 0; i < M; ++i) {
-                int64_t j = 0;
-                for (; j + W <= N; j += W)
-                    (VecF::load(C + i*ldc + j) * vbeta).store(C + i*ldc + j);
-                for (; j < N; ++j) C[i*ldc + j] *= beta;
-            }
-        }
-        for (int64_t i = 0; i < M; ++i) {
-            for (int64_t p = 0; p < K; ++p) {
-                float aval = alpha * A[i * lda + p];
-                VecF va = VecF::broadcast(aval);
-                const float* b_row = B + p * ldb;
-                float* c_row = C + i * ldc;
-                int64_t j = 0;
-                for (; j + W <= N; j += W)
-                    VecF::fmadd(va, VecF::load(b_row + j), VecF::load(c_row + j)).store(c_row + j);
-                for (; j < N; ++j) c_row[j] += aval * b_row[j];
-            }
+        const int64_t work = M * K * N;
+        if (M >= N / 16) {
+            gemm_split(work, M, 1, [&](int64_t b, int64_t e) {
+                sgemm_unpacked(e - b, K, N, alpha, A + b * lda, lda, B, ldb, beta, C + b * ldc, ldc);
+            });
+        } else {
+            gemm_split(work, N, 16, [&](int64_t b, int64_t e) {
+                sgemm_unpacked(M, K, e - b, alpha, A, lda, B + b, ldb, beta, C + b, ldc);
+            });
         }
         return;
     }
 
-    auto& bufs = get_pack_buffers();
-    for (int64_t jc = 0; jc < N; jc += NC) {
-        int64_t nc = std::min(NC, N - jc);
-        for (int64_t pc = 0; pc < K; pc += KC) {
-            int64_t kc = std::min(KC, K - pc);
-            float beta_k = (pc == 0) ? beta : 1.0f;
-            pack_b(kc, nc, B + pc * ldb + jc, ldb, bufs.b);
-            for (int64_t ic = 0; ic < M; ic += MC) {
-                int64_t mc = std::min(MC, M - ic);
-                pack_a(mc, kc, A + ic * lda + pc, lda, bufs.a);
-                macro_kernel(mc, nc, kc, bufs.a, bufs.b, C, ldc, ic, jc, alpha, beta_k);
-            }
-        }
-    }
+    gemm_blocked(M, K, N, alpha,
+        [&](int64_t ic, int64_t mc, int64_t pc, int64_t kc, float* dst) { pack_a(mc, kc, A + ic * lda + pc, lda, dst); },
+        [&](int64_t jc, int64_t nc, int64_t pc, int64_t kc, float* dst) { pack_b(kc, nc, B + pc * ldb + jc, ldb, dst); },
+        beta, C, ldc);
 }
 
 // ============================================================================
@@ -422,8 +476,11 @@ static inline void macro_kernel(
     // Small matrix fast path
     if (M * N * K < 128 * 128 * 128 || K < 64 || M < MR) {
         constexpr int W = VecF::width;
-        for (int64_t i = 0; i < M; ++i) {
-            for (int64_t j = 0; j < N; ++j) {
+        // Split the longer side.
+        const bool by_row = M >= N;
+        gemm_split(M * K * N, by_row ? M : N, 1, [&](int64_t b, int64_t e) {
+        for (int64_t i = by_row ? b : 0; i < (by_row ? e : M); ++i) {
+            for (int64_t j = by_row ? 0 : b; j < (by_row ? N : e); ++j) {
                 VecF acc = VecF::zero();
                 int64_t p = 0;
                 for (; p + W <= K; p += W)
@@ -433,23 +490,34 @@ static inline void macro_kernel(
                 C[i*ldc + j] = (beta == 0.0f) ? alpha*sum : alpha*sum + beta*C[i*ldc + j];
             }
         }
+        });
         return;
     }
 
-    auto& bufs = get_pack_buffers();
-    for (int64_t jc = 0; jc < N; jc += NC) {
-        int64_t nc = std::min(NC, N - jc);
-        for (int64_t pc = 0; pc < K; pc += KC) {
-            int64_t kc = std::min(KC, K - pc);
-            float beta_k = (pc == 0) ? beta : 1.0f;
-            pack_b_trans(kc, nc, B, ldb, jc, pc, bufs.b);
-            for (int64_t ic = 0; ic < M; ic += MC) {
-                int64_t mc = std::min(MC, M - ic);
-                pack_a(mc, kc, A + ic * lda + pc, lda, bufs.a);
-                macro_kernel(mc, nc, kc, bufs.a, bufs.b, C, ldc, ic, jc, alpha, beta_k);
+    gemm_blocked(M, K, N, alpha,
+        [&](int64_t ic, int64_t mc, int64_t pc, int64_t kc, float* dst) { pack_a(mc, kc, A + ic * lda + pc, lda, dst); },
+        [&](int64_t jc, int64_t nc, int64_t pc, int64_t kc, float* dst) { pack_b_trans(kc, nc, B, ldb, jc, pc, dst); },
+        beta, C, ldc);
+}
+
+// ============================================================================
+// sgemm_tn: C = alpha * A^T @ B + beta * C  (C is [M,N], A stored as [K,M])
+// ============================================================================
+
+[[maybe_unused]] static void sgemm_tn(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int64_t lda,
+                                      const float* B, int64_t ldb, float beta, float* C, int64_t ldc) {
+    gemm_blocked(M, K, N, alpha,
+        [&](int64_t ic, int64_t mc, int64_t pc, int64_t kc, float* dst) {
+            for (int64_t i = 0; i < mc; i += MR, dst += kc * MR) {
+                const int64_t mr = std::min(MR, mc - i);
+                for (int64_t p = 0; p < kc; ++p) {
+                    const float* row = A + (pc + p) * lda + ic + i;
+                    for (int64_t ii = 0; ii < MR; ++ii) dst[p * MR + ii] = ii < mr ? row[ii] : 0.0f;
+                }
             }
-        }
-    }
+        },
+        [&](int64_t jc, int64_t nc, int64_t pc, int64_t kc, float* dst) { pack_b(kc, nc, B + pc * ldb + jc, ldb, dst); },
+        beta, C, ldc);
 }
 
 // ============================================================================

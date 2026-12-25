@@ -1,5 +1,7 @@
 #pragma once
 
+#include "aten/src/ATen/native/cpu/ElementLoops.h"
+#include "aten/src/ATen/native/cpu/VecMath.h"
 #include "torch/csrc/autograd/node.h"
 #include "torch/csrc/autograd/autograd_meta.h"
 #include "aten/src/ATen/ATen.h"
@@ -42,13 +44,9 @@ inline Tensor pointwise_forward(const Tensor& self, const char* name, F f) {
     const bool on_cuda = self.is_cuda();
     if (on_cuda) x = at::to_cpu(self);
 #endif
-    x = x.contiguous();
     Tensor out = at::empty(x.sizes(), at::TensorOptions().dtype(x.dtype()));
-    const int64_t n = x.numel();
     PT_DISPATCH_FLOATING_TYPES(x.dtype(), name, [&] {
-        const scalar_t* xd = x.data_ptr<scalar_t>();
-        scalar_t* od = out.mutable_data_ptr<scalar_t>();
-        for (int64_t i = 0; i < n; ++i) od[i] = f(xd[i]);
+        at::native::detail::map_elements<scalar_t, scalar_t>(out, at::native::detail::kCostlyGrain, f, x);
     });
 #ifdef PT_USE_CUDA
     if (on_cuda) out = at::to_cuda_like(out, self);
@@ -66,16 +64,10 @@ inline Tensor pointwise_backward(const Tensor& self, const Tensor& grad, const c
     if (self.is_cuda()) x = at::to_cpu(self);
     if (grad.is_cuda()) g = at::to_cpu(grad);
 #endif
-    x = x.contiguous();
     if (g.dtype() != x.dtype()) g = g.to(x.dtype());
-    g = g.contiguous();
     Tensor out = at::empty(x.sizes(), at::TensorOptions().dtype(x.dtype()));
-    const int64_t n = x.numel();
     PT_DISPATCH_FLOATING_TYPES(x.dtype(), name, [&] {
-        const scalar_t* xd = x.data_ptr<scalar_t>();
-        const scalar_t* gd = g.data_ptr<scalar_t>();
-        scalar_t* od = out.mutable_data_ptr<scalar_t>();
-        for (int64_t i = 0; i < n; ++i) od[i] = f(xd[i], gd[i]);
+        at::native::detail::map_elements<scalar_t, scalar_t, scalar_t>(out, at::native::detail::kCostlyGrain, f, x, g);
     });
 #ifdef PT_USE_CUDA
     if (on_cuda) out = at::to_cuda_like(out, self.is_cuda() ? self : grad);
@@ -591,23 +583,18 @@ struct GeluBackward : public Node {
             // where t = tanh(sqrt(2/pi)*(x + 0.044715*x^3))
             return {detail::pointwise_backward(self_, grad, "gelu_tanh_backward", [](auto xi, auto g) {
                 using T = decltype(xi);
-                const T sqrt_2_over_pi = detail::pick<T>(0.7978845608028654f, 0.7978845608028654);
+                const T k = detail::pick<T>(0.7978845608028654f, 0.7978845608028654);
                 const T c = detail::pick<T>(0.044715f, 0.044715);
-                T inner = sqrt_2_over_pi * (xi + c * xi * xi * xi);
-                T t = std::tanh(inner);
-                T dtanh = T(1) - t * t;
-                T dinner = sqrt_2_over_pi * (T(1) + T(3) * c * xi * xi);
-                return g * (T(0.5) * (T(1) + t) + T(0.5) * xi * dtanh * dinner);
+                // (1 + tanh(u)) / 2 = sigmoid(2u)
+                const T p = at::native::vmath::sigmoid(T(2) * k * (xi + c * xi * xi * xi));
+                return g * (p + T(2) * xi * p * (T(1) - p) * k * (T(1) + T(3) * c * xi * xi));
             })};
         }
         // Exact: d/dx = 0.5*(1 + erf(x/sqrt(2))) + x * exp(-x^2/2) / sqrt(2*pi)
         return {detail::pointwise_backward(self_, grad, "gelu_backward", [](auto xi, auto g) {
             using T = decltype(xi);
-            const T sqrt_half = detail::pick<T>(0.7071067811865476f, 0.7071067811865476);
             const T inv_sqrt_2pi = detail::pick<T>(0.3989422804014327f, 0.3989422804014327);
-            T cdf = T(0.5) * (T(1) + std::erf(xi * sqrt_half));
-            T pdf = inv_sqrt_2pi * std::exp(T(-0.5) * xi * xi);
-            return g * (cdf + xi * pdf);
+            return g * (at::native::vmath::normal_cdf(xi) + xi * inv_sqrt_2pi * at::native::vmath::exp(T(-0.5) * xi * xi));
         })};
     }
     std::string name() const override { return "GeluBackward"; }
@@ -641,8 +628,7 @@ struct SoftplusBackward : public Node {
             using T = decltype(x);
             const T beta = static_cast<T>(beta_d);
             if (x * beta > static_cast<T>(threshold_d)) return g;  // linear region: gradient = 1
-            T sig = T(1) / (T(1) + std::exp(-beta * x));
-            return g * sig;
+            return g * at::native::vmath::sigmoid(beta * x);
         })};
     }
     std::string name() const override { return "SoftplusBackward"; }
@@ -1267,18 +1253,12 @@ struct SiLUBackward : public Node {
         if (grad_cpu.dtype() != input_cpu.dtype()) grad_cpu = grad_cpu.to(input_cpu.dtype());
         grad_cpu = grad_cpu.contiguous();
         Tensor grad_input = at::empty(input_cpu.sizes(), at::TensorOptions().dtype(input_cpu.dtype()));
-        int64_t numel = input_cpu.numel();
         PT_DISPATCH_FLOATING_TYPES(input_cpu.dtype(), "silu_backward", [&] {
-            const scalar_t* grad_data = grad_cpu.data_ptr<scalar_t>();
-            const scalar_t* in_data = input_cpu.data_ptr<scalar_t>();
-            const scalar_t* sig_data = sigmoid_cpu.data_ptr<scalar_t>();
-            scalar_t* result_data = grad_input.mutable_data_ptr<scalar_t>();
-            for (int64_t i = 0; i < numel; ++i) {
-                scalar_t sig = sig_data[i];
-                scalar_t x = in_data[i];
-                // dy/dx = sigmoid(x) * (1 + x * (1 - sigmoid(x)))
-                result_data[i] = grad_data[i] * sig * (scalar_t(1) + x * (scalar_t(1) - sig));
-            }
+            // dy/dx = sigmoid(x) * (1 + x * (1 - sigmoid(x)))
+            at::native::detail::map_elements<scalar_t, scalar_t, scalar_t, scalar_t>(
+                grad_input, at::native::detail::kCheapGrain, [](scalar_t g, scalar_t x, scalar_t sig) {
+                    return g * sig * (scalar_t(1) + x * (scalar_t(1) - sig));
+                }, grad_cpu, input_cpu, sigmoid_cpu);
         });
 
 #ifdef PT_USE_CUDA

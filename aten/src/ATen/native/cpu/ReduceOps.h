@@ -7,6 +7,7 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
 #include "aten/src/ATen/native/cpu/hot_loops.h"
+#include "aten/src/ATen/native/cpu/ReduceLoops.h"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -46,48 +47,26 @@ inline int64_t wrap_mul(int64_t a, int64_t b) {
     return static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
 }
 
-// A02: NaN-aware ordering for sort/argsort/topk. Plain `<`/`>` is not a strict weak ordering
-// when NaN is present, which makes std::sort / std::partial_sort undefined behaviour
-// (libstdc++'s unguarded insertion step may walk outside the range; at best the order is
-// arbitrary). PyTorch orders NaN as the largest value: last when ascending, first when
-// descending.
+// Accumulator of sum/prod/cumsum/cumprod.
 template <typename T>
-inline bool sort_less(T a, T b) {
-    if constexpr (std::is_floating_point<T>::value) {
-        if (std::isnan(a)) return false;
-        if (std::isnan(b)) return true;
-    }
-    return a < b;
-}
+using acc_type = typename std::conditional<std::is_integral<T>::value, int64_t, T>::type;
+struct AddStep {
+    int64_t operator()(int64_t a, int64_t b) const { return wrap_add(a, b); }
+    template <typename T> T operator()(T a, T b) const { return a + b; }
+};
+struct MulStep {
+    int64_t operator()(int64_t a, int64_t b) const { return wrap_mul(a, b); }
+    template <typename T> T operator()(T a, T b) const { return a * b; }
+};
+// Extreme of a non-empty run; float has a SIMD kernel.
 template <typename T>
-inline bool sort_greater(T a, T b) { return sort_less(b, a); }
-
-// The NaN-aware comparator doubles the cost of topk (partial_sort) and adds ~6% to sort, so it
-// is used only for slices that actually hold a NaN. This scan is an integer max over |bits|,
-// which vectorizes (a bool-OR or early-exit loop does not) — ~8 us for 150k floats.
+T run_max(const T* p, int64_t n) { return fold_run<T>(p, n, p[0], [](T a, T v) { return max_improves(v, a) ? v : a; }); }
 template <typename T>
-inline bool slice_has_nan(const T* p, int64_t n, int64_t stride) {
-    if constexpr (std::is_same<T, float>::value) {
-        uint32_t m = 0;
-        for (int64_t r = 0; r < n; ++r) {
-            uint32_t b;
-            std::memcpy(&b, p + r * stride, sizeof(b));
-            m = std::max<uint32_t>(m, b & UINT32_C(0x7FFFFFFF));
-        }
-        return m > UINT32_C(0x7F800000);
-    } else if constexpr (std::is_same<T, double>::value) {
-        uint64_t m = 0;
-        for (int64_t r = 0; r < n; ++r) {
-            uint64_t b;
-            std::memcpy(&b, p + r * stride, sizeof(b));
-            m = std::max<uint64_t>(m, b & UINT64_C(0x7FFFFFFFFFFFFFFF));
-        }
-        return m > UINT64_C(0x7FF0000000000000);
-    } else {
-        (void)p; (void)n; (void)stride;
-        return false;
-    }
-}
+T run_min(const T* p, int64_t n) { return fold_run<T>(p, n, p[0], [](T a, T v) { return min_improves(v, a) ? v : a; }); }
+inline float run_max(const float* p, int64_t n) { return tuda::vec_max(p, n); }
+inline float run_min(const float* p, int64_t n) { return tuda::vec_min(p, n); }
+struct MaxImproves { template <typename T> bool operator()(T v, T best) const { return max_improves(v, best); } };
+struct MinImproves { template <typename T> bool operator()(T v, T best) const { return min_improves(v, best); } };
 } // namespace detail
 
 // Sum all elements
@@ -106,18 +85,11 @@ inline Tensor sum(const Tensor& self) {
 
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "sum", [&] {
+        using acc_t = detail::acc_type<scalar_t>;
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        int64_t n = contiguous_self.numel();
-
-        if constexpr (std::is_integral<scalar_t>::value) {
-            int64_t total = 0;
-            for (int64_t i = 0; i < n; ++i) total = detail::wrap_add(total, static_cast<int64_t>(data[i]));
-            result.mutable_data_ptr<int64_t>()[0] = total;
-        } else {
-            scalar_t total = 0;
-            for (int64_t i = 0; i < n; ++i) total += data[i];
-            result.mutable_data_ptr<scalar_t>()[0] = total;
-        }
+        result.mutable_data_ptr<acc_t>()[0] = detail::fold_blocks<acc_t>(contiguous_self.numel(), acc_t(0),
+            [&](int64_t b, int64_t e) { return detail::fold_run<acc_t>(data + b, e - b, acc_t(0), detail::AddStep()); },
+            detail::AddStep());
     });
 
     return result;
@@ -144,37 +116,19 @@ inline Tensor sum(const Tensor& self, int64_t dim, bool keepdim = false) {
     Tensor result = zeros(result_shape, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
                                              .device(self.device()));
 
-    int64_t outer_size = 1;
-    for (int64_t i = 0; i < dim; ++i) outer_size *= input.size(i);
-    int64_t reduce_size = input.size(dim);
-    int64_t inner_size = 1;
-    for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= input.size(i);
+    const detail::DimBlock block(input.sizes(), dim);
+    if (input.numel() == 0) return result;
 
     // Fast path for float — delegate to hot_loops.cpp
     if (self.dtype() == c10::ScalarType::Float) {
         hot::sum_dim_loop(input.data_ptr<float>(), result.mutable_data_ptr<float>(),
-                          outer_size, reduce_size, inner_size);
+                          block.outer, block.n, block.inner);
         return result;
     }
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "sum_dim", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        int64_t total_work = outer_size * inner_size;
-        // A02: integral inputs accumulate/return int64 (see detail::reduction_out_dtype).
-        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
-        acc_t* out = result.mutable_data_ptr<acc_t>();
-
-        for (int64_t idx = 0; idx < total_work; ++idx) {
-            int64_t outer = idx / inner_size;
-            int64_t inner = idx % inner_size;
-            acc_t sum_val = 0;
-            for (int64_t r = 0; r < reduce_size; ++r) {
-                const acc_t v = static_cast<acc_t>(in[(outer * reduce_size + r) * inner_size + inner]);
-                if constexpr (std::is_integral<scalar_t>::value) sum_val = detail::wrap_add(sum_val, v);
-                else sum_val += v;
-            }
-            out[outer * inner_size + inner] = sum_val;
-        }
+        using acc_t = detail::acc_type<scalar_t>;
+        detail::fold_dim(input.data_ptr<scalar_t>(), result.mutable_data_ptr<acc_t>(), block, acc_t(0), detail::AddStep());
     });
 
     return result;
@@ -221,21 +175,12 @@ inline Tensor prod(const Tensor& self) {
 
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "prod", [&] {
+        // A02: integral product accumulates/returns int64 (5^4 in int8 used to wrap to 113).
+        using acc_t = detail::acc_type<scalar_t>;
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        int64_t n = contiguous_self.numel();
-
-        if constexpr (std::is_integral<scalar_t>::value) {
-            // A02: integral product accumulates/returns int64 (5^4 in int8 used to wrap to 113).
-            int64_t total = 1;
-            for (int64_t i = 0; i < n; ++i) total = detail::wrap_mul(total, static_cast<int64_t>(data[i]));
-            result.mutable_data_ptr<int64_t>()[0] = total;
-        } else {
-            scalar_t total = 1;
-            for (int64_t i = 0; i < n; ++i) {
-                total *= data[i];
-            }
-            result.mutable_data_ptr<scalar_t>()[0] = total;
-        }
+        result.mutable_data_ptr<acc_t>()[0] = detail::fold_blocks<acc_t>(contiguous_self.numel(), acc_t(1),
+            [&](int64_t b, int64_t e) { return detail::fold_run<acc_t>(data + b, e - b, acc_t(1), detail::MulStep()); },
+            detail::MulStep());
     });
 
     return result;
@@ -249,20 +194,12 @@ inline Tensor max(const Tensor& self) {
 
     Tensor result = empty({}, TensorOptions().dtype(self.dtype()).device(self.device()));
 
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
-        result.mutable_data_ptr<float>()[0] =
-            tuda::vec_max(self.data_ptr<float>(), self.numel());
-        return result;
-    }
-
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "max", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        scalar_t max_val = data[0];
-        int64_t n = contiguous_self.numel();
-        for (int64_t i = 1; i < n; ++i)
-            if (detail::max_improves(data[i], max_val)) max_val = data[i];
-        result.mutable_data_ptr<scalar_t>()[0] = max_val;
+        auto better = [](scalar_t a, scalar_t b) { return detail::max_improves(b, a) ? b : a; };
+        result.mutable_data_ptr<scalar_t>()[0] = detail::fold_blocks<scalar_t>(contiguous_self.numel(), data[0],
+            [&](int64_t b, int64_t e) { return detail::run_max(data + b, e - b); }, better);
     });
 
     return result;
@@ -300,44 +237,10 @@ inline std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keep
     Tensor values = empty(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
     Tensor indices = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
 
+    if (values.numel() == 0) return std::make_tuple(values, indices);
     PT_DISPATCH_ALL_TYPES(self.dtype(), "max_dim", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out_vals = values.mutable_data_ptr<scalar_t>();
-        int64_t* out_idx = indices.mutable_data_ptr<int64_t>();
-
-        int64_t outer_size = 1;
-        for (int64_t i = 0; i < dim; ++i) {
-            outer_size *= self.size(i);
-        }
-
-        int64_t reduce_size = self.size(dim);
-
-        int64_t inner_size = 1;
-        for (int64_t i = dim + 1; i < ndim; ++i) {
-            inner_size *= self.size(i);
-        }
-
-        int64_t total_work = outer_size * inner_size;
-
-        for (int64_t idx = 0; idx < total_work; ++idx) {
-            int64_t outer = idx / inner_size;
-            int64_t inner = idx % inner_size;
-            int64_t first_idx = outer * reduce_size * inner_size + inner;
-            scalar_t max_val = in[first_idx];
-            int64_t max_idx = 0;
-
-            for (int64_t r = 1; r < reduce_size; ++r) {
-                int64_t in_idx = (outer * reduce_size + r) * inner_size + inner;
-                if (detail::max_improves(in[in_idx], max_val)) {
-                    max_val = in[in_idx];
-                    max_idx = r;
-                }
-            }
-
-            int64_t out_pos = outer * inner_size + inner;
-            out_vals[out_pos] = max_val;
-            out_idx[out_pos] = max_idx;
-        }
+        detail::extreme_dim(input.data_ptr<scalar_t>(), values.mutable_data_ptr<scalar_t>(),
+                            indices.mutable_data_ptr<int64_t>(), detail::DimBlock(input.sizes(), dim), detail::MaxImproves());
     });
 
     return std::make_tuple(values, indices);
@@ -351,20 +254,12 @@ inline Tensor min(const Tensor& self) {
 
     Tensor result = empty({}, TensorOptions().dtype(self.dtype()).device(self.device()));
 
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
-        result.mutable_data_ptr<float>()[0] =
-            tuda::vec_min(self.data_ptr<float>(), self.numel());
-        return result;
-    }
-
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "min", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        scalar_t min_val = data[0];
-        int64_t n = contiguous_self.numel();
-        for (int64_t i = 1; i < n; ++i)
-            if (detail::min_improves(data[i], min_val)) min_val = data[i];
-        result.mutable_data_ptr<scalar_t>()[0] = min_val;
+        auto better = [](scalar_t a, scalar_t b) { return detail::min_improves(b, a) ? b : a; };
+        result.mutable_data_ptr<scalar_t>()[0] = detail::fold_blocks<scalar_t>(contiguous_self.numel(), data[0],
+            [&](int64_t b, int64_t e) { return detail::run_min(data + b, e - b); }, better);
     });
 
     return result;
@@ -398,44 +293,10 @@ inline std::tuple<Tensor, Tensor> min(const Tensor& self, int64_t dim, bool keep
     Tensor values = empty(result_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
     Tensor indices = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
 
+    if (values.numel() == 0) return std::make_tuple(values, indices);
     PT_DISPATCH_ALL_TYPES(self.dtype(), "min_dim", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out_vals = values.mutable_data_ptr<scalar_t>();
-        int64_t* out_idx = indices.mutable_data_ptr<int64_t>();
-
-        int64_t outer_size = 1;
-        for (int64_t i = 0; i < dim; ++i) {
-            outer_size *= self.size(i);
-        }
-
-        int64_t reduce_size = self.size(dim);
-
-        int64_t inner_size = 1;
-        for (int64_t i = dim + 1; i < ndim; ++i) {
-            inner_size *= self.size(i);
-        }
-
-        int64_t total_work = outer_size * inner_size;
-
-        for (int64_t idx = 0; idx < total_work; ++idx) {
-            int64_t outer = idx / inner_size;
-            int64_t inner = idx % inner_size;
-            int64_t first_idx = outer * reduce_size * inner_size + inner;
-            scalar_t min_val = in[first_idx];
-            int64_t min_idx = 0;
-
-            for (int64_t r = 1; r < reduce_size; ++r) {
-                int64_t in_idx = (outer * reduce_size + r) * inner_size + inner;
-                if (detail::min_improves(in[in_idx], min_val)) {
-                    min_val = in[in_idx];
-                    min_idx = r;
-                }
-            }
-
-            int64_t out_pos = outer * inner_size + inner;
-            out_vals[out_pos] = min_val;
-            out_idx[out_pos] = min_idx;
-        }
+        detail::extreme_dim(input.data_ptr<scalar_t>(), values.mutable_data_ptr<scalar_t>(),
+                            indices.mutable_data_ptr<int64_t>(), detail::DimBlock(input.sizes(), dim), detail::MinImproves());
     });
 
     return std::make_tuple(values, indices);
@@ -451,18 +312,8 @@ inline Tensor argmax(const Tensor& self) {
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "argmax", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        scalar_t max_val = data[0];
-        int64_t max_idx = 0;
-        int64_t n = contiguous_self.numel();
-
-        for (int64_t i = 1; i < n; ++i) {
-            if (detail::max_improves(data[i], max_val)) {
-                max_val = data[i];
-                max_idx = i;
-            }
-        }
-
-        result.mutable_data_ptr<int64_t>()[0] = max_idx;
+        detail::extreme_dim(data, static_cast<scalar_t*>(nullptr), result.mutable_data_ptr<int64_t>(),
+                            detail::DimBlock({contiguous_self.numel()}, 0), detail::MaxImproves());
     });
 
     return result;
@@ -478,18 +329,8 @@ inline Tensor argmin(const Tensor& self) {
     Tensor contiguous_self = self.contiguous();
     PT_DISPATCH_ALL_TYPES(contiguous_self.dtype(), "argmin", [&] {
         const scalar_t* data = contiguous_self.data_ptr<scalar_t>();
-        scalar_t min_val = data[0];
-        int64_t min_idx = 0;
-        int64_t n = contiguous_self.numel();
-
-        for (int64_t i = 1; i < n; ++i) {
-            if (detail::min_improves(data[i], min_val)) {
-                min_val = data[i];
-                min_idx = i;
-            }
-        }
-
-        result.mutable_data_ptr<int64_t>()[0] = min_idx;
+        detail::extreme_dim(data, static_cast<scalar_t*>(nullptr), result.mutable_data_ptr<int64_t>(),
+                            detail::DimBlock({contiguous_self.numel()}, 0), detail::MinImproves());
     });
 
     return result;
@@ -520,33 +361,11 @@ inline Tensor argmax(const Tensor& self, int64_t dim, bool keepdim = false) {
     }
 
     Tensor result = empty(out_shape, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
-    int64_t dim_size = self.size(dim);
-
-    // Calculate strides for iteration
-    int64_t outer_size = 1, inner_size = 1;
-    for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
-    for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
+    if (result.numel() == 0) return result;
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "argmax_dim", [&] {
-        const scalar_t* data = input.data_ptr<scalar_t>();
-        int64_t* out_data = result.mutable_data_ptr<int64_t>();
-        int64_t total_work = outer_size * inner_size;
-
-        for (int64_t idx = 0; idx < total_work; ++idx) {
-            int64_t outer = idx / inner_size;
-            int64_t inner = idx % inner_size;
-            int64_t max_idx = 0;
-            scalar_t max_val = data[outer * dim_size * inner_size + inner];
-
-            for (int64_t d = 1; d < dim_size; ++d) {
-                scalar_t val = data[outer * dim_size * inner_size + d * inner_size + inner];
-                if (detail::max_improves(val, max_val)) {
-                    max_val = val;
-                    max_idx = d;
-                }
-            }
-            out_data[outer * inner_size + inner] = max_idx;
-        }
+        detail::extreme_dim(input.data_ptr<scalar_t>(), static_cast<scalar_t*>(nullptr),
+                            result.mutable_data_ptr<int64_t>(), detail::DimBlock(input.sizes(), dim), detail::MaxImproves());
     });
 
     return result;
@@ -574,33 +393,11 @@ inline Tensor argmin(const Tensor& self, int64_t dim, bool keepdim = false) {
     }
 
     Tensor result = empty(out_shape, TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
-    int64_t dim_size = self.size(dim);
-
-    // Calculate strides for iteration
-    int64_t outer_size = 1, inner_size = 1;
-    for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
-    for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
+    if (result.numel() == 0) return result;
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "argmin_dim", [&] {
-        const scalar_t* data = input.data_ptr<scalar_t>();
-        int64_t* out_data = result.mutable_data_ptr<int64_t>();
-        int64_t total_work = outer_size * inner_size;
-
-        for (int64_t idx = 0; idx < total_work; ++idx) {
-            int64_t outer = idx / inner_size;
-            int64_t inner = idx % inner_size;
-            int64_t min_idx = 0;
-            scalar_t min_val = data[outer * dim_size * inner_size + inner];
-
-            for (int64_t d = 1; d < dim_size; ++d) {
-                scalar_t val = data[outer * dim_size * inner_size + d * inner_size + inner];
-                if (detail::min_improves(val, min_val)) {
-                    min_val = val;
-                    min_idx = d;
-                }
-            }
-            out_data[outer * inner_size + inner] = min_idx;
-        }
+        detail::extreme_dim(input.data_ptr<scalar_t>(), static_cast<scalar_t*>(nullptr),
+                            result.mutable_data_ptr<int64_t>(), detail::DimBlock(input.sizes(), dim), detail::MinImproves());
     });
 
     return result;
@@ -768,7 +565,6 @@ inline Tensor norm(const Tensor& self, Scalar p, int64_t dim, bool keepdim = fal
             out_shape.push_back(self.size(i));
         }
     }
-    if (out_shape.empty()) out_shape.push_back(1);
 
     Tensor cont = self.contiguous();
     Tensor result = zeros(out_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
@@ -852,31 +648,16 @@ inline Tensor prod(const Tensor& self, int64_t dim, bool keepdim = false) {
         if (i == dim) { if (keepdim) out_shape.push_back(1); }
         else out_shape.push_back(self.size(i));
     }
-    if (out_shape.empty()) out_shape.push_back(1);
     Tensor cont = self.contiguous();
     // A02: integral inputs are supported and accumulate/return Int64 like PyTorch (previously
     // prod(dim) rejected every integral dtype).
     Tensor result = ones(out_shape, TensorOptions().dtype(detail::reduction_out_dtype(self.dtype()))
                                         .device(self.device()));
     PT_DISPATCH_ALL_TYPES(self.dtype(), "prod_dim", [&] {
-        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
-        const scalar_t* data = cont.data_ptr<scalar_t>();
-        acc_t* out = result.mutable_data_ptr<acc_t>();
-        int64_t dim_size = cont.size(dim);
-        int64_t outer = 1, inner = 1;
-        for (int64_t i = 0; i < dim; ++i) outer *= cont.size(i);
-        for (int64_t i = dim + 1; i < ndim; ++i) inner *= cont.size(i);
-        for (int64_t o = 0; o < outer; ++o) {
-            for (int64_t in = 0; in < inner; ++in) {
-                acc_t acc = 1;
-                for (int64_t d = 0; d < dim_size; ++d) {
-                    const acc_t v = static_cast<acc_t>(data[(o * dim_size + d) * inner + in]);
-                    if constexpr (std::is_integral<scalar_t>::value) acc = detail::wrap_mul(acc, v);
-                    else acc *= v;
-                }
-                out[o * inner + in] = acc;
-            }
-        }
+        using acc_t = detail::acc_type<scalar_t>;
+        if (result.numel() == 0 || cont.numel() == 0) return;
+        detail::fold_dim(cont.data_ptr<scalar_t>(), result.mutable_data_ptr<acc_t>(),
+                         detail::DimBlock(cont.sizes(), dim), acc_t(1), detail::MulStep());
     });
     return result;
 }
@@ -933,55 +714,13 @@ inline std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, boo
     PT_CHECK(dim >= 0 && dim < ndim);
 
     Tensor input = self.is_contiguous() ? self : self.contiguous();
-    Tensor values = input.clone();
+    Tensor values = empty(self.sizes(), TensorOptions().dtype(self.dtype()).device(self.device()));
     Tensor indices = empty(self.sizes(), TensorOptions().dtype(c10::ScalarType::Long).device(self.device()));
 
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "sort", [&] {
-        scalar_t* vals = values.mutable_data_ptr<scalar_t>();
-        int64_t* idx = indices.mutable_data_ptr<int64_t>();
-
-        int64_t outer_size = 1;
-        for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
-        int64_t sort_size = self.size(dim);
-        int64_t inner_size = 1;
-        for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
-
-        // Temp buffer for sorting
-        std::vector<int64_t> perm(sort_size);
-
-        for (int64_t outer = 0; outer < outer_size; ++outer) {
-            for (int64_t inner = 0; inner < inner_size; ++inner) {
-                // Initialize permutation
-                std::iota(perm.begin(), perm.end(), 0);
-
-                // Sort permutation by values
-                int64_t base = outer * sort_size * inner_size + inner;
-                // A02: the NaN-aware comparator only for a slice that holds a NaN.
-                const bool has_nan = detail::slice_has_nan(vals + base, sort_size, inner_size);
-                auto sort_by = [&](auto cmp) {
-                    std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
-                        return cmp(vals[base + a * inner_size], vals[base + b * inner_size]);
-                    });
-                };
-                if (descending) {
-                    if (has_nan) sort_by([](scalar_t x, scalar_t y) { return detail::sort_greater(x, y); });
-                    else         sort_by([](scalar_t x, scalar_t y) { return x > y; });
-                } else {
-                    if (has_nan) sort_by([](scalar_t x, scalar_t y) { return detail::sort_less(x, y); });
-                    else         sort_by([](scalar_t x, scalar_t y) { return x < y; });
-                }
-
-                // Apply permutation - need temp copy of slice
-                std::vector<scalar_t> tmp(sort_size);
-                for (int64_t r = 0; r < sort_size; ++r) {
-                    tmp[r] = vals[base + r * inner_size];
-                }
-                for (int64_t r = 0; r < sort_size; ++r) {
-                    vals[base + r * inner_size] = tmp[perm[r]];
-                    idx[base + r * inner_size] = perm[r];
-                }
-            }
-        }
+        const detail::DimBlock block(input.sizes(), dim);
+        detail::sort_dim(input.data_ptr<scalar_t>(), values.mutable_data_ptr<scalar_t>(),
+                         indices.mutable_data_ptr<int64_t>(), block, block.n, descending);
     });
 
     return std::make_tuple(values, indices);
@@ -1012,59 +751,8 @@ inline std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_t di
     Tensor input = self.is_contiguous() ? self : self.contiguous();
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "topk", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out_vals = values.mutable_data_ptr<scalar_t>();
-        int64_t* out_idx = indices.mutable_data_ptr<int64_t>();
-
-        int64_t outer_size = 1;
-        for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
-        int64_t dim_size = self.size(dim);
-        int64_t inner_size = 1;
-        for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
-
-        std::vector<int64_t> perm(dim_size);
-
-        for (int64_t outer = 0; outer < outer_size; ++outer) {
-            for (int64_t inner = 0; inner < inner_size; ++inner) {
-                std::iota(perm.begin(), perm.end(), 0);
-                int64_t in_base = outer * dim_size * inner_size + inner;
-
-                // A02: the NaN-aware comparator (NaN = largest, PyTorch) only for a slice that
-                // holds a NaN; it doubled the cost of partial_sort for ordinary logits.
-                const bool has_nan = detail::slice_has_nan(in + in_base, dim_size, inner_size);
-                if (largest && !has_nan) {
-                    auto cmp = [&](int64_t a, int64_t b) {
-                        return in[in_base + a * inner_size] > in[in_base + b * inner_size];
-                    };
-                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
-                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
-                } else if (largest) {
-                    auto cmp = [&](int64_t a, int64_t b) {
-                        return detail::sort_greater(in[in_base + a * inner_size], in[in_base + b * inner_size]);
-                    };
-                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
-                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
-                } else if (!has_nan) {
-                    auto cmp = [&](int64_t a, int64_t b) {
-                        return in[in_base + a * inner_size] < in[in_base + b * inner_size];
-                    };
-                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
-                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
-                } else {
-                    auto cmp = [&](int64_t a, int64_t b) {
-                        return detail::sort_less(in[in_base + a * inner_size], in[in_base + b * inner_size]);
-                    };
-                    std::partial_sort(perm.begin(), perm.begin() + k, perm.end(), cmp);
-                    if (sorted) std::sort(perm.begin(), perm.begin() + k, cmp);
-                }
-
-                int64_t out_base = outer * k * inner_size + inner;
-                for (int64_t r = 0; r < k; ++r) {
-                    out_vals[out_base + r * inner_size] = in[in_base + perm[r] * inner_size];
-                    out_idx[out_base + r * inner_size] = perm[r];
-                }
-            }
-        }
+        detail::sort_dim(input.data_ptr<scalar_t>(), values.mutable_data_ptr<scalar_t>(),
+                         indices.mutable_data_ptr<int64_t>(), detail::DimBlock(input.sizes(), dim), k, largest);
     });
 
     return std::make_tuple(values, indices);
@@ -1084,29 +772,10 @@ inline Tensor cumsum(const Tensor& self, int64_t dim) {
                                              .device(self.device()));
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "cumsum", [&] {
-        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        acc_t* out = result.mutable_data_ptr<acc_t>();
-
-        int64_t outer_size = 1;
-        for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
-        int64_t dim_size = self.size(dim);
-        int64_t inner_size = 1;
-        for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
-
-        for (int64_t outer = 0; outer < outer_size; ++outer) {
-            for (int64_t inner = 0; inner < inner_size; ++inner) {
-                acc_t running = 0;
-                for (int64_t r = 0; r < dim_size; ++r) {
-                    int64_t idx = (outer * dim_size + r) * inner_size + inner;
-                    if constexpr (std::is_integral<scalar_t>::value)
-                        running = detail::wrap_add(running, static_cast<int64_t>(in[idx]));
-                    else
-                        running += in[idx];
-                    out[idx] = running;
-                }
-            }
-        }
+        using acc_t = detail::acc_type<scalar_t>;
+        if (input.numel() == 0) return;
+        detail::scan_dim(input.data_ptr<scalar_t>(), result.mutable_data_ptr<acc_t>(),
+                         detail::DimBlock(input.sizes(), dim), acc_t(0), detail::AddStep());
     });
 
     return result;
@@ -1123,64 +792,22 @@ inline Tensor logsumexp(const Tensor& self, int64_t dim, bool keepdim = false) {
     if (dim < 0) dim += ndim;
     PT_CHECK(dim >= 0 && dim < ndim);
 
-    Tensor input = self.is_contiguous() ? self : self.contiguous();
-
-    std::vector<int64_t> out_shape;
-    for (int64_t i = 0; i < ndim; ++i) {
-        if (i == dim) { if (keepdim) out_shape.push_back(1); }
-        else out_shape.push_back(input.size(i));
+    PT_CHECK_MSG(c10::isFloatingType(self.dtype()), "logsumexp: expected a floating-point tensor, got ",
+                 c10::toString(self.dtype()));
+    if (self.size(dim) == 0) {   // log(0)
+        return log(sum(self, dim, keepdim));
     }
-    if (out_shape.empty()) out_shape.push_back(1);
-
-    Tensor result = empty(out_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
-
-    int64_t outer_size = 1;
-    for (int64_t i = 0; i < dim; ++i) outer_size *= input.size(i);
-    int64_t reduce_size = input.size(dim);
-    int64_t inner_size = 1;
-    for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= input.size(i);
-
-    PT_DISPATCH_FLOATING_TYPES(self.dtype(), "logsumexp", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        int64_t total_work = outer_size * inner_size;
-
-        for (int64_t idx = 0; idx < total_work; ++idx) {
-            int64_t outer = idx / inner_size;
-            int64_t inner = idx % inner_size;
-
-            // A02: an empty reduction is log(0) = -inf (PyTorch); element 0 of the empty dim
-            // used to be read (out-of-bounds / null read).
-            if (reduce_size == 0) {
-                out[outer * inner_size + inner] = -std::numeric_limits<scalar_t>::infinity();
-                continue;
-            }
-
-            // max(x) for stability
-            scalar_t max_val = in[(outer * reduce_size + 0) * inner_size + inner];
-            for (int64_t r = 1; r < reduce_size; ++r) {
-                scalar_t v = in[(outer * reduce_size + r) * inner_size + inner];
-                if (detail::max_improves(v, max_val)) max_val = v;
-            }
-
-            // Handle -inf (all elements -inf) → result is -inf.
-            if (!std::isfinite(max_val)) {
-                out[outer * inner_size + inner] = max_val;
-                continue;
-            }
-
-            // sum(exp(x - max))
-            double sum_exp = 0.0;
-            for (int64_t r = 0; r < reduce_size; ++r) {
-                double v = static_cast<double>(in[(outer * reduce_size + r) * inner_size + inner]);
-                sum_exp += std::exp(v - static_cast<double>(max_val));
-            }
-            out[outer * inner_size + inner] =
-                static_cast<scalar_t>(std::log(sum_exp)) + max_val;
-        }
+    // log(sum(exp(x - m))) + m with m = max(x); an infinite or NaN maximum is not subtracted
+    // (inf - inf), exp and log then give the right limit.
+    Tensor m = std::get<0>(max(self, dim, /*keepdim=*/true));
+    PT_DISPATCH_FLOATING_TYPES(m.dtype(), "logsumexp", [&] {
+        detail::map_elements<scalar_t, scalar_t>(m, detail::kCheapGrain,
+            [](scalar_t x) { return x - x == scalar_t(0) ? x : scalar_t(0); }, m);
     });
-
-    return result;
+    Tensor shifted = sub(self, m);
+    Tensor result = log(sum(exp_(shifted), dim, /*keepdim=*/true));
+    add_(result, m);
+    return keepdim ? result : result.squeeze(dim);
 }
 
 // logsumexp over the entire tensor — convenience wrapper.
@@ -1227,29 +854,10 @@ inline Tensor cumprod(const Tensor& self, int64_t dim) {
                                              .device(self.device()));
 
     PT_DISPATCH_ALL_TYPES(self.dtype(), "cumprod", [&] {
-        using acc_t = typename std::conditional<std::is_integral<scalar_t>::value, int64_t, scalar_t>::type;
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        acc_t* out = result.mutable_data_ptr<acc_t>();
-
-        int64_t outer_size = 1;
-        for (int64_t i = 0; i < dim; ++i) outer_size *= self.size(i);
-        int64_t dim_size = self.size(dim);
-        int64_t inner_size = 1;
-        for (int64_t i = dim + 1; i < ndim; ++i) inner_size *= self.size(i);
-
-        for (int64_t outer = 0; outer < outer_size; ++outer) {
-            for (int64_t inner = 0; inner < inner_size; ++inner) {
-                acc_t running = 1;
-                for (int64_t r = 0; r < dim_size; ++r) {
-                    int64_t idx = (outer * dim_size + r) * inner_size + inner;
-                    if constexpr (std::is_integral<scalar_t>::value)
-                        running = detail::wrap_mul(running, static_cast<int64_t>(in[idx]));
-                    else
-                        running *= in[idx];
-                    out[idx] = running;
-                }
-            }
-        }
+        using acc_t = detail::acc_type<scalar_t>;
+        if (input.numel() == 0) return;
+        detail::scan_dim(input.data_ptr<scalar_t>(), result.mutable_data_ptr<acc_t>(),
+                         detail::DimBlock(input.sizes(), dim), acc_t(1), detail::MulStep());
     });
 
     return result;

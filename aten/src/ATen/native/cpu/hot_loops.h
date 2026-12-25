@@ -47,6 +47,12 @@ void sgemm(int64_t M, int64_t K, int64_t N,
            float beta, float* C, int64_t ldc);
 
 // C = alpha * A[M,K] @ B^T[N,K] + beta * C[M,N]  (B stored row-major [N,K])
+// `batch` dense products [M,K] x [K,N].
+void sgemm_batch(int64_t batch, int64_t M, int64_t K, int64_t N, const float* A, const float* B, float* C);
+// C += A x B; element (i, j) of an operand is at i * rs + j * cs.
+void dgemm(int64_t M, int64_t K, int64_t N, const double* A, int64_t rsa, int64_t csa,
+           const double* B, int64_t rsb, int64_t csb, double* C, int64_t ldc);
+
 void sgemm_nt(int64_t M, int64_t K, int64_t N,
               float alpha, const float* A, int64_t lda,
               const float* B, int64_t ldb,

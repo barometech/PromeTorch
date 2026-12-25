@@ -349,7 +349,7 @@ inline Tensor full(
     PT_HOST_FACTORY(full(sizes, fill_value, host_options))
     Tensor result = empty(sizes, options);
 
-    PT_DISPATCH_ALL_TYPES(options.dtype(), "full", [&] {
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(options.dtype(), "full", [&] {
         detail::fill_tensor<scalar_t>(result, fill_value.to<scalar_t>());
     });
 

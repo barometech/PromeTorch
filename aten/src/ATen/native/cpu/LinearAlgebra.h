@@ -99,44 +99,36 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
         return result;
     }
 
-    // Non-float fallback: make contiguous and use scalar loop
-    Tensor A = self.contiguous();
-    Tensor B = other.contiguous();
-    Tensor result = zeros({M, N}, TensorOptions().dtype(result_dtype).device(A.device()));
-
-    if (c10::isComplexType(result_dtype)) {
-        // Naive O(M*N*K) complex matmul. No SIMD initially.
-        PT_DISPATCH_COMPLEX_TYPES(result_dtype, "mm_complex", [&] {
-            const scalar_t* A_data = A.data_ptr<scalar_t>();
-            const scalar_t* B_data = B.data_ptr<scalar_t>();
-            scalar_t* C = result.mutable_data_ptr<scalar_t>();
-            for (int64_t i = 0; i < M; ++i) {
-                for (int64_t j = 0; j < N; ++j) {
-                    scalar_t sum(0);
-                    for (int64_t k = 0; k < K; ++k) {
-                        sum += A_data[i * K + k] * B_data[k * N + j];
-                    }
-                    C[i * N + j] = sum;
-                }
-            }
-        });
+    Tensor result = zeros({M, N}, TensorOptions().dtype(result_dtype).device(self.device()));
+    if (result_dtype == c10::ScalarType::Double) {
+        hot::dgemm(M, K, N, self.data_ptr<double>(), self.stride(0), self.stride(1),
+                   other.data_ptr<double>(), other.stride(0), other.stride(1),
+                   result.mutable_data_ptr<double>(), N);
         return result;
     }
 
-    PT_DISPATCH_ALL_TYPES(result_dtype, "mm", [&] {
-        const scalar_t* A_data = A.data_ptr<scalar_t>();
-        const scalar_t* B_data = B.data_ptr<scalar_t>();
-        scalar_t* C = result.mutable_data_ptr<scalar_t>();
-
-        // i-k-j order: rows of B are read sequentially and the inner loop vectorizes.
-        for (int64_t i = 0; i < M; ++i) {
-            for (int64_t k = 0; k < K; ++k) {
-                const scalar_t a = A_data[i * K + k];
-                for (int64_t j = 0; j < N; ++j) C[i * N + j] += a * B_data[k * N + j];
+    // Integers and complex. i-k-j order: rows of B are read sequentially and the inner loop vectorizes.
+    const Tensor A = self.contiguous();
+    const Tensor B = other.contiguous();
+    auto product = [&](auto unit) {
+        using T = decltype(unit);
+        const T* A_data = A.data_ptr<T>();
+        const T* B_data = B.data_ptr<T>();
+        T* C = result.mutable_data_ptr<T>();
+        c10::get_thread_pool().parallel_for(0, M, [&](int64_t begin, int64_t end) {
+            for (int64_t i = begin; i < end; ++i) {
+                for (int64_t k = 0; k < K; ++k) {
+                    const T a = A_data[i * K + k];
+                    for (int64_t j = 0; j < N; ++j) C[i * N + j] = static_cast<T>(C[i * N + j] + a * B_data[k * N + j]);
+                }
             }
-        }
-    });
-
+        }, M * K * N < 65536 ? M + 1 : 1);
+    };
+    if (c10::isComplexType(result_dtype)) {
+        PT_DISPATCH_COMPLEX_TYPES(result_dtype, "mm_complex", [&] { product(scalar_t()); });
+    } else {
+        PT_DISPATCH_ALL_TYPES(result_dtype, "mm", [&] { product(scalar_t()); });
+    }
     return result;
 }
 
@@ -241,33 +233,9 @@ inline Tensor bmm(const Tensor& self, const Tensor& other) {
         const float* B_data = B.data_ptr<float>();
         float* C = result.mutable_data_ptr<float>();
 
-        for (int64_t b = 0; b < batch; ++b) {
-            hot::sgemm(M, K, N, 1.0f,
-                       A_data + b * M * K, K,
-                       B_data + b * K * N, N,
-                       0.0f, C + b * M * N, N);
-        }
+        hot::sgemm_batch(batch, M, K, N, A_data, B_data, C);
     } else {
-        PT_DISPATCH_ALL_TYPES(result_dtype, "bmm", [&] {
-            const scalar_t* A_data = A.data_ptr<scalar_t>();
-            const scalar_t* B_data = B.data_ptr<scalar_t>();
-            scalar_t* C = result.mutable_data_ptr<scalar_t>();
-    
-            for (int64_t b = 0; b < batch; ++b) {
-                const scalar_t* A_b = A_data + b * M * K;
-                const scalar_t* B_b = B_data + b * K * N;
-                scalar_t* C_b = C + b * M * N;
-                for (int64_t i = 0; i < M; ++i) {
-                    for (int64_t j = 0; j < N; ++j) {
-                        scalar_t sum = 0;
-                        for (int64_t k = 0; k < K; ++k) {
-                            sum += A_b[i * K + k] * B_b[k * N + j];
-                        }
-                        C_b[i * N + j] = sum;
-                    }
-                }
-            }
-        });
+        for (int64_t b = 0; b < batch; ++b) result.select(0, b).copy_(mm(A.select(0, b), B.select(0, b)));
     }
 
     return result;
@@ -463,30 +431,7 @@ inline Tensor outer(const Tensor& self, const Tensor& other) {
     PT_CHECK_MSG(self.dim() == 1, "outer requires 1D tensors");
     PT_CHECK_MSG(other.dim() == 1, "outer requires 1D tensors");
 
-    // A02: outer promotes (PyTorch: f32 (x) f64 -> f64). Both vectors used to be read through
-    // the promoted scalar_t — a narrower one past its buffer (OOB read). Cast each first.
-    c10::ScalarType result_dtype = c10::promoteTypes(self.dtype(), other.dtype());
-    Tensor a = self.dtype() == result_dtype ? self.contiguous() : self.to(result_dtype);
-    Tensor b = other.dtype() == result_dtype ? other.contiguous() : other.to(result_dtype);
-
-    int64_t M = a.size(0);
-    int64_t N = b.size(0);
-
-    Tensor result = empty({M, N}, TensorOptions().dtype(result_dtype).device(a.device()));
-
-    PT_DISPATCH_ALL_TYPES(result_dtype, "outer", [&] {
-        const scalar_t* a_data = a.data_ptr<scalar_t>();
-        const scalar_t* b_data = b.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-
-        for (int64_t i = 0; i < M; ++i) {
-            for (int64_t j = 0; j < N; ++j) {
-                out[i * N + j] = a_data[i] * b_data[j];
-            }
-        }
-    });
-
-    return result;
+    return mul(self.unsqueeze(1), other.unsqueeze(0));
 }
 
 // ============================================================================

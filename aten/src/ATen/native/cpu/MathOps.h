@@ -489,7 +489,7 @@ inline Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
         scalar_t hi = max_val.to<scalar_t>();
 
         detail::map_elements<scalar_t, scalar_t>(result, detail::kCheapGrain,
-            [lo, hi](scalar_t x) { return std::min(std::max(x, lo), hi); }, input);
+            [lo, hi](scalar_t x) { return (x < lo ? lo : x) > hi ? hi : (x < lo ? lo : x); }, input);
     });
     return result;
 }
@@ -512,9 +512,9 @@ inline Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::opti
         // A02: apply only the bounds that were given (an absent bound used to be a finite
         // numeric_limits value, which clipped +/-inf for floating tensors).
         auto apply = [&](auto f) { detail::map_elements<scalar_t, scalar_t>(result, detail::kCheapGrain, f, input); };
-        if (has_min && has_max) apply([lo, hi](scalar_t x) { return std::min(std::max(x, lo), hi); });
-        else if (has_min)       apply([lo](scalar_t x) { return std::max(x, lo); });
-        else if (has_max)       apply([hi](scalar_t x) { return std::min(x, hi); });
+        if (has_min && has_max) apply([lo, hi](scalar_t x) { return (x < lo ? lo : x) > hi ? hi : (x < lo ? lo : x); });
+        else if (has_min)       apply([lo](scalar_t x) { return x < lo ? lo : x; });
+        else if (has_max)       apply([hi](scalar_t x) { return x > hi ? hi : x; });
         else                    apply([](scalar_t x) { return x; });
     });
     return result;
@@ -538,7 +538,7 @@ inline Tensor& clamp_(Tensor& self, Scalar min_val, Scalar max_val) {
         const scalar_t lo = min_val.to<scalar_t>();
         const scalar_t hi = max_val.to<scalar_t>();
         detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain,
-            [lo, hi](scalar_t x) { return std::min(std::max(x, lo), hi); }, self);
+            [lo, hi](scalar_t x) { return (x < lo ? lo : x) > hi ? hi : (x < lo ? lo : x); }, self);
     });
     return self;
 }

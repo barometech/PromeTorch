@@ -277,7 +277,9 @@ public:
         // Round chunk_size до 16 (cache line × 4) для предотвращения
         // false sharing на boundaries.
         int64_t chunk_size = (total + num_workers_ - 1) / num_workers_;
-        chunk_size = ((chunk_size + 15) / 16) * 16;
+        // Мелкие chunk'и — это крупные единицы работы (строки, блоки), а не элементы:
+        // округление 32 строк на 8 потоков до 16 оставляло работу двум.
+        if (chunk_size >= 64) chunk_size = ((chunk_size + 15) / 16) * 16;
 
         // Реальное число chunks — сколько workers получит работу.
         int n_chunks = 0;
