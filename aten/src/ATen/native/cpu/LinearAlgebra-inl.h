@@ -328,7 +328,7 @@ PT_OPS_API Tensor matmul(const Tensor& self, const Tensor& other) {
         Tensor self_3d = self.reshape({batch, M, K});
         Tensor other_3d = other.reshape({batch, K, N});
 
-        Tensor result_3d = bmm(self_3d, other_3d);
+        Tensor result_3d = self_3d.bmm(other_3d);
 
         // Reshape back
         std::vector<int64_t> result_shape;
@@ -341,34 +341,16 @@ PT_OPS_API Tensor matmul(const Tensor& self, const Tensor& other) {
         return result_3d.reshape(result_shape);
     }
 
-    // Batched @ 2D or 2D @ Batched
+    // Batched @ 2D: all rows of the batch form one matrix
     if (dim_self >= 3 && dim_other == 2) {
-        // Broadcast other to batch dimensions
-        int64_t batch = 1;
-        for (int64_t i = 0; i < dim_self - 2; ++i) {
-            batch *= self.size(i);
-        }
-
-        int64_t M = self.size(-2);
-        int64_t K = self.size(-1);
-        int64_t N = other.size(-1);
-
+        const int64_t K = self.size(-1), N = other.size(-1);
         PT_CHECK_MSG(K == other.size(0),
             "matmul: matrix dimensions cannot be multiplied");
-
-        Tensor self_3d = self.reshape({batch, M, K});
-        Tensor other_3d = other.unsqueeze(0).expand({batch, K, N});
-
-        Tensor result_3d = bmm(self_3d, other_3d);
-
-        std::vector<int64_t> result_shape;
-        for (int64_t i = 0; i < dim_self - 2; ++i) {
-            result_shape.push_back(self.size(i));
-        }
-        result_shape.push_back(M);
-        result_shape.push_back(N);
-
-        return result_3d.reshape(result_shape);
+        std::vector<int64_t> result_shape = self.sizes().vec();
+        int64_t rows = 1;
+        for (int64_t i = 0; i < dim_self - 1; ++i) rows *= self.size(i);
+        result_shape.back() = N;
+        return self.reshape({rows, K}).mm(other).reshape(result_shape);
     }
 
     if (dim_self == 2 && dim_other >= 3) {
@@ -387,7 +369,7 @@ PT_OPS_API Tensor matmul(const Tensor& self, const Tensor& other) {
         Tensor self_3d = self.unsqueeze(0).expand({batch, M, K});
         Tensor other_3d = other.reshape({batch, K, N});
 
-        Tensor result_3d = bmm(self_3d, other_3d);
+        Tensor result_3d = self_3d.bmm(other_3d);
 
         std::vector<int64_t> result_shape;
         for (int64_t i = 0; i < dim_other - 2; ++i) {

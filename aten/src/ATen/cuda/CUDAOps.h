@@ -185,6 +185,7 @@ ATEN_CUDA_API void launch_batched_gemm(
     const float* A, const float* B, float* C,
     int batch, int M, int N, int K,
     float alpha, float beta,
+    bool trans_a, bool trans_b,
     cudaStream_t stream = nullptr
 );
 
@@ -376,7 +377,7 @@ inline void launch_bmm(
     int batch, int M, int N, int K,
     cudaStream_t stream = nullptr
 ) {
-    launch_batched_gemm(A, B, C, batch, M, N, K, 1.0f, 0.0f, stream);
+    launch_batched_gemm(A, B, C, batch, M, N, K, 1.0f, 0.0f, false, false, stream);
 }
 
 // ============================================================================

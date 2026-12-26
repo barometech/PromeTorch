@@ -685,26 +685,26 @@ inline bool is_transposed_2d(const Tensor& t) {
 
 // Matrix multiplication - use contiguous for now
 // TODO: Add GEMM transpose detection to avoid CPU roundtrip
+// A matrix (or a batch of them) for cuBLAS: a dense operand or a dense operand seen transposed goes in
+// as it is, anything else is copied into a dense one.
+struct GemmOperand { Tensor t; bool transposed; };
+inline GemmOperand gemm_operand(const Tensor& t, const Tensor& first, const char* op) {
+    const int64_t d = t.dim();
+    if (d >= 2 && !t.is_contiguous() && t.stride(d - 2) == 1 && t.stride(d - 1) == t.size(d - 2) &&
+        (d == 2 || t.stride(0) == t.size(1) * t.size(2)) && usable_any_shape(first, t)) return {t, true};
+    return {kernel_input(t, first, op), false};
+}
+
 inline Tensor mm(const Tensor& a_, const Tensor& b_) {
     const c10::cuda::CUDAGuard guard(a_.device().index());
-    const Tensor a = kernel_input(a_, a_, "mm");
-    const Tensor b = kernel_input(b_, a_, "mm");
-    PT_CHECK_MSG(a.dim() == 2 && b.dim() == 2, "mm expects 2D tensors");
-    PT_CHECK_MSG(a.size(1) == b.size(0), "Matrix dimensions incompatible for multiplication");
+    PT_CHECK_MSG(a_.dim() == 2 && b_.dim() == 2, "mm expects 2D tensors");
+    PT_CHECK_MSG(a_.size(1) == b_.size(0), "Matrix dimensions incompatible for multiplication");
+    const GemmOperand a = gemm_operand(a_, a_, "mm"), b = gemm_operand(b_, a_, "mm");
+    const int M = static_cast<int>(a_.size(0)), K = static_cast<int>(a_.size(1)), N = static_cast<int>(b_.size(1));
 
-    // Make contiguous if needed (this is slow for transposed views)
-    Tensor a_contig = a;
-    Tensor b_contig = b;
-
-    int M = a_contig.size(0);
-    int K = a_contig.size(1);
-    int N = b_contig.size(1);
-
-    auto output = empty_cuda({M, N}, a.dtype(), a.device().index());
-    at::cuda::launch_gemm(
-        a_contig.data_ptr<float>(), b_contig.data_ptr<float>(), output.mutable_data_ptr<float>(),
-        M, N, K, 1.0f, 0.0f, false, false, nullptr
-    );
+    auto output = empty_cuda({M, N}, a_.dtype(), a_.device().index());
+    at::cuda::launch_gemm(a.t.data_ptr<float>(), b.t.data_ptr<float>(), output.mutable_data_ptr<float>(),
+                          M, N, K, 1.0f, 0.0f, a.transposed, b.transposed, nullptr);
     // No sync needed: all ops on default stream, CUDA guarantees ordered execution.
     // Sync happens implicitly in to_cpu() when results are needed on host.
     return output;
@@ -713,24 +713,16 @@ inline Tensor mm(const Tensor& a_, const Tensor& b_) {
 // Batched matrix multiplication
 inline Tensor bmm(const Tensor& a_, const Tensor& b_) {
     const c10::cuda::CUDAGuard guard(a_.device().index());
-    const Tensor a = kernel_input(a_, a_, "bmm");
-    const Tensor b = kernel_input(b_, a_, "bmm");
-    PT_CHECK_MSG(a.dim() == 3 && b.dim() == 3, "bmm expects 3D tensors");
-    PT_CHECK_MSG(a.size(0) == b.size(0), "Batch sizes must match");
-    PT_CHECK_MSG(a.size(2) == b.size(1), "Matrix dimensions incompatible");
+    PT_CHECK_MSG(a_.dim() == 3 && b_.dim() == 3, "bmm expects 3D tensors");
+    PT_CHECK_MSG(a_.size(0) == b_.size(0), "Batch sizes must match");
+    PT_CHECK_MSG(a_.size(2) == b_.size(1), "Matrix dimensions incompatible");
+    const GemmOperand a = gemm_operand(a_, a_, "bmm"), b = gemm_operand(b_, a_, "bmm");
+    const int batch = static_cast<int>(a_.size(0)), M = static_cast<int>(a_.size(1));
+    const int K = static_cast<int>(a_.size(2)), N = static_cast<int>(b_.size(2));
 
-    // For bmm, require contiguous for now (batched transpose detection is complex)
-    // TODO: Add batched GEMM with transpose support
-    Tensor a_contig = a;
-    Tensor b_contig = b;
-
-    int batch = a_contig.size(0);
-    int M = a_contig.size(1);
-    int K = a_contig.size(2);
-    int N = b_contig.size(2);
-
-    auto output = empty_cuda({batch, M, N}, a_contig.dtype(), a_contig.device().index());
-    at::cuda::launch_bmm(a_contig.data_ptr<float>(), b_contig.data_ptr<float>(), output.mutable_data_ptr<float>(), batch, M, N, K, nullptr);
+    auto output = empty_cuda({batch, M, N}, a_.dtype(), a_.device().index());
+    at::cuda::launch_batched_gemm(a.t.data_ptr<float>(), b.t.data_ptr<float>(), output.mutable_data_ptr<float>(),
+                                  batch, M, N, K, 1.0f, 0.0f, a.transposed, b.transposed, nullptr);
     return output;
 }
 

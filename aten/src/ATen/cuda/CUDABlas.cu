@@ -573,6 +573,7 @@ void launch_batched_gemm(
     const float* A, const float* B, float* C,
     int batch, int M, int N, int K,
     float alpha, float beta,
+    bool trans_a, bool trans_b,
     cudaStream_t stream
 ) {
     // Use cuBLAS strided batched GEMM
@@ -585,11 +586,11 @@ void launch_batched_gemm(
 
     // cuBLAS col-major: C^T = B^T @ A^T
     cublasSgemmStridedBatched(handle,
-        CUBLAS_OP_N, CUBLAS_OP_N,
+        trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, trans_a ? CUBLAS_OP_T : CUBLAS_OP_N,
         N, M, K,
         &alpha,
-        B, N, strideB,
-        A, K, strideA,
+        B, trans_b ? K : N, strideB,
+        A, trans_a ? M : K, strideA,
         &beta,
         C, N, strideC,
         batch);

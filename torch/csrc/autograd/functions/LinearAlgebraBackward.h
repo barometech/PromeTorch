@@ -313,27 +313,12 @@ private:
     }
 
     variable_list batched_mat_backward(const Tensor& grad) {
-        // self is batched [B..., M, K], other is [K, N]
-        int64_t batch = 1;
-        for (int64_t i = 0; i < self_dim_ - 2; ++i) {
-            batch *= self_.size(i);
-        }
-
-        int64_t M = self_.size(-2);
-        int64_t K = self_.size(-1);
-        int64_t N = other_.size(-1);
-
-        Tensor self_3d = self_.reshape({batch, M, K});
-        Tensor other_3d = other_.unsqueeze(0).expand({batch, K, N});
-        Tensor grad_3d = grad.reshape({batch, M, N});
-
-        Tensor grad_self_3d = grad_3d.bmm(other_3d.transpose(1, 2));
-        Tensor grad_other_3d = self_3d.transpose(1, 2).bmm(grad_3d);
-
-        // Sum grad_other over batch dimension
-        Tensor grad_other_sum = grad_other_3d.sum(0);
-
-        return {grad_self_3d.reshape(self_.sizes().vec()), grad_other_sum};
+        // self is batched [B..., M, K], other is [K, N]: one product of [B*M, K] by [K, N]
+        const int64_t K = self_.size(-1), N = other_.size(-1);
+        int64_t rows = 1;
+        for (int64_t i = 0; i < self_dim_ - 1; ++i) rows *= self_.size(i);
+        const Tensor g = grad.reshape({rows, N});
+        return {g.mm(other_.t()).reshape(self_.sizes().vec()), self_.reshape({rows, K}).t().mm(g)};
     }
 
     variable_list mat_batched_backward(const Tensor& grad) {
