@@ -320,7 +320,12 @@ NEED_RECONFIGURE=0
 [ "${PT_RECONFIGURE:-0}" = "1" ] && NEED_RECONFIGURE=1
 
 if [ "$NEED_RECONFIGURE" = "1" ]; then
-    echo "[cmake] Configuring..."
+    # Ninja компилирует файлы всех целей сразу; make ждёт линковки библиотек,
+    # от которых цель зависит, и большую часть сборки держит 1-2 ядра.
+    if [ ! -f CMakeCache.txt ] && [ -z "${CMAKE_GENERATOR:-}" ] && command -v ninja >/dev/null 2>&1; then
+        export CMAKE_GENERATOR=Ninja
+    fi
+    echo "[cmake] Configuring... (${CMAKE_GENERATOR:-default generator})"
     cmake "$PROJECT_DIR" \
         -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
         -DCMAKE_BUILD_TYPE=Release \

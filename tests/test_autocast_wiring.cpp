@@ -4,13 +4,8 @@
 //
 // Covers:
 //   1. Autocast OFF: Linear(64->32) on Float input returns Float output.
-//   2. Autocast ON (Half): Linear::forward triggers the cast preamble.  The
-//      cast itself succeeds (Tensor::to(Half) is implemented on CPU since the
-//      A02 audit), but the CPU kernels have no FP16 compute (mm / the Conv2d
-//      im2col kernel reject Half), so the forward throws.  This exception is
-//      the proof that the wiring is active: without the wiring, no cast would
-//      be attempted and the forward would silently pass through on Float.  We
-//      catch the exception and assert its presence.
+//   2. Autocast ON (Half): Linear::forward casts its operands, so the output is
+//      Half and equals the Float output up to Half rounding.
 //   3. Autocast ON (Double): same policy path, but Double is representable by
 //      PT_DISPATCH_ALL_TYPES so the forward completes end-to-end.  We assert
 //      the output dtype is Double, that backward propagates to the source
@@ -68,18 +63,17 @@ int main() {
 
     // ------------------------------------------------------------------------
     // 2. Linear, autocast ON with Half.
-    //    The preamble casts to Half (supported on CPU); the Half matmul that
-    //    follows has no CPU kernel and throws.  Catching the exception is the
-    //    observable proof that the wiring fired.
+    //    A Half output is the observable proof that the preamble fired.
     // ------------------------------------------------------------------------
-    std::printf("-- Linear, autocast ON (Half) — expect throw (no CPU FP16 kernel)\n");
+    std::printf("-- Linear, autocast ON (Half)\n");
     {
         torch::nn::Linear lin(64, 32, /*bias=*/true);
         Tensor x = at::zeros({4, 64}, TensorOptions().dtype(ScalarType::Float));
         float* xd = x.mutable_data_ptr<float>();
         for (int64_t i = 0; i < x.numel(); ++i) xd[i] = 0.01f * float(i % 7);
 
-        bool threw = false;
+        const Tensor want = lin.forward(x);
+        Tensor y;
         {
             torch::amp::AutocastGuard guard(ScalarType::Half,
                                             /*enabled=*/true,
@@ -94,16 +88,11 @@ int main() {
                       == torch::amp::CastPolicy::FP16,
                   "autocast Half: policy_for(linear) is FP16");
 
-            try {
-                Tensor y = lin.forward(x);
-                (void)y;
-            } catch (const std::exception& e) {
-                threw = true;
-                std::printf("  caught (expected): %s\n", e.what());
-            }
+            y = lin.forward(x);
         }
-        CHECK(threw,
-              "autocast Half: forward triggers the cast preamble (throws on CPU)");
+        CHECK(y.dtype() == ScalarType::Half, "autocast Half: output dtype is Half");
+        CHECK(y.to(ScalarType::Float).sub(want).abs().max().item().toDouble() < 4e-3,
+              "autocast Half: output equals the Float output up to rounding");
         CHECK(!torch::amp::is_autocast_enabled(c10::DeviceType::CPU),
               "autocast Half: guard restored autocast OFF on scope exit");
     }
@@ -193,18 +182,17 @@ int main() {
     }
 
     // ------------------------------------------------------------------------
-    // 5. Conv2d, autocast ON with Half — expect a throw after the cast: the
-    //    CPU Conv2d kernel is float32-only and rejects the Half operands.
-    //    (Same reasoning as Linear case 2.)
+    // 5. Conv2d, autocast ON with Half. (Same reasoning as Linear case 2.)
     // ------------------------------------------------------------------------
-    std::printf("-- Conv2d, autocast ON (Half) — expect throw (no CPU FP16 kernel)\n");
+    std::printf("-- Conv2d, autocast ON (Half)\n");
     {
         torch::nn::Conv2d conv(3, 8, 3, 1, 1, 1, 1, /*bias=*/true);
         Tensor x = at::zeros({2, 3, 8, 8}, TensorOptions().dtype(ScalarType::Float));
         float* xd = x.mutable_data_ptr<float>();
         for (int64_t i = 0; i < x.numel(); ++i) xd[i] = 0.01f * float(i % 13);
 
-        bool threw = false;
+        const Tensor want = conv.forward(x);
+        Tensor y;
         {
             torch::amp::AutocastGuard guard(ScalarType::Half,
                                             /*enabled=*/true,
@@ -212,16 +200,11 @@ int main() {
             CHECK(torch::amp::policy_for("conv2d")
                       == torch::amp::CastPolicy::FP16,
                   "Conv2d Half: policy_for(conv2d) is FP16");
-            try {
-                Tensor y = conv.forward(x);
-                (void)y;
-            } catch (const std::exception& e) {
-                threw = true;
-                std::printf("  caught (expected): %s\n", e.what());
-            }
+            y = conv.forward(x);
         }
-        CHECK(threw,
-              "Conv2d Half: forward triggers the cast preamble (throws on CPU)");
+        CHECK(y.dtype() == ScalarType::Half, "Conv2d Half: output dtype is Half");
+        CHECK(y.to(ScalarType::Float).sub(want).abs().max().item().toDouble() < 4e-3,
+              "Conv2d Half: output equals the Float output up to rounding");
     }
 
     // ------------------------------------------------------------------------

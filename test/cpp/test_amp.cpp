@@ -609,23 +609,54 @@ TEST(AmpAutocast, Conv2dCpuRefusesNonFloatInsteadOfGarbage) {
     for (int i = 0; i < 4; ++i) EXPECT_EQ(y.data_ptr<float>()[i], 2.0f * (1.0f + i));
 }
 
-// Lower-precision autocast has no CPU kernels in PromeTorch: it must fail
-// loudly (never silently run FP32). Documents the limitation.
-TEST(AmpAutocast, LowerPrecisionCpuAutocastFailsLoudly) {
+// Lower-precision autocast on CPU, as in PyTorch: output in the autocast dtype, values within its
+// rounding of the FP32 run, gradients of the FP32 parameters in FP32.
+TEST(AmpAutocast, LowerPrecisionCpuAutocastMatchesFloat) {
     torch::nn::Linear lin(4, 2, true);
+    torch::nn::Conv2d conv(1, 2, 2);
     Tensor x = mat_f(3, 4, 0.1f, 0.1f);
+    Tensor im = x.reshape({1, 1, 3, 4});
+    const Tensor yl = lin.forward(x), yc = conv.forward(im);
+    EXPECT_EQ(yl.dtype(), ScalarType::Float);
     for (ScalarType dt : {ScalarType::Half, ScalarType::BFloat16}) {
-        torch::amp::AutocastGuard g(dt, true, c10::DeviceType::CPU);
-        EXPECT_ANY_THROW(lin.forward(x));
+        const double rel = dt == ScalarType::Half ? 1.0 / 256 : 1.0 / 32;   // a few ulps
+        auto near = [&](const Tensor& got, const Tensor& want) {
+            ASSERT_EQ(got.dtype(), dt);
+            EXPECT_LE(got.to(ScalarType::Float).sub(want).abs().max().item().toDouble(),
+                      rel * (1.0 + want.abs().max().item().toDouble()));
+        };
+        lin.zero_grad();
+        Tensor y;
+        {
+            torch::amp::AutocastGuard g(dt, true, c10::DeviceType::CPU);
+            y = lin.forward(x);
+            near(y, yl);
+            near(conv.forward(im), yc);
+        }
+        torch::autograd::tensor_backward(torch::autograd::sum_autograd(y));
+        const Tensor gw = lin.get_parameter("weight")->grad();
+        ASSERT_TRUE(gw.defined());
+        ASSERT_EQ(gw.dtype(), ScalarType::Float);
+        for (int c = 0; c < 4; ++c) {   // d(sum)/dW[r][c] = sum of column c
+            double want = 0;
+            for (int r = 0; r < 3; ++r) want += x.data_ptr<float>()[r * 4 + c];
+            for (int r = 0; r < 2; ++r) EXPECT_NEAR(gw.data_ptr<float>()[r * 4 + c], want, rel * (1 + want));
+        }
     }
-    Tensor y = lin.forward(x);     // after the guards: plain FP32 again
-    EXPECT_EQ(y.dtype(), ScalarType::Float);
+    EXPECT_EQ(lin.forward(x).dtype(), ScalarType::Float);   // after the guards: plain FP32 again
+}
+
+// One dtype per matrix product: a silent Half x Float result would hide a missing cast.
+TEST(AmpAutocast, MatrixProductsRejectMixedDtypes) {
+    const Tensor f = mat_f(3, 3, 0.1f, 0.1f), h = f.to(ScalarType::Half);
+    EXPECT_THROW(f.mm(h), std::runtime_error);
+    EXPECT_THROW(h.mm(f), std::runtime_error);
+    EXPECT_EQ(h.mm(h).dtype(), ScalarType::Half);
 }
 
 // amp.h module helpers iterate named_parameters() -> Parameter*; they used to
 // fail to compile as soon as they were instantiated. The casts convert values;
-// CPU has no Half/BF16 kernels, so running the cast module must throw rather
-// than read the 16-bit weights as something else.
+// a cast module takes 16-bit input and refuses FP32 input, as in PyTorch.
 TEST(AmpHelpers, ModuleCastHelpersConvertValuesAndBack) {
     for (ScalarType dt : {ScalarType::Half, ScalarType::BFloat16}) {
         torch::nn::Linear lin(3, 2, true);
@@ -637,6 +668,7 @@ TEST(AmpHelpers, ModuleCastHelpersConvertValuesAndBack) {
         EXPECT_EQ(lin.get_parameter("bias")->data().dtype(), dt);
         EXPECT_TRUE(w->data().requires_grad());
         EXPECT_ANY_THROW(lin.forward(mat_f(4, 3, 0.1f, 0.1f)));
+        EXPECT_EQ(lin.forward(mat_f(4, 3, 0.1f, 0.1f).to(dt)).dtype(), dt);
 
         torch::amp::float32(lin);
         ASSERT_EQ(w->data().dtype(), ScalarType::Float);
