@@ -132,7 +132,7 @@ struct alignas(2) Half {
     }
 
 private:
-    static uint16_t float_to_half_bits(float f) {
+    PT_HOST_DEVICE static uint16_t float_to_half_bits(float f) {
         uint32_t bits;
         std::memcpy(&bits, &f, sizeof(f));
 
@@ -159,7 +159,7 @@ private:
         return sign | (exp << 10) | (mantissa >> 13);
     }
 
-    static float half_bits_to_float(uint16_t h) {
+    PT_HOST_DEVICE static float half_bits_to_float(uint16_t h) {
         uint32_t sign = (h & 0x8000) << 16;
         int32_t exp = (h >> 10) & 0x1F;
         uint32_t mantissa = h & 0x3FF;
@@ -419,7 +419,7 @@ struct alignas(1) Float8_e4m3fn {
     }
 
 private:
-    static uint8_t float_to_e4m3fn_bits(float f) {
+    PT_HOST_DEVICE static uint8_t float_to_e4m3fn_bits(float f) {
         uint32_t bits;
         std::memcpy(&bits, &f, sizeof(f));
         uint8_t sign = (bits >> 24) & 0x80;
@@ -456,7 +456,7 @@ private:
         return sign | static_cast<uint8_t>((exp << 3) | mant3);
     }
 
-    static float e4m3fn_bits_to_float(uint8_t v) {
+    PT_HOST_DEVICE static float e4m3fn_bits_to_float(uint8_t v) {
         uint32_t sign = static_cast<uint32_t>(v & 0x80) << 24;
         uint32_t exp  = (v >> 3) & 0x0F;
         uint32_t mant = v & 0x07;
@@ -501,7 +501,7 @@ struct alignas(1) Float8_e5m2 {
     }
 
 private:
-    static uint8_t float_to_e5m2_bits(float f) {
+    PT_HOST_DEVICE static uint8_t float_to_e5m2_bits(float f) {
         uint32_t bits;
         std::memcpy(&bits, &f, sizeof(f));
         uint8_t sign = (bits >> 24) & 0x80;
@@ -532,7 +532,7 @@ private:
         return sign | static_cast<uint8_t>((exp << 2) | mant2);
     }
 
-    static float e5m2_bits_to_float(uint8_t v) {
+    PT_HOST_DEVICE static float e5m2_bits_to_float(uint8_t v) {
         uint32_t sign = static_cast<uint32_t>(v & 0x80) << 24;
         uint32_t exp  = (v >> 2) & 0x1F;
         uint32_t mant = v & 0x03;

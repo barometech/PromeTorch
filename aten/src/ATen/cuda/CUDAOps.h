@@ -162,6 +162,14 @@ ATEN_CUDA_API void launch_embedding_lookup(
 // General matrix multiplication: C = alpha * op(A) @ op(B) + beta * C
 // trans_a: if true, A is transposed
 // trans_b: if true, B is transposed
+// float32 matmul precision, as torch.set_float32_matmul_precision:
+//   0 "highest" — true float32 (default, same as PyTorch);
+//   1 "high"    — TF32 tensor cores on Ampere+ (10-bit mantissa);
+//   2 "medium"  — also bfloat16 tensor cores for large GEMMs (8-bit mantissa).
+// Default can be set with env PT_FLOAT32_MATMUL_PRECISION; PT_NO_BF16=1 caps it at "high".
+ATEN_CUDA_API void set_float32_matmul_precision(int level);
+ATEN_CUDA_API int float32_matmul_precision();
+
 ATEN_CUDA_API void launch_gemm(
     const float* A, const float* B, float* C,
     int M, int N, int K,
@@ -397,7 +405,7 @@ ATEN_CUDA_API void launch_per_head_rms_norm(
 ATEN_CUDA_API void launch_rope(
     float* data, int seq_len, int n_heads, int head_dim,
     int position_offset, float freq_base, bool neox = false,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, float rope_scale = 1.0f);  // theta = pos / rope_scale * freq
 
 ATEN_CUDA_API void launch_causal_attention(
     const float* Q, const float* K, const float* V, float* output,
@@ -519,6 +527,8 @@ ATEN_CUDA_API void launch_q6k_gemv(
     cudaStream_t stream = nullptr);
 
 // Fused Q4_0 dequant-GEMV: y[n] = sum_k dequant(W_q4_0[n,k]) * x[k]
+ATEN_CUDA_API void launch_q8_0_gemv(const void* weights, const float* x, float* y,
+                                   int K, int N, int64_t row_stride_bytes, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_q4_0_gemv(
     const void* weights, const float* x, float* y,
     int K, int N, int64_t row_stride_bytes,
@@ -648,7 +658,7 @@ ATEN_CUDA_API void launch_fused_qknorm_rope_kvwrite(
     int n_heads, int n_kv_heads, int head_dim,
     int position, float rope_freq_base, float eps, bool add_one,
     int64_t cache_offset_row, bool neox = false,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, float rope_scale = 1.0f);
 
 // ============================================================================
 // Fused QKV GEMV — Three projections (Q, K, V) in a single kernel launch
@@ -737,7 +747,7 @@ ATEN_CUDA_API void launch_fused_qknorm_rope_kvwrite_graph(
     float* K_cache, float* V_cache,
     int n_heads, int n_kv_heads, int head_dim,
     const int64_t* d_past_len, float rope_freq_base, float eps, bool add_one,
-    bool neox = false, cudaStream_t stream = nullptr);
+    bool neox = false, cudaStream_t stream = nullptr, float rope_scale = 1.0f);
 
 ATEN_CUDA_API void launch_flash_decode_graph(
     const float* Q, const float* K_cache, const float* V_cache,

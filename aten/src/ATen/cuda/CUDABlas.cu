@@ -6,6 +6,9 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cmath>
+#include <atomic>
+#include <stdexcept>
+#include <string>
 
 // Include the header to get ATEN_CUDA_API macro for proper DLL export
 #include "aten/src/ATen/cuda/CUDAOps.h"
@@ -472,7 +475,31 @@ static __nv_bfloat16* bf16_scratch(int slot, size_t elems) {
     return bufs[slot];
 }
 
+static int precision_from_env() {
+    const char* e = getenv("PT_FLOAT32_MATMUL_PRECISION");
+    if (!e) return 0;
+    std::string v(e);
+    if (v == "high") return 1;
+    if (v == "medium") return 2;
+    return 0;
+}
+
+static std::atomic<int> g_f32_precision{precision_from_env()};
+
+void set_float32_matmul_precision(int level) {
+    if (level < 0 || level > 2) throw std::invalid_argument("float32 matmul precision must be 0, 1 or 2");
+    g_f32_precision.store(level);
+}
+
+int float32_matmul_precision() { return g_f32_precision.load(); }
+
+static void apply_float32_math_mode(cublasHandle_t handle) {
+    cublasSetMathMode(handle, g_f32_precision.load() >= 1 ? CUBLAS_TF32_TENSOR_OP_MATH
+                                                          : CUBLAS_DEFAULT_MATH);
+}
+
 static bool bf16_gemm_enabled() {
+    if (g_f32_precision.load() < 2) return false;
     static int v = -1;
     if (v < 0) {
         if (getenv("PT_NO_BF16")) { v = 0; }
@@ -500,6 +527,7 @@ void launch_gemm(
 ) {
     cublasHandle_t handle = CuBLASHandle::get();
     cublasSetStream(handle, stream);
+    apply_float32_math_mode(handle);
 
     cublasOperation_t op_a = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t op_b = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -579,6 +607,7 @@ void launch_batched_gemm(
     // Use cuBLAS strided batched GEMM
     cublasHandle_t handle = CuBLASHandle::get();
     cublasSetStream(handle, stream);
+    apply_float32_math_mode(handle);
 
     long long int strideA = (long long int)M * K;
     long long int strideB = (long long int)K * N;

@@ -29,10 +29,8 @@ private:
         if (status != CUBLAS_STATUS_SUCCESS) {
             throw std::runtime_error("cuBLAS create failed: " + std::to_string(static_cast<int>(status)));
         }
-        // Enable TF32 tensor cores for FP32 (cublasSgemm) matmuls. On A100 this
-        // uses the tensor-core units for ~8x GEMM throughput vs plain FP32, with
-        // negligible accuracy loss (10-bit mantissa) — no data/dtype change needed.
-        cublasSetMathMode(handle_, CUBLAS_TF32_TENSOR_OP_MATH);
+        // Math mode follows float32_matmul_precision() and is re-applied before
+        // every float32 GEMM (see apply_float32_math_mode in CUDABlas.cu).
     }
 
     cublasHandle_t handle_;

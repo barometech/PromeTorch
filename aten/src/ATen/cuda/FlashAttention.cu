@@ -262,10 +262,10 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_forward(
     const Tensor& value,
     const FlashAttentionConfig& config
 ) {
-    PT_CHECK(query.dim() == 4, "Query must be 4D [B, N_q, H, D]");
-    PT_CHECK(key.dim() == 4, "Key must be 4D [B, N_k, H, D]");
-    PT_CHECK(value.dim() == 4, "Value must be 4D [B, N_k, H, D]");
-    PT_CHECK(query.device().type() == c10::DeviceType::CUDA, "Query must be on CUDA");
+    PT_CHECK_MSG(query.dim() == 4, "Query must be 4D [B, N_q, H, D]");
+    PT_CHECK_MSG(key.dim() == 4, "Key must be 4D [B, N_k, H, D]");
+    PT_CHECK_MSG(value.dim() == 4, "Value must be 4D [B, N_k, H, D]");
+    PT_CHECK_MSG(query.device().type() == c10::DeviceType::CUDA, "Query must be on CUDA");
 
     const int batch_size = query.size(0);
     const int seq_len_q = query.size(1);
@@ -273,10 +273,10 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_forward(
     const int head_dim = query.size(3);
     const int seq_len_k = key.size(1);
 
-    PT_CHECK(key.size(0) == batch_size && value.size(0) == batch_size, "Batch size mismatch");
-    PT_CHECK(key.size(2) == num_heads && value.size(2) == num_heads, "Head count mismatch");
-    PT_CHECK(key.size(3) == head_dim && value.size(3) == head_dim, "Head dim mismatch");
-    PT_CHECK(key.size(1) == value.size(1), "K and V sequence length mismatch");
+    PT_CHECK_MSG(key.size(0) == batch_size && value.size(0) == batch_size, "Batch size mismatch");
+    PT_CHECK_MSG(key.size(2) == num_heads && value.size(2) == num_heads, "Head count mismatch");
+    PT_CHECK_MSG(key.size(3) == head_dim && value.size(3) == head_dim, "Head dim mismatch");
+    PT_CHECK_MSG(key.size(1) == value.size(1), "K and V sequence length mismatch");
 
     float softmax_scale = config.softmax_scale;
     if (softmax_scale < 0) {

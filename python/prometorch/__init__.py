@@ -38,6 +38,7 @@ _C_SYMBOLS = (
     "save", "load", "save_state_dict", "load_state_dict",
     # CUDA
     "cuda_is_available", "cuda_device_count",
+    "set_float32_matmul_precision", "get_float32_matmul_precision",
 )
 
 # Defensive import: _C может упасть с RuntimeError на module-init из-за

@@ -15,6 +15,9 @@
 #include "torch/serialization.h"
 #include "torch/serialization_pytorch.h"
 #include "torch/data/data.h"
+#ifdef PT_USE_CUDA
+#include "aten/src/ATen/cuda/CUDAOps.h"
+#endif
 
 #if defined(__APPLE__) && defined(PT_USE_MPS)
 #  include "aten/src/ATen/mps/MPSDevice.h"
@@ -241,6 +244,28 @@ PYBIND11_MODULE(_C, m) {
         return 0;
 #endif
     }, "Get number of CUDA devices");
+
+    // torch.set_float32_matmul_precision / get_float32_matmul_precision.
+    // "highest" (default) = true float32 GEMMs; "high" = TF32; "medium" = also bfloat16.
+    static int f32_precision_cpu_only = 0;
+    m.def("set_float32_matmul_precision", [](const std::string& p) {
+        const int level = p == "highest" ? 0 : p == "high" ? 1 : p == "medium" ? 2 : -1;
+        if (level < 0)
+            throw std::invalid_argument("Invalid precision \"" + p + "\": expected highest, high or medium");
+#ifdef PT_USE_CUDA
+        at::cuda::set_float32_matmul_precision(level);
+#else
+        f32_precision_cpu_only = level;
+#endif
+    }, "Set the internal precision of float32 matrix products on CUDA: highest, high or medium");
+    m.def("get_float32_matmul_precision", []() -> std::string {
+#ifdef PT_USE_CUDA
+        const int level = at::cuda::float32_matmul_precision();
+#else
+        const int level = f32_precision_cpu_only;
+#endif
+        return level == 0 ? "highest" : level == 1 ? "high" : "medium";
+    }, "Current float32 matmul precision");
 
     // MPS (Apple Metal Performance Shaders) availability.
     // Only true on macOS builds with PT_USE_MPS=ON *and* an actual MTLDevice.

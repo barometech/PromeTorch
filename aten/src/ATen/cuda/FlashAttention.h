@@ -29,6 +29,7 @@
 
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
+#include "aten/src/ATen/cuda/CUDAOps.h"  // ATEN_CUDA_API
 #include <tuple>
 
 namespace at {
@@ -73,7 +74,7 @@ struct FlashAttentionConfig {
 //   - logsumexp (for backward): [batch_size, num_heads, seq_len_q]
 //   - (optional) attention weights: [batch_size, num_heads, seq_len_q, seq_len_k]
 
-std::tuple<Tensor, Tensor, Tensor> flash_attention_forward(
+ATEN_CUDA_API std::tuple<Tensor, Tensor, Tensor> flash_attention_forward(
     const Tensor& query,     // [B, N_q, H, D]
     const Tensor& key,       // [B, N_k, H, D]
     const Tensor& value,     // [B, N_k, H, D]
@@ -89,7 +90,7 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_forward(
 //   - grad_key:    [batch_size, seq_len_k, num_heads, head_dim]
 //   - grad_value:  [batch_size, seq_len_k, num_heads, head_dim]
 
-std::tuple<Tensor, Tensor, Tensor> flash_attention_backward(
+ATEN_CUDA_API std::tuple<Tensor, Tensor, Tensor> flash_attention_backward(
     const Tensor& grad_output,  // [B, N_q, H, D]
     const Tensor& query,        // [B, N_q, H, D]
     const Tensor& key,          // [B, N_k, H, D]
@@ -106,7 +107,7 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward(
 // Drop-in replacement for standard attention with automatic FlashAttention
 // when inputs are on CUDA and meet requirements.
 
-Tensor scaled_dot_product_attention(
+ATEN_CUDA_API Tensor scaled_dot_product_attention(
     const Tensor& query,
     const Tensor& key,
     const Tensor& value,
@@ -126,7 +127,7 @@ Tensor scaled_dot_product_attention(
 // - FlashAttention
 // - Output projection
 
-Tensor multi_head_flash_attention(
+ATEN_CUDA_API Tensor multi_head_flash_attention(
     const Tensor& query,      // [B, N_q, embed_dim]
     const Tensor& key,        // [B, N_k, embed_dim]
     const Tensor& value,      // [B, N_k, embed_dim]
@@ -148,14 +149,14 @@ Tensor multi_head_flash_attention(
 // ============================================================================
 
 // Check if FlashAttention can be used for given inputs
-bool can_use_flash_attention(
+ATEN_CUDA_API bool can_use_flash_attention(
     const Tensor& query,
     const Tensor& key,
     const Tensor& value
 );
 
 // Get optimal block sizes for given dimensions
-std::pair<int, int> get_flash_attention_block_sizes(
+ATEN_CUDA_API std::pair<int, int> get_flash_attention_block_sizes(
     int head_dim,
     int seq_len,
     c10::ScalarType dtype

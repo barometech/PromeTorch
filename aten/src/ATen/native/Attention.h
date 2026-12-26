@@ -234,13 +234,10 @@ inline Tensor scaled_dot_product_attention(
     const float softmax_scale = (scale < 0.0f) ? (1.0f / std::sqrt((float)D)) : scale;
 
 #ifdef PT_USE_CUDA
-    if (query.device().type() == c10::DeviceType::CUDA &&
-        query.dim() == 4 &&
-        at::cuda::can_use_flash_attention(query, key, value))
-    {
-        return at::cuda::scaled_dot_product_attention(
-            query, key, value, attn_mask, dropout_p, is_causal, scale);
-    }
+    // CUDA tensors take the host path below. at::cuda::scaled_dot_product_attention
+    // (FlashAttention.cu) is built and exported, but it is not dispatched: checked
+    // against this CPU implementation on an A100 (26.12.2026) it was wrong for every
+    // shape, masks and dropout aside (max error 2..5). Re-enable only with that check green.
 #endif
 
     PT_HOST_FALLBACK(native::scaled_dot_product_attention, query, key, value, attn_mask, dropout_p, is_causal, scale);
