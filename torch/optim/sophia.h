@@ -77,6 +77,7 @@ public:
         : Optimizer(std::move(param_groups)), options_(options) {}
 
     void step() override {
+        mark_parameters_modified();
         double beta1 = options_.beta1;
         double beta2 = options_.beta2;
         double eps = options_.eps;

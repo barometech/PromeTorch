@@ -193,6 +193,43 @@ public:
     }
 };
 
+// ============================================================================
+// SavedTensor - a tensor a node keeps for its backward
+// ============================================================================
+// Remembers the storage version at the time of saving. The engine compares the versions before
+// apply(): an in-place write in between would silently give a wrong gradient, so it is an error.
+
+inline uint32_t storage_version(const Tensor& t) {
+    return t.defined() && t.storage().unsafeGetStorageImpl() ? t.storage().unsafeGetStorageImpl()->version() : 0;
+}
+
+class SavedTensor : public Tensor {
+public:
+    SavedTensor() = default;
+    SavedTensor(const Tensor& t) : Tensor(t), version_(storage_version(t)) {}
+    SavedTensor(Tensor&& t) : Tensor(std::move(t)), version_(storage_version(*this)) {}
+    SavedTensor& operator=(const Tensor& t) { return *this = SavedTensor(t); }
+    SavedTensor& operator=(Tensor&& t) { return *this = SavedTensor(std::move(t)); }
+    bool modified() const { return defined() && storage_version(*this) != version_; }
+private:
+    uint32_t version_ = 0;
+};
+
+inline bool saved_modified(const SavedTensor& t) { return t.modified(); }
+inline bool saved_modified(const std::vector<SavedTensor>& v) {
+    return std::any_of(v.begin(), v.end(), [](const SavedTensor& t) { return t.modified(); });
+}
+inline void release_saved(SavedTensor& t) { t = SavedTensor(); }
+template <typename T> bool saved_modified(const std::vector<T>&) { return false; }
+template <typename T> void release_saved(std::vector<T>& v) { v.clear(); }
+
+// Lists the SavedTensor members of a node.
+#define PT_SAVED_TENSORS(...)                                                              \
+    template <typename... Ts> static void pt_release_all(Ts&... t) { (::torch::autograd::release_saved(t), ...); } \
+    template <typename... Ts> static bool pt_any_modified(const Ts&... t) { return (::torch::autograd::saved_modified(t) || ...); } \
+    void release_saved_tensors() override { pt_release_all(__VA_ARGS__); }                 \
+    bool saved_tensors_modified() const override { return pt_any_modified(__VA_ARGS__); }
+
 // DEBUG: Global counters for tracking Node lifecycle
 inline std::atomic<int64_t> g_nodes_created{0};
 inline std::atomic<int64_t> g_nodes_destroyed{0};
@@ -410,6 +447,9 @@ public:
     virtual void release_saved_tensors() {
         // Default implementation does nothing
     }
+
+    // True when a tensor saved by the forward was written in place since. See SavedTensor.
+    virtual bool saved_tensors_modified() const { return false; }
 
     // Drop every reference a dead node still holds before it is parked in a
     // NodePool free list (called by PooledDeleter): edges, hooks (a hook may

@@ -91,6 +91,7 @@ public:
         : Optimizer(std::move(param_groups)), options_(options) {}
 
     void step() override {
+        mark_parameters_modified();
         double lambd = options_.lambd;
         double alpha = options_.alpha;
         double t0 = options_.t0;

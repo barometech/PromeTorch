@@ -643,7 +643,14 @@ inline Tensor min(const Tensor& input_) {
 }
 
 // Dimensional reduction: sum over one dimension
+#ifdef PT_CUDA_INDEXING
+inline bool reduce(at::cuda::ReduceOp op, const Tensor& self, const int64_t* dim, bool keepdim, Tensor* values, Tensor* indices);
+#endif
+
 inline Tensor sum_dim(const Tensor& input_, int64_t dim, bool keepdim = false) {
+#ifdef PT_CUDA_INDEXING
+    if (Tensor out; reduce(at::cuda::ReduceOp::Sum, input_, &dim, keepdim, &out, nullptr)) return out;
+#endif
     const c10::cuda::CUDAGuard guard(input_.device().index());
     const Tensor input = kernel_input(input_, input_, "sum_dim");
     auto sizes = input.sizes().vec();

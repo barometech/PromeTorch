@@ -69,6 +69,7 @@ public:
         : Optimizer(std::move(param_groups)), options_(options) {}
 
     void step() override {
+        mark_parameters_modified();
         for (auto& group : param_groups_) {
             double lr = group.resolve_lr(options_.lr);
             double wd = group.resolve_weight_decay(options_.weight_decay);

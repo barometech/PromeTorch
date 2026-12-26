@@ -95,6 +95,7 @@ public:
         : Optimizer(std::move(param_groups)), options_(options) {}
 
     void step() override {
+        mark_parameters_modified();
         double clip_threshold = options_.clip_threshold;
         double decay_rate = options_.decay_rate;
         double beta1 = options_.beta1;

@@ -19,7 +19,7 @@ struct CudnnConv2dBackward : public Node {
                         const Pair& dilation, int64_t groups)
         : input_(input), weight_(weight), s_(stride), p_(padding), d_(dilation), groups_(groups) {}
 
-    void release_saved_tensors() override { input_ = Tensor(); weight_ = Tensor(); }
+    PT_SAVED_TENSORS(input_, weight_)
 
     variable_list apply(variable_list&& grads) override {
         if (!grads[0].defined()) return {Tensor(), Tensor(), Tensor()};
@@ -41,7 +41,7 @@ struct CudnnConv2dBackward : public Node {
     std::string name() const override { return "Conv2dBackward"; }
 
 private:
-    Tensor input_, weight_;
+    SavedTensor input_, weight_;
     Pair s_, p_, d_;
     int64_t groups_;
 };
@@ -53,7 +53,7 @@ struct CudnnMaxPool2dBackward : public Node {
                            const Pair& padding)
         : input_(input), output_(output), k_(kernel), s_(stride), p_(padding) {}
 
-    void release_saved_tensors() override { input_ = Tensor(); output_ = Tensor(); }
+    PT_SAVED_TENSORS(input_, output_)
 
     variable_list apply(variable_list&& grads) override {
         if (!grads[0].defined()) return {Tensor()};
@@ -65,7 +65,7 @@ struct CudnnMaxPool2dBackward : public Node {
     std::string name() const override { return "MaxPool2dBackward"; }
 
 private:
-    Tensor input_, output_;
+    SavedTensor input_, output_;
     Pair k_, s_, p_;
 };
 
@@ -74,7 +74,7 @@ struct CudnnBatchNorm2dBackward : public Node {
                              double eps, bool affine)
         : input_(input), gamma_(gamma), mean_(mean), inv_var_(inv_var), eps_(eps), affine_(affine) {}
 
-    void release_saved_tensors() override { input_ = gamma_ = mean_ = inv_var_ = Tensor(); }
+    PT_SAVED_TENSORS(input_, gamma_, mean_, inv_var_)
 
     variable_list apply(variable_list&& grads) override {
         if (!grads[0].defined()) return {Tensor(), Tensor(), Tensor()};
@@ -88,7 +88,7 @@ struct CudnnBatchNorm2dBackward : public Node {
     std::string name() const override { return "BatchNorm2dBackward"; }
 
 private:
-    Tensor input_, gamma_, mean_, inv_var_;
+    SavedTensor input_, gamma_, mean_, inv_var_;
     double eps_;
     bool affine_;
 };

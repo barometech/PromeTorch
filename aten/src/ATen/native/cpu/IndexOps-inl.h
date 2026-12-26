@@ -263,7 +263,7 @@ PT_OPS_API Tensor masked_select(const Tensor& self, const Tensor& mask) {
 // Masked Fill - Fill elements where mask is true
 // ============================================================================
 
-PT_OPS_API Tensor& masked_fill_(Tensor& self, const Tensor& mask, Scalar value) {
+PT_OPS_API Tensor& masked_fill_(Tensor& self, const Tensor& mask, Scalar value) { self.bump_version();
 #ifdef PT_CUDA_INDEXING
     if (cuda_ops::try_masked_fill_(self, mask, value)) return self;
 #endif
@@ -455,7 +455,7 @@ PT_OPS_API void check_and_prepare_scatter(const char* op, const Tensor& self, in
     index_c = index.is_contiguous() ? index : index.contiguous();
 }
 
-PT_OPS_API Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+PT_OPS_API Tensor& scatter_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(scatter_, self, dim, index, src);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -483,7 +483,7 @@ PT_OPS_API Tensor scatter(const Tensor& self, int64_t dim, const Tensor& index, 
 // Scatter Add - Scatter values with addition (needed for index backward)
 // ============================================================================
 
-PT_OPS_API Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+PT_OPS_API Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) { self.bump_version();
 #ifdef PT_CUDA_INDEXING
     if (cuda_ops::try_scatter_add_(self, dim, index, src)) return self;
 #endif
@@ -570,7 +570,7 @@ PT_OPS_API Tensor index_with_tensor(const Tensor& self, int64_t dim, const Tenso
 // Index Put — self[LongTensor] = values along dim 0
 // ============================================================================
 
-PT_OPS_API Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& values) {
+PT_OPS_API Tensor& index_put_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& values) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(index_put_, self, dim, index, values);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -672,7 +672,7 @@ PT_OPS_API Tensor boolean_index(const Tensor& self, const Tensor& mask) {
 // Boolean Index Put — self[BoolTensor] = values
 // ============================================================================
 
-PT_OPS_API Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Tensor& values) {
+PT_OPS_API Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Tensor& values) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(boolean_index_put_, self, mask, values);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "boolean_index_put_: mask must be BoolTensor");
@@ -718,7 +718,7 @@ PT_OPS_API Tensor& boolean_index_put_(Tensor& self, const Tensor& mask, const Te
 // ============================================================================
 
 PT_OPS_API Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index,
-                                const Tensor& src, const std::string& reduce) {
+                                const Tensor& src, const std::string& reduce) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(scatter_reduce_, self, dim, index, src, reduce);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;

@@ -88,6 +88,10 @@ public:
         return use_count() == 1;
     }
 
+    // Number of in-place writes; autograd compares it with the value at the time a tensor was saved.
+    void bump_version() { version_.fetch_add(1, std::memory_order_relaxed); }
+    uint32_t version() const { return version_.load(std::memory_order_relaxed); }
+
     // ========================================================================
     // Data access
     // ========================================================================
@@ -220,6 +224,7 @@ private:
     bool resizable_;
     bool received_cuda_;
     std::atomic<int64_t> ref_count_;
+    std::atomic<uint32_t> version_{0};
 };
 
 // ============================================================================

@@ -33,11 +33,11 @@ using at::Tensor;
 
 struct SdpaBackward : public Node {
     // Saved tensors (canonical [B, N, H, D] layout for Q/K/V; [B,H,N_q,N_k] for P/M).
-    Tensor Q_;                // [B, N_q, H, D]
-    Tensor K_;                // [B, N_k, H, D]
-    Tensor V_;                // [B, N_k, H, D]
-    Tensor probs_;            // [B, H, N_q, N_k]  softmax(S) (pre-dropout)
-    Tensor dropout_mask_;     // [B, H, N_q, N_k]  (only used if dropout_p>0; all-1 otherwise)
+    SavedTensor Q_;                // [B, N_q, H, D]
+    SavedTensor K_;                // [B, N_k, H, D]
+    SavedTensor V_;                // [B, N_k, H, D]
+    SavedTensor probs_;            // [B, H, N_q, N_k]  softmax(S) (pre-dropout)
+    SavedTensor dropout_mask_;     // [B, H, N_q, N_k]  (only used if dropout_p>0; all-1 otherwise)
     float  scale_;
     int    orig_rank_;        // Original rank of Q (2, 3, 4, ...)
 
@@ -47,10 +47,7 @@ struct SdpaBackward : public Node {
         : Q_(Q), K_(K), V_(V), probs_(probs), dropout_mask_(drop_mask),
           scale_(scale), orig_rank_(orig_rank) {}
 
-    void release_saved_tensors() override {
-        Q_ = Tensor(); K_ = Tensor(); V_ = Tensor();
-        probs_ = Tensor(); dropout_mask_ = Tensor();
-    }
+    PT_SAVED_TENSORS(Q_, K_, V_, probs_, dropout_mask_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad_out = grads[0];  // grad w.r.t. output in the caller's layout

@@ -853,6 +853,19 @@ ATEN_CUDA_API void launch_layer_norm(const float* x, const float* w, const float
 ATEN_CUDA_API void launch_layer_norm_backward(const float* g, const float* x, const float* w, const float* mean, const float* rstd,
                                               float* gx, float* g_hat, int64_t lines, int64_t len, cudaStream_t stream = nullptr);
 
+// Reduction of the middle dimension of an (outer, len, inner) array. `values` and `indices` hold outer * inner
+// elements and may be null. Ties give the smallest index; a NaN wins over any number. SquaredDeviation: the sum
+// of (x - centers[line])^2. `scratch`: reduce_scratch_bytes() bytes of device memory.
+enum class ReduceOp { Sum, SquaredDeviation, Max, Min };
+ATEN_CUDA_API size_t reduce_scratch_bytes(int64_t outer, int64_t len, int64_t inner);
+ATEN_CUDA_API void launch_reduce(ReduceOp op, const float* in, const float* centers, float* values, int64_t* indices,
+                                 int64_t outer, int64_t len, int64_t inner, void* scratch, cudaStream_t stream = nullptr);
+
+// Gradient of an activation: out[i] = g[i] * f'(x[i]).
+enum class ActivationGrad { Relu, LeakyRelu, Elu, Selu, Mish, Hardtanh, Hardsigmoid, Hardswish, GeluTanh, Gelu, Softplus };
+ATEN_CUDA_API void launch_activation_grad(ActivationGrad op, const float* x, const float* g, float* out, int64_t n,
+                                          float p0, float p1, cudaStream_t stream = nullptr);
+
 ATEN_CUDA_API void launch_dropout_mask(float* out, int64_t n, double p, uint64_t seed, cudaStream_t stream = nullptr);
 
 } // namespace cuda

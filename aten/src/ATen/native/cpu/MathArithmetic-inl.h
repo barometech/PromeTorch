@@ -312,7 +312,7 @@ PT_OPS_API Tensor pow(const Tensor& self, const Tensor& exponent) {
 //   * the Float fast path did not check other's dtype (a Double buffer was read as float);
 //   * the generic path read `other` through self's scalar_t (narrower other -> OOB read).
 // The same-shape same-dtype fast paths are unchanged.
-PT_OPS_API Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha) {
+PT_OPS_API Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha) { self.bump_version();
 #ifdef PT_CUDA_INDEXING
     if (cuda_ops::try_binary_(self, other, cuda::BinaryOp::Add, alpha.toDouble())) return self;
 #endif
@@ -343,11 +343,11 @@ PT_OPS_API Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha) {
     return self;
 }
 
-PT_OPS_API Tensor& sub_(Tensor& self, const Tensor& other, Scalar alpha) {
+PT_OPS_API Tensor& sub_(Tensor& self, const Tensor& other, Scalar alpha) { self.bump_version();
     return add_(self, other, Scalar(-alpha.toDouble()));
 }
 
-PT_OPS_API Tensor& mul_(Tensor& self, const Tensor& other) {
+PT_OPS_API Tensor& mul_(Tensor& self, const Tensor& other) { self.bump_version();
 #ifdef PT_CUDA_INDEXING
     if (cuda_ops::try_binary_(self, other, cuda::BinaryOp::Mul, 1.0)) return self;
 #endif
@@ -373,7 +373,7 @@ PT_OPS_API Tensor& mul_(Tensor& self, const Tensor& other) {
     return self;
 }
 
-PT_OPS_API Tensor& div_(Tensor& self, const Tensor& other) {
+PT_OPS_API Tensor& div_(Tensor& self, const Tensor& other) { self.bump_version();
 #ifdef PT_CUDA_INDEXING
     if (cuda_ops::try_binary_(self, other, cuda::BinaryOp::Div, 1.0)) return self;
 #endif
@@ -396,7 +396,7 @@ PT_OPS_API Tensor& div_(Tensor& self, const Tensor& other) {
     return self;
 }
 
-PT_OPS_API Tensor& add_(Tensor& self, Scalar other, Scalar alpha) {
+PT_OPS_API Tensor& add_(Tensor& self, Scalar other, Scalar alpha) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(add_, self, other, alpha);
     // A02: in-place keeps self's dtype; Long += 2.5 used to add a silently truncated 2.
     PT_CHECK_MSG(detail::scalar_op_dtype(self, other) == self.dtype() &&
@@ -415,14 +415,14 @@ PT_OPS_API Tensor& add_(Tensor& self, Scalar other, Scalar alpha) {
     return self;
 }
 
-PT_OPS_API Tensor& sub_(Tensor& self, Scalar other, Scalar alpha) {
+PT_OPS_API Tensor& sub_(Tensor& self, Scalar other, Scalar alpha) { self.bump_version();
     // A02: negate within the scalar's category (see sub()).
     Scalar neg = other.isFloatingPoint() ? Scalar(-other.toDouble())
                                          : Scalar(static_cast<int64_t>(-other.toLong()));
     return add_(self, neg, alpha);
 }
 
-PT_OPS_API Tensor& mul_(Tensor& self, Scalar other) {
+PT_OPS_API Tensor& mul_(Tensor& self, Scalar other) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(mul_, self, other);
     // A02: in-place keeps self's dtype; Long *= 0.5 used to multiply by a truncated 0.
     PT_CHECK_MSG(detail::scalar_op_dtype(self, other) == self.dtype(),
@@ -438,7 +438,7 @@ PT_OPS_API Tensor& mul_(Tensor& self, Scalar other) {
     return self;
 }
 
-PT_OPS_API Tensor& div_(Tensor& self, Scalar other) {
+PT_OPS_API Tensor& div_(Tensor& self, Scalar other) { self.bump_version();
     // A02: true division of an integral tensor yields Float, which cannot be stored in place
     // (previously Long /= 2 multiplied by a truncated 0 and zeroed the tensor).
     PT_CHECK_MSG(!c10::isIntegralType(self.dtype(), true),
@@ -468,7 +468,7 @@ PT_OPS_API void prepare_pointwise_operands(const char* op, const Tensor& self,
 } // namespace detail
 
 // addcmul_: self += value * tensor1 * tensor2
-PT_OPS_API Tensor& addcmul_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) {
+PT_OPS_API Tensor& addcmul_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(addcmul_, self, tensor1_in, tensor2_in, value);
     PT_CHECK_MSG(self.sizes() == tensor1_in.sizes() && self.sizes() == tensor2_in.sizes(),
                  "addcmul_ requires all tensors to have the same shape");
@@ -520,7 +520,7 @@ PT_OPS_API Tensor addcmul(const Tensor& self, const Tensor& tensor1, const Tenso
 }
 
 // addcdiv_: self += value * tensor1 / tensor2 (inplace)
-PT_OPS_API Tensor& addcdiv_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) {
+PT_OPS_API Tensor& addcdiv_(Tensor& self, const Tensor& tensor1_in, const Tensor& tensor2_in, Scalar value) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(addcdiv_, self, tensor1_in, tensor2_in, value);
     PT_CHECK_MSG(self.sizes() == tensor1_in.sizes() && self.sizes() == tensor2_in.sizes(),
                  "addcdiv_ requires all tensors to have the same shape");

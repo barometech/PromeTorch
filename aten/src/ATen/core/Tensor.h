@@ -446,6 +446,11 @@ public:
     Tensor div(Scalar other) const;
 
     // In-place versions
+    // Every in-place operation calls it (see torch::autograd::SavedTensor).
+    void bump_version() const {
+        if (defined() && storage().unsafeGetStorageImpl()) storage().unsafeGetStorageImpl()->bump_version();
+    }
+
     Tensor& add_(const Tensor& other, Scalar alpha = 1);
     Tensor& sub_(const Tensor& other, Scalar alpha = 1);
     Tensor& mul_(const Tensor& other);

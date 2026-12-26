@@ -147,6 +147,9 @@ PT_OPS_API Tensor max(const Tensor& self) {
 
 // Max along dimension (returns values and indices)
 PT_OPS_API std::tuple<Tensor, Tensor> max(const Tensor& self, int64_t dim, bool keepdim) {
+#ifdef PT_CUDA_INDEXING
+    if (Tensor v, i; cuda_ops::reduce(at::cuda::ReduceOp::Max, self, &dim, keepdim, &v, &i)) return {v, i};
+#endif
     PT_HOST_FALLBACK(max, self, dim, keepdim);
     if (self.dtype() == c10::ScalarType::Bool) {
         auto [values, indices] = max(self.to(c10::ScalarType::Byte), dim, keepdim);
@@ -207,6 +210,9 @@ PT_OPS_API Tensor min(const Tensor& self) {
 
 // Min along dimension
 PT_OPS_API std::tuple<Tensor, Tensor> min(const Tensor& self, int64_t dim, bool keepdim) {
+#ifdef PT_CUDA_INDEXING
+    if (Tensor v, i; cuda_ops::reduce(at::cuda::ReduceOp::Min, self, &dim, keepdim, &v, &i)) return {v, i};
+#endif
     PT_HOST_FALLBACK(min, self, dim, keepdim);
     if (self.dtype() == c10::ScalarType::Bool) {
         auto [values, indices] = min(self.to(c10::ScalarType::Byte), dim, keepdim);
@@ -278,6 +284,7 @@ PT_OPS_API Tensor argmin(const Tensor& self) {
 
 // Argmax along dimension
 PT_OPS_API Tensor argmax(const Tensor& self, int64_t dim, bool keepdim) {
+    PT_TRY_CUDA(try_arg, self, dim, keepdim, true);
     PT_HOST_FALLBACK(argmax, self, dim, keepdim);
     int64_t ndim = self.dim();
     PT_CHECK(dim >= -ndim && dim < ndim);
@@ -313,6 +320,7 @@ PT_OPS_API Tensor argmax(const Tensor& self, int64_t dim, bool keepdim) {
 
 // Argmin along dimension
 PT_OPS_API Tensor argmin(const Tensor& self, int64_t dim, bool keepdim) {
+    PT_TRY_CUDA(try_arg, self, dim, keepdim, false);
     PT_HOST_FALLBACK(argmin, self, dim, keepdim);
     int64_t ndim = self.dim();
     PT_CHECK(dim >= -ndim && dim < ndim);
@@ -345,6 +353,7 @@ PT_OPS_API Tensor argmin(const Tensor& self, int64_t dim, bool keepdim) {
 
 // Variance
 PT_OPS_API Tensor var(const Tensor& self_in, bool unbiased) {
+    PT_TRY_CUDA(try_var, self_in, nullptr, unbiased, false);
     PT_HOST_FALLBACK(var, self_in, unbiased);
     // A02: the generic path read self linearly (wrong for views, past the storage for
     // expanded tensors); reduce over a contiguous copy.
@@ -545,6 +554,7 @@ PT_OPS_API Tensor norm(const Tensor& self, Scalar p, int64_t dim, bool keepdim) 
 
 // Var along dimension
 PT_OPS_API Tensor var(const Tensor& self, int64_t dim, bool unbiased, bool keepdim) {
+    PT_TRY_CUDA(try_var, self, &dim, unbiased, keepdim);
     PT_HOST_FALLBACK(var, self, dim, unbiased, keepdim);
     // Compute mean along dim, then (x-mean)^2 sum / (N-1 or N)
     Tensor m = mean(self, dim, /*keepdim=*/true);

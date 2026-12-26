@@ -255,6 +255,71 @@ inline bool try_cumsum(const Tensor& self, int64_t dim, Tensor& out) {
     return true;
 }
 
+// values and / or indices over `dim`; dim == nullptr: over all elements.
+inline bool reduce(at::cuda::ReduceOp op, const Tensor& self, const int64_t* dim_, bool keepdim, Tensor* values, Tensor* indices) {
+    using namespace indexing;
+    int64_t dim = dim_ ? *dim_ : 0;
+    if (!usable(self) || self.dim() == 0 || !wrap_dim(self, dim)) return false;
+    const c10::cuda::CUDAGuard guard(device_index(self));
+    const Tensor in = self.contiguous();
+    const Lines l = dim_ ? lines_of(in, dim) : Lines{1, in.numel(), 1};
+    std::vector<int64_t> shape;
+    for (int64_t d = 0; dim_ && d < self.dim(); ++d) {
+        if (d != dim) shape.push_back(self.size(d));
+        else if (keepdim) shape.push_back(1);
+    }
+    if (values) *values = empty_cuda(shape, self.dtype(), device_index(self));
+    if (indices) *indices = empty_cuda(shape, c10::ScalarType::Long, device_index(self));
+    auto scratch_for = [&] {
+        const size_t bytes = at::cuda::reduce_scratch_bytes(l.outer, l.len, l.inner);
+        return bytes ? empty_cuda({static_cast<int64_t>((bytes + 7) / 8)}, c10::ScalarType::Long, device_index(self)) : Tensor();
+    };
+    const Tensor scratch = scratch_for();
+    void* sp = scratch.defined() ? scratch.data_ptr() : nullptr;
+    Tensor centers;
+    if (op == at::cuda::ReduceOp::SquaredDeviation) {
+        centers = empty_cuda({l.outer * l.inner}, self.dtype(), device_index(self));
+        at::cuda::launch_reduce(at::cuda::ReduceOp::Sum, in.data_ptr<float>(), nullptr, centers.mutable_data_ptr<float>(), nullptr,
+                                l.outer, l.len, l.inner, sp, nullptr);
+        at::cuda::launch_mul_scalar(centers.data_ptr<float>(), 1.0f / static_cast<float>(l.len), centers.mutable_data_ptr<float>(),
+                                    centers.numel(), nullptr);
+    }
+    at::cuda::launch_reduce(op, in.data_ptr<float>(), centers.defined() ? centers.data_ptr<float>() : nullptr,
+                            values ? values->mutable_data_ptr<float>() : nullptr, indices ? indices->mutable_data_ptr<int64_t>() : nullptr,
+                            l.outer, l.len, l.inner, sp, nullptr);
+    return true;
+}
+
+inline bool try_arg(const Tensor& self, int64_t dim, bool keepdim, bool largest, Tensor& out) {
+    return reduce(largest ? at::cuda::ReduceOp::Max : at::cuda::ReduceOp::Min, self, &dim, keepdim, nullptr, &out);
+}
+
+inline bool try_var(const Tensor& self, const int64_t* dim, bool unbiased, bool keepdim, Tensor& out) {
+    if (!usable(self) || self.dim() == 0) return false;
+    int64_t d = dim ? *dim : 0;
+    if (!indexing::wrap_dim(self, d)) return false;
+    const int64_t dof = (dim ? self.size(d) : self.numel()) - (unbiased ? 1 : 0);
+    if (dof <= 0 || !reduce(at::cuda::ReduceOp::SquaredDeviation, self, dim, keepdim, &out, nullptr)) return false;
+    out = mul_scalar(out, 1.0f / static_cast<float>(dof));
+    return true;
+}
+
+inline bool try_activation_grad(const Tensor& x_, const Tensor& g_, const char* name, double p0, double p1, Tensor& out) {
+    static const char* const names[] = {"relu", "leaky_relu", "elu", "selu", "mish", "hardtanh", "hardsigmoid", "hardswish",
+                                        "gelu_tanh", "gelu", "softplus"};   // in the order of ActivationGrad
+    if (!usable(x_, g_)) return false;
+    for (int i = 0; i < 11; ++i) {
+        if (std::string(names[i]) + "_backward" != name) continue;
+        const c10::cuda::CUDAGuard guard(indexing::device_index(x_));
+        const Tensor x = x_.contiguous(), g = g_.contiguous();
+        out = empty_cuda(x.sizes(), x.dtype(), indexing::device_index(x));
+        at::cuda::launch_activation_grad(static_cast<at::cuda::ActivationGrad>(i), x.data_ptr<float>(), g.data_ptr<float>(),
+                                         out.mutable_data_ptr<float>(), x.numel(), static_cast<float>(p0), static_cast<float>(p1), nullptr);
+        return true;
+    }
+    return false;
+}
+
 inline bool try_softmax(const Tensor& self, int64_t dim, bool log, Tensor& out) {
     using namespace indexing;
     if (!usable(self) || !wrap_dim(self, dim)) return false;

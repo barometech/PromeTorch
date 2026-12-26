@@ -482,3 +482,36 @@ TEST(CpuTopologyTest, NodeMapFromSyntheticSysfs) {
     // Нет sysfs → пустая карта → узел 0 для всех.
     EXPECT_TRUE(c10::detail::read_cpu_to_node_map("/nonexistent/pt_a16").empty());
 }
+
+#if defined(__linux__)
+#include <sys/wait.h>
+#include <unistd.h>
+
+// A child process has no worker threads of its parent; its pools have to work all the same.
+TEST(ThreadPoolFork, PoolsWorkInTheChildAndInTheParent) {
+    c10::ThreadPool own(4);
+    auto total = [](c10::ThreadPool& pool) {
+        std::atomic<int64_t> sum{0};
+        for (int round = 0; round < 50; ++round) {
+            pool.parallel_for(0, 100000, [&](int64_t b, int64_t e) { sum += e - b; }, 1);
+        }
+        return sum.load();
+    };
+    ASSERT_EQ(total(own), 5000000);
+    ASSERT_EQ(total(c10::get_thread_pool()), 5000000);
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        alarm(30);
+        const pid_t grandchild = fork();
+        const bool good = total(own) == 5000000 && total(c10::get_thread_pool()) == 5000000;
+        int status = 0;
+        if (grandchild > 0) waitpid(grandchild, &status, 0);
+        _exit(good && status == 0 ? 0 : 1);
+    }
+    EXPECT_EQ(total(own), 5000000);
+    int status = -1;
+    waitpid(child, &status, 0);
+    EXPECT_EQ(status, 0);
+}
+#endif

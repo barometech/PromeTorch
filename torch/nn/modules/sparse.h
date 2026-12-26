@@ -74,6 +74,28 @@ inline Tensor embedding_lookup(const Tensor& input, const Tensor& weight, int64_
     const int64_t V = weight.size(0), D = weight.size(1);
     const c10::Device host(c10::DeviceType::CPU);
 
+#ifdef PT_CUDA_INDEXING
+    if (weight.is_cuda() && max_norm <= 0 && input.numel() > 0) {
+        const Tensor index = at::to_cuda_like(input, weight).to(c10::ScalarType::Long).reshape({-1});
+        if (!at::cuda_ops::values_in_range(index, 0, V)) {
+            throw std::out_of_range("index out of range: num_embeddings is " + std::to_string(V));
+        }
+        if (Tensor out; at::cuda_ops::try_index_select(weight, 0, index, out)) {
+            std::vector<int64_t> shape = input.sizes().vec();
+            shape.push_back(D);
+            out = out.reshape(shape);
+            if (torch::autograd::compute_requires_grad(weight)) {
+                auto fn = std::make_shared<torch::autograd::EmbeddingBackward>(
+                    index.to(c10::ScalarType::Float), V, D, padding_idx, padding_idx >= 0, weight.device());
+                fn->add_input_metadata(weight);
+                torch::autograd::set_grad_fn(out, fn);
+                out.set_requires_grad(true);
+            }
+            return out;
+        }
+    }
+#endif
+
     // Indices: int64 (PyTorch convention), int32, or the framework's legacy float32
     // encoding (index_tensor_cpu); checked before anything is written.
     Tensor idx_t = index_tensor_cpu(input);

@@ -126,6 +126,7 @@ public:
         : AdamKiller(std::move(params), AdamKillerOptions(lr)) {}
 
     void step() override {
+        mark_parameters_modified();
         for (auto& group : param_groups_) {
             double base_lr = group.resolve_lr(options_.lr);
             double wd = group.resolve_weight_decay(options_.weight_decay);

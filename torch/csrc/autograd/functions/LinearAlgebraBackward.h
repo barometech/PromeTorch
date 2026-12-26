@@ -17,16 +17,13 @@ using at::Tensor;
 // ============================================================================
 
 struct MmBackward : public Node {
-    Tensor self_;   // A
-    Tensor other_;  // B
+    SavedTensor self_;   // A
+    SavedTensor other_;  // B
 
     MmBackward(const Tensor& self, const Tensor& other)
         : self_(self), other_(other) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // grad_C [M, N]
@@ -55,16 +52,13 @@ struct MmBackward : public Node {
 // ============================================================================
 
 struct MvBackward : public Node {
-    Tensor self_;  // A
-    Tensor vec_;   // x
+    SavedTensor self_;  // A
+    SavedTensor vec_;   // x
 
     MvBackward(const Tensor& self, const Tensor& vec)
         : self_(self), vec_(vec) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        vec_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, vec_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // grad_y [M]
@@ -96,16 +90,13 @@ struct MvBackward : public Node {
 // ============================================================================
 
 struct BmmBackward : public Node {
-    Tensor self_;   // A
-    Tensor other_;  // B
+    SavedTensor self_;   // A
+    SavedTensor other_;  // B
 
     BmmBackward(const Tensor& self, const Tensor& other)
         : self_(self), other_(other) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // grad_C [B, M, N]
@@ -141,16 +132,13 @@ struct BmmBackward : public Node {
 // ============================================================================
 
 struct DotBackward : public Node {
-    Tensor self_;
-    Tensor other_;
+    SavedTensor self_;
+    SavedTensor other_;
 
     DotBackward(const Tensor& self, const Tensor& other)
         : self_(self), other_(other) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // scalar
@@ -180,18 +168,15 @@ struct DotBackward : public Node {
 // ============================================================================
 
 struct MatmulBackward : public Node {
-    Tensor self_;
-    Tensor other_;
+    SavedTensor self_;
+    SavedTensor other_;
     int64_t self_dim_;
     int64_t other_dim_;
 
     MatmulBackward(const Tensor& self, const Tensor& other)
         : self_(self), other_(other), self_dim_(self.dim()), other_dim_(other.dim()) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -354,16 +339,13 @@ private:
 // ============================================================================
 
 struct OuterBackward : public Node {
-    Tensor self_;
-    Tensor other_;
+    SavedTensor self_;
+    SavedTensor other_;
 
     OuterBackward(const Tensor& self, const Tensor& other)
         : self_(self), other_(other) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // [M, N]
@@ -391,9 +373,9 @@ struct OuterBackward : public Node {
 // ============================================================================
 
 struct AddmmBackward : public Node {
-    Tensor self_;   // input
-    Tensor mat1_;   // A
-    Tensor mat2_;   // B
+    SavedTensor self_;   // input
+    SavedTensor mat1_;   // A
+    SavedTensor mat2_;   // B
     at::Scalar beta_;
     at::Scalar alpha_;
 
@@ -401,11 +383,7 @@ struct AddmmBackward : public Node {
                   at::Scalar beta, at::Scalar alpha)
         : self_(self), mat1_(mat1), mat2_(mat2), beta_(beta), alpha_(alpha) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        mat1_ = Tensor();
-        mat2_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, mat1_, mat2_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // grad_C
@@ -471,19 +449,17 @@ struct TransposeBackward : public Node {
 
 struct EinsumBackward : public Node {
     std::string equation_;
-    std::vector<Tensor> saved_tensors_;
+    std::vector<SavedTensor> saved_tensors_;
     std::vector<std::vector<int64_t>> input_shapes_;
 
     EinsumBackward(const std::string& equation, const std::vector<Tensor>& tensors)
-        : equation_(equation), saved_tensors_(tensors) {
+        : equation_(equation), saved_tensors_(tensors.begin(), tensors.end()) {
         for (const auto& t : tensors) {
             input_shapes_.push_back(t.sizes().vec());
         }
     }
 
-    void release_saved_tensors() override {
-        saved_tensors_.clear();
-    }
+    PT_SAVED_TENSORS(saved_tensors_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -552,11 +528,11 @@ struct EinsumBackward : public Node {
 // ============================================================================
 
 struct InverseBackward : public Node {
-    Tensor result_;  // A^{-1}
+    SavedTensor result_;  // A^{-1}
 
     explicit InverseBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -578,16 +554,13 @@ struct InverseBackward : public Node {
 // ============================================================================
 
 struct DetBackward : public Node {
-    Tensor self_;
-    Tensor det_val_;
+    SavedTensor self_;
+    SavedTensor det_val_;
 
     DetBackward(const Tensor& self, const Tensor& det_val)
         : self_(self), det_val_(det_val) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        det_val_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, det_val_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -612,11 +585,11 @@ struct DetBackward : public Node {
 // ============================================================================
 
 struct CholeskyBackward : public Node {
-    Tensor L_;
+    SavedTensor L_;
 
     explicit CholeskyBackward(const Tensor& L) : L_(L) {}
 
-    void release_saved_tensors() override { L_ = Tensor(); }
+    PT_SAVED_TENSORS(L_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];

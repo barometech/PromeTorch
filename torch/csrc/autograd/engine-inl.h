@@ -377,6 +377,9 @@ PT_OPS_API void Engine::execute_node(
                                fn->anomaly_stack_, "input");
     }
 
+    PT_CHECK_MSG(!fn->saved_tensors_modified(), "one of the tensors needed for gradient computation has been modified by an "
+                 "inplace operation after the forward pass (", fn->name(), "). Clone it before modifying, or run backward() first.");
+
     // create_graph=true: leave autograd enabled inside apply() so that gradient
     // tensors produced by backward also carry grad_fn and can be differentiated
     // again (double backward).  create_graph=false (default): run under

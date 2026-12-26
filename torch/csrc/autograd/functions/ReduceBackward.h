@@ -163,16 +163,13 @@ struct MeanDimBackward : public Node {
 
 // Max all elements: gradient flows only to the maximum element
 struct MaxBackward : public Node {
-    Tensor self_;
-    Tensor result_;
+    SavedTensor self_;
+    SavedTensor result_;
 
     MaxBackward(const Tensor& self, const Tensor& result)
         : self_(self), result_(result) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -200,18 +197,15 @@ struct MaxBackward : public Node {
 
 // Max along dimension
 struct MaxDimBackward : public Node {
-    Tensor self_;
-    Tensor indices_;
+    SavedTensor self_;
+    SavedTensor indices_;
     int64_t dim_;
     bool keepdim_;
 
     MaxDimBackward(const Tensor& self, const Tensor& indices, int64_t dim, bool keepdim)
         : self_(self), indices_(indices), dim_(dim), keepdim_(keepdim) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        indices_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, indices_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -239,16 +233,13 @@ struct MaxDimBackward : public Node {
 
 // Min all elements
 struct MinBackward : public Node {
-    Tensor self_;
-    Tensor result_;
+    SavedTensor self_;
+    SavedTensor result_;
 
     MinBackward(const Tensor& self, const Tensor& result)
         : self_(self), result_(result) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -273,18 +264,15 @@ struct MinBackward : public Node {
 
 // Min along dimension
 struct MinDimBackward : public Node {
-    Tensor self_;
-    Tensor indices_;
+    SavedTensor self_;
+    SavedTensor indices_;
     int64_t dim_;
     bool keepdim_;
 
     MinDimBackward(const Tensor& self, const Tensor& indices, int64_t dim, bool keepdim)
         : self_(self), indices_(indices), dim_(dim), keepdim_(keepdim) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        indices_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, indices_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -314,16 +302,13 @@ struct MinDimBackward : public Node {
 
 // Prod all elements: d/dx_i[prod(x)] = prod(x) / x_i
 struct ProdBackward : public Node {
-    Tensor self_;
-    Tensor result_;
+    SavedTensor self_;
+    SavedTensor result_;
 
     ProdBackward(const Tensor& self, const Tensor& result)
         : self_(self), result_(result) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -353,15 +338,13 @@ struct ProdBackward : public Node {
 
 // Var: d/dx[var(x)] = 2 * (x - mean(x)) / (n - 1) for unbiased
 struct VarBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     bool unbiased_;
 
     VarBackward(const Tensor& self, bool unbiased)
         : self_(self), unbiased_(unbiased) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -386,17 +369,14 @@ struct VarBackward : public Node {
 
 // Std: d/dx[std(x)] = d/dx[sqrt(var(x))] = d_var / (2 * std)
 struct StdBackward : public Node {
-    Tensor self_;
-    Tensor result_;
+    SavedTensor self_;
+    SavedTensor result_;
     bool unbiased_;
 
     StdBackward(const Tensor& self, const Tensor& result, bool unbiased)
         : self_(self), result_(result), unbiased_(unbiased) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -428,17 +408,14 @@ struct StdBackward : public Node {
 
 // L2 Norm: d/dx[||x||_2] = x / ||x||_2
 struct NormBackward : public Node {
-    Tensor self_;
-    Tensor result_;
+    SavedTensor self_;
+    SavedTensor result_;
     double p_;
 
     NormBackward(const Tensor& self, const Tensor& result, double p)
         : self_(self), result_(result), p_(p) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -484,8 +461,8 @@ struct NormBackward : public Node {
 // Shapes handled in raw pointer domain to match ReduceOps norm(p, dim).
 // ============================================================================
 struct NormDimBackward : public Node {
-    Tensor self_;      // saved input
-    Tensor result_;    // saved norm output
+    SavedTensor self_;      // saved input
+    SavedTensor result_;    // saved norm output
     double p_;
     int64_t dim_;
     bool keepdim_;
@@ -496,10 +473,7 @@ struct NormDimBackward : public Node {
         : self_(self), result_(result), p_(p), dim_(dim), keepdim_(keepdim),
           input_sizes_(self.sizes().vec()) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -661,16 +635,13 @@ struct CumsumBackward : public Node {
 // ============================================================================
 struct CumprodBackward : public Node {
     int64_t dim_;
-    Tensor self_;     // saved input
-    Tensor result_;   // saved cumprod output
+    SavedTensor self_;     // saved input
+    SavedTensor result_;   // saved cumprod output
 
     CumprodBackward(int64_t dim, const Tensor& self, const Tensor& result)
         : dim_(dim), self_(self), result_(result) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -721,14 +692,14 @@ struct CumprodBackward : public Node {
 // Sort Backward: scatter gradient back using indices
 // ============================================================================
 struct SortBackward : public Node {
-    Tensor indices_;
+    SavedTensor indices_;
     int64_t dim_;
     std::vector<int64_t> input_sizes_;
 
     SortBackward(const Tensor& indices, int64_t dim, c10::IntArrayRef input_sizes)
         : indices_(indices), dim_(dim), input_sizes_(input_sizes.vec()) {}
 
-    void release_saved_tensors() override { indices_ = Tensor(); }
+    PT_SAVED_TENSORS(indices_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -777,14 +748,14 @@ struct SortBackward : public Node {
 // Topk Backward: scatter gradient back using indices
 // ============================================================================
 struct TopkBackward : public Node {
-    Tensor indices_;
+    SavedTensor indices_;
     int64_t dim_;
     std::vector<int64_t> input_sizes_;
 
     TopkBackward(const Tensor& indices, int64_t dim, c10::IntArrayRef input_sizes)
         : indices_(indices), dim_(dim), input_sizes_(input_sizes.vec()) {}
 
-    void release_saved_tensors() override { indices_ = Tensor(); }
+    PT_SAVED_TENSORS(indices_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -835,8 +806,8 @@ struct TopkBackward : public Node {
 // ============================================================================
 
 struct LogSumExpBackward : public Node {
-    Tensor self_;
-    Tensor result_;
+    SavedTensor self_;
+    SavedTensor result_;
     int64_t dim_;
     bool keepdim_;
 
@@ -846,10 +817,7 @@ struct LogSumExpBackward : public Node {
         if (dim_ < 0) dim_ += self_.dim();
     }
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];

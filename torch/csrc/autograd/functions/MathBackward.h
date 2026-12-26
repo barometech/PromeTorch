@@ -56,7 +56,12 @@ inline Tensor pointwise_forward(const Tensor& self, const char* name, F f) {
 
 // out[i] = f(x[i], g[i]); the gradient is converted to the input's dtype.
 template <typename F>
-inline Tensor pointwise_backward(const Tensor& self, const Tensor& grad, const char* name, F f) {
+inline Tensor pointwise_backward(const Tensor& self, const Tensor& grad, const char* name, F f, double p0 = 0, double p1 = 0) {
+#ifdef PT_CUDA_INDEXING
+    if (Tensor out; at::cuda_ops::try_activation_grad(self, grad, name, p0, p1, out)) return out;
+#else
+    (void)p0; (void)p1;
+#endif
     Tensor x = self;
     Tensor g = grad;
 #ifdef PT_USE_CUDA
@@ -93,11 +98,11 @@ struct NegBackward : public Node {
 
 // Abs: d/dx[|x|] = sign(x)
 struct AbsBackward : public Node {
-    Tensor self_;  // Save input for backward
+    SavedTensor self_;  // Save input for backward
 
     explicit AbsBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -111,11 +116,11 @@ struct AbsBackward : public Node {
 
 // Sqrt: d/dx[sqrt(x)] = 1 / (2 * sqrt(x))
 struct SqrtBackward : public Node {
-    Tensor result_;  // Save sqrt(x) for backward
+    SavedTensor result_;  // Save sqrt(x) for backward
 
     explicit SqrtBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -130,11 +135,11 @@ struct SqrtBackward : public Node {
 
 // Rsqrt: d/dx[1/sqrt(x)] = -1 / (2 * x^(3/2)) = -0.5 * rsqrt(x)^3
 struct RsqrtBackward : public Node {
-    Tensor result_;  // Save rsqrt(x) for backward
+    SavedTensor result_;  // Save rsqrt(x) for backward
 
     explicit RsqrtBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -151,11 +156,11 @@ struct RsqrtBackward : public Node {
 
 // Square: d/dx[x^2] = 2x
 struct SquareBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit SquareBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -169,11 +174,11 @@ struct SquareBackward : public Node {
 
 // Exp: d/dx[exp(x)] = exp(x)
 struct ExpBackward : public Node {
-    Tensor result_;  // Save exp(x) for backward
+    SavedTensor result_;  // Save exp(x) for backward
 
     explicit ExpBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -187,11 +192,11 @@ struct ExpBackward : public Node {
 
 // Log: d/dx[log(x)] = 1/x
 struct LogBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit LogBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -205,12 +210,12 @@ struct LogBackward : public Node {
 
 // Log2: d/dx[log2(x)] = 1/(x * ln(2))
 struct Log2Backward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     static constexpr double LN2 = 0.6931471805599453;
 
     explicit Log2Backward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -224,12 +229,12 @@ struct Log2Backward : public Node {
 
 // Log10: d/dx[log10(x)] = 1/(x * ln(10))
 struct Log10Backward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     static constexpr double LN10 = 2.302585092994046;
 
     explicit Log10Backward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -243,11 +248,11 @@ struct Log10Backward : public Node {
 
 // Sin: d/dx[sin(x)] = cos(x)
 struct SinBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit SinBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -261,11 +266,11 @@ struct SinBackward : public Node {
 
 // Cos: d/dx[cos(x)] = -sin(x)
 struct CosBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit CosBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -279,11 +284,11 @@ struct CosBackward : public Node {
 
 // Tan: d/dx[tan(x)] = sec^2(x) = 1 + tan^2(x)
 struct TanBackward : public Node {
-    Tensor result_;  // tan(x)
+    SavedTensor result_;  // tan(x)
 
     explicit TanBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -299,11 +304,11 @@ struct TanBackward : public Node {
 
 // Tanh: d/dx[tanh(x)] = 1 - tanh^2(x)
 struct TanhBackward : public Node {
-    Tensor result_;  // tanh(x)
+    SavedTensor result_;  // tanh(x)
 
     explicit TanhBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -320,11 +325,11 @@ struct TanhBackward : public Node {
 
 // Sigmoid: d/dx[sigmoid(x)] = sigmoid(x) * (1 - sigmoid(x))
 struct SigmoidBackward : public Node {
-    Tensor result_;  // sigmoid(x)
+    SavedTensor result_;  // sigmoid(x)
 
     explicit SigmoidBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -342,11 +347,11 @@ struct SigmoidBackward : public Node {
 
 // ReLU: d/dx[relu(x)] = x > 0 ? 1 : 0
 struct ReluBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit ReluBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -373,11 +378,11 @@ struct ReluBackward : public Node {
 
 // Reciprocal: d/dx[1/x] = -1/x^2
 struct ReciprocalBackward : public Node {
-    Tensor result_;  // 1/x
+    SavedTensor result_;  // 1/x
 
     explicit ReciprocalBackward(const Tensor& result) : result_(result) {}
 
-    void release_saved_tensors() override { result_ = Tensor(); }
+    PT_SAVED_TENSORS(result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -396,13 +401,13 @@ struct ReciprocalBackward : public Node {
 
 // LeakyReLU: d/dx[leaky_relu(x)] = x > 0 ? 1 : negative_slope
 struct LeakyReluBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     double negative_slope_;
 
     LeakyReluBackward(const Tensor& self, double negative_slope)
         : self_(self), negative_slope_(negative_slope) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -412,20 +417,20 @@ struct LeakyReluBackward : public Node {
         return {detail::pointwise_backward(self_, grad, "leaky_relu_backward", [slope](auto x, auto g) {
             using T = decltype(x);
             return g * (x > T(0) ? T(1) : static_cast<T>(slope));
-        })};
+        }, slope)};
     }
     std::string name() const override { return "LeakyReluBackward"; }
 };
 
 // ELU: d/dx[elu(x)] = x > 0 ? 1 : alpha * exp(x)
 struct ELUBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     double alpha_;
 
     ELUBackward(const Tensor& self, double alpha)
         : self_(self), alpha_(alpha) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -435,20 +440,20 @@ struct ELUBackward : public Node {
         return {detail::pointwise_backward(self_, grad, "elu_backward", [alpha](auto x, auto g) {
             using T = decltype(x);
             return x > T(0) ? g : g * static_cast<T>(alpha) * std::exp(x);
-        })};
+        }, alpha)};
     }
     std::string name() const override { return "ELUBackward"; }
 };
 
 // SELU: d/dx[selu(x)] = scale * (x > 0 ? 1 : alpha * exp(x))
 struct SELUBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     static constexpr float SELU_ALPHA = 1.6732632423543772848170429916717f;
     static constexpr float SELU_SCALE = 1.0507009873554804934193349852946f;
 
     explicit SELUBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -467,11 +472,11 @@ struct SELUBackward : public Node {
 // Mish: d/dx[mish(x)] = tanh(softplus(x)) + x * sigmoid(x) * (1 - tanh^2(softplus(x)))
 // where softplus(x) = ln(1 + exp(x))
 struct MishBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit MishBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -492,14 +497,14 @@ struct MishBackward : public Node {
 
 // Hardtanh: d/dx[hardtanh(x)] = (min_val < x < max_val) ? 1 : 0
 struct HardtanhBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     double min_val_;
     double max_val_;
 
     HardtanhBackward(const Tensor& self, double min_val, double max_val)
         : self_(self), min_val_(min_val), max_val_(max_val) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -509,18 +514,18 @@ struct HardtanhBackward : public Node {
         return {detail::pointwise_backward(self_, grad, "hardtanh_backward", [lo, hi](auto x, auto g) {
             using T = decltype(x);
             return (x >= static_cast<T>(lo) && x <= static_cast<T>(hi)) ? g : T(0);
-        })};
+        }, lo, hi)};
     }
     std::string name() const override { return "HardtanhBackward"; }
 };
 
 // Hardsigmoid: d/dx[hardsigmoid(x)] = (-3 < x < 3) ? 1/6 : 0
 struct HardsigmoidBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit HardsigmoidBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -536,11 +541,11 @@ struct HardsigmoidBackward : public Node {
 
 // Hardswish: d/dx[hardswish(x)] = 0 if x <= -3, 1 if x >= 3, (2x+3)/6 otherwise
 struct HardswishBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
 
     explicit HardswishBackward(const Tensor& self) : self_(self) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -563,15 +568,13 @@ struct HardswishBackward : public Node {
 // d/dx GELU(x) = 0.5 * (1 + erf(x/sqrt(2))) + x * exp(-x^2/2) / sqrt(2*pi)
 
 struct GeluBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     bool approximate_;  // true = tanh approximation, false = exact erf
 
     GeluBackward(const Tensor& self, bool approximate)
         : self_(self), approximate_(approximate) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -607,16 +610,14 @@ struct GeluBackward : public Node {
 // d/dx = sigmoid(beta * x) = 1 / (1 + exp(-beta*x))
 
 struct SoftplusBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     double beta_;
     double threshold_;
 
     SoftplusBackward(const Tensor& self, double beta, double threshold)
         : self_(self), beta_(beta), threshold_(threshold) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -629,7 +630,7 @@ struct SoftplusBackward : public Node {
             const T beta = static_cast<T>(beta_d);
             if (x * beta > static_cast<T>(threshold_d)) return g;  // linear region: gradient = 1
             return g * at::native::vmath::sigmoid(beta * x);
-        })};
+        }, beta_d, threshold_d)};
     }
     std::string name() const override { return "SoftplusBackward"; }
 };
@@ -744,16 +745,13 @@ private:
 
 // Mul: d/da[a * b] = b, d/db[a * b] = a
 struct MulBackward : public Node {
-    Tensor self_;
-    Tensor other_;
+    SavedTensor self_;
+    SavedTensor other_;
 
     MulBackward(const Tensor& self, const Tensor& other)
         : self_(self), other_(other) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -798,16 +796,13 @@ private:
 
 // Div: d/da[a / b] = 1/b, d/db[a / b] = -a / b^2
 struct DivBackward : public Node {
-    Tensor self_;
-    Tensor other_;
+    SavedTensor self_;
+    SavedTensor other_;
 
     DivBackward(const Tensor& self, const Tensor& other)
         : self_(self), other_(other) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -852,18 +847,14 @@ private:
 
 // Pow (tensor ^ tensor): d/da[a^b] = b * a^(b-1), d/db[a^b] = a^b * log(a)
 struct PowBackward : public Node {
-    Tensor self_;
-    Tensor exponent_;
-    Tensor result_;
+    SavedTensor self_;
+    SavedTensor exponent_;
+    SavedTensor result_;
 
     PowBackward(const Tensor& self, const Tensor& exponent, const Tensor& result)
         : self_(self), exponent_(exponent), result_(result) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        exponent_ = Tensor();
-        result_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, exponent_, result_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -912,13 +903,13 @@ private:
 
 // Pow (tensor ^ scalar): d/da[a^n] = n * a^(n-1)
 struct PowScalarBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     Scalar exponent_;
 
     PowScalarBackward(const Tensor& self, Scalar exponent)
         : self_(self), exponent_(exponent) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -999,15 +990,13 @@ struct CloneBackward : public Node {
 // For loss backprop: grad_input = grad_output - softmax * sum(grad_output)
 
 struct LogSoftmaxBackward : public Node {
-    Tensor softmax_;  // Cached softmax output
+    SavedTensor softmax_;  // Cached softmax output
     int64_t dim_;
 
     LogSoftmaxBackward(const Tensor& softmax, int64_t dim)
         : softmax_(softmax), dim_(dim) {}
 
-    void release_saved_tensors() override {
-        softmax_ = Tensor();
-    }
+    PT_SAVED_TENSORS(softmax_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -1036,8 +1025,8 @@ struct LogSoftmaxBackward : public Node {
 // dL/dx = (softmax(x) - one_hot(target)) / N
 
 struct CrossEntropyBackward : public Node {
-    Tensor softmax_;      // Cached softmax output (on CPU)
-    Tensor targets_;      // Target class indices (on CPU)
+    SavedTensor softmax_;      // Cached softmax output (on CPU)
+    SavedTensor targets_;      // Target class indices (on CPU)
     int64_t ignore_index_;
     int64_t num_classes_;
     int64_t num_valid_;   // Number of valid (non-ignored) samples
@@ -1054,10 +1043,7 @@ struct CrossEntropyBackward : public Node {
         ignore_index_(ignore_index), num_classes_(num_classes),
         num_valid_(num_valid), output_cuda_(output_cuda) {}
 
-    void release_saved_tensors() override {
-        softmax_ = Tensor();
-        targets_ = Tensor();
-    }
+    PT_SAVED_TENSORS(softmax_, targets_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -1161,11 +1147,11 @@ struct CrossEntropyBackward : public Node {
 // This saves one full pass over the logits tensor during backward.
 
 struct PrecomputedGradBackward : public Node {
-    Tensor grad_;
+    SavedTensor grad_;
 
     explicit PrecomputedGradBackward(const Tensor& grad) : grad_(grad) {}
 
-    void release_saved_tensors() override { grad_ = Tensor(); }
+    PT_SAVED_TENSORS(grad_)
 
     variable_list apply(variable_list&& grads) override {
         auto& upstream = grads[0];
@@ -1204,16 +1190,13 @@ struct PrecomputedGradBackward : public Node {
 //       = y/x + sigmoid(x) * (1 - sigmoid(x)) * x  [when x != 0]
 
 struct SiLUBackward : public Node {
-    Tensor input_;   // Original input
-    Tensor sigmoid_; // Cached sigmoid(input)
+    SavedTensor input_;   // Original input
+    SavedTensor sigmoid_; // Cached sigmoid(input)
 
     SiLUBackward(const Tensor& input, const Tensor& sigmoid)
         : input_(input), sigmoid_(sigmoid) {}
 
-    void release_saved_tensors() override {
-        input_ = Tensor();
-        sigmoid_ = Tensor();
-    }
+    PT_SAVED_TENSORS(input_, sigmoid_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -1280,9 +1263,9 @@ struct SiLUBackward : public Node {
 // Gradient is complex - we need to track input, weight, and rms
 
 struct RMSNormBackward : public Node {
-    Tensor input_;
-    Tensor weight_;
-    Tensor inv_rms_;  // 1/rms for each position
+    SavedTensor input_;
+    SavedTensor weight_;
+    SavedTensor inv_rms_;  // 1/rms for each position
     int64_t dim_;
     double eps_;
 
@@ -1290,11 +1273,7 @@ struct RMSNormBackward : public Node {
                     const Tensor& inv_rms, int64_t dim, double eps)
         : input_(input), weight_(weight), inv_rms_(inv_rms), dim_(dim), eps_(eps) {}
 
-    void release_saved_tensors() override {
-        input_ = Tensor();
-        weight_ = Tensor();
-        inv_rms_ = Tensor();
-    }
+    PT_SAVED_TENSORS(input_, weight_, inv_rms_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];
@@ -1311,7 +1290,7 @@ struct RMSNormBackward : public Node {
             int64_t Dn = szs.back();
             int64_t outer = input_.numel() / Dn;
             Tensor grad_input_cu = at::empty_cuda_like(szs, input_);
-            auto* meta_cu = ensure_autograd_meta_impl(const_cast<Tensor&>(weight_));
+            auto* meta_cu = ensure_autograd_meta_impl(static_cast<Tensor&>(weight_));
             Tensor grad_w_cu;
             if (meta_cu->grad_) {
                 grad_w_cu = Tensor(meta_cu->grad_);
@@ -1357,7 +1336,7 @@ struct RMSNormBackward : public Node {
         float* grad_in_data = grad_input.mutable_data_ptr<float>();
 
         // Get or create gradient for weight via autograd metadata
-        auto* meta = ensure_autograd_meta_impl(const_cast<Tensor&>(weight_));
+        auto* meta = ensure_autograd_meta_impl(static_cast<Tensor&>(weight_));
         Tensor grad_weight;
         if (meta->grad_) {
             grad_weight = Tensor(meta->grad_);
@@ -1416,11 +1395,11 @@ struct RMSNormBackward : public Node {
 // Backward requires reverse scan
 
 struct ParallelScanBackward : public Node {
-    Tensor input_;       // x (or RAW values in fused mode)
-    Tensor gates_;       // gate values (after modulation)
-    Tensor gate_logits_; // Original gate logits
-    Tensor base_decay_;
-    Tensor hidden_;      // h (scan output)
+    SavedTensor input_;       // x (or RAW values in fused mode)
+    SavedTensor gates_;       // gate values (after modulation)
+    SavedTensor gate_logits_; // Original gate logits
+    SavedTensor base_decay_;
+    SavedTensor hidden_;      // h (scan output)
     bool input_requires_grad_;
     bool gate_logits_requires_grad_;
     bool fused_;         // fused v*sigmoid(gl) gating (CUDA only)
@@ -1439,13 +1418,7 @@ struct ParallelScanBackward : public Node {
         input_requires_grad_(input_rg), gate_logits_requires_grad_(gate_logits_rg),
         fused_(fused) {}
 
-    void release_saved_tensors() override {
-        input_ = Tensor();
-        gates_ = Tensor();
-        gate_logits_ = Tensor();
-        base_decay_ = Tensor();
-        hidden_ = Tensor();
-    }
+    PT_SAVED_TENSORS(input_, gates_, gate_logits_, base_decay_, hidden_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];
@@ -1592,8 +1565,8 @@ struct ParallelScanBackward : public Node {
 // RoPE is just rotation, so backward is inverse rotation
 
 struct RotaryEmbeddingBackward : public Node {
-    Tensor cos_cache_;
-    Tensor sin_cache_;
+    SavedTensor cos_cache_;
+    SavedTensor sin_cache_;
     int64_t seq_len_;
     int64_t dim_;
     bool batch_first_;
@@ -1607,10 +1580,7 @@ struct RotaryEmbeddingBackward : public Node {
     ) : cos_cache_(cos_cache), sin_cache_(sin_cache),
         seq_len_(seq_len), dim_(dim), batch_first_(batch_first) {}
 
-    void release_saved_tensors() override {
-        cos_cache_ = Tensor();
-        sin_cache_ = Tensor();
-    }
+    PT_SAVED_TENSORS(cos_cache_, sin_cache_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -1696,8 +1666,8 @@ struct RotaryEmbeddingBackward : public Node {
 // ============================================================================
 
 struct MulTensorBackward : public Node {
-    Tensor self_;
-    Tensor other_;
+    SavedTensor self_;
+    SavedTensor other_;
     bool self_requires_grad_;
     bool other_requires_grad_;
 
@@ -1706,10 +1676,7 @@ struct MulTensorBackward : public Node {
         : self_(self), other_(other),
           self_requires_grad_(self_rg), other_requires_grad_(other_rg) {}
 
-    void release_saved_tensors() override {
-        self_ = Tensor();
-        other_ = Tensor();
-    }
+    PT_SAVED_TENSORS(self_, other_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -1746,7 +1713,7 @@ struct MulTensorBackward : public Node {
 // the weight's gradient rather than returning it through the normal flow.
 
 struct EmbeddingBackward : public Node {
-    Tensor indices_;      // float-encoded lookup indices (exact below 2^24)
+    SavedTensor indices_;      // float-encoded lookup indices (exact below 2^24)
     int64_t num_embeddings_;
     int64_t embedding_dim_;
     int64_t padding_idx_;
@@ -1764,9 +1731,7 @@ struct EmbeddingBackward : public Node {
         embedding_dim_(embedding_dim), padding_idx_(padding_idx),
         has_padding_idx_(has_padding_idx), weight_device_(weight_device) {}
 
-    void release_saved_tensors() override {
-        indices_ = Tensor();
-    }
+    PT_SAVED_TENSORS(indices_)
 
     // Returns the dense gradient of the weight. It used to be written straight into
     // weight.grad behind the engine's back: autograd.grad(), tensor hooks and a
@@ -1829,13 +1794,13 @@ struct EmbeddingBackward : public Node {
 // Clamp Backward: grad * (min <= self <= max) — zero grad where clamped
 // ============================================================================
 struct ClampBackward : public Node {
-    Tensor self_;
+    SavedTensor self_;
     double min_val_, max_val_;
 
     ClampBackward(const Tensor& self, double min_val, double max_val)
         : self_(self), min_val_(min_val), max_val_(max_val) {}
 
-    void release_saved_tensors() override { self_ = Tensor(); }
+    PT_SAVED_TENSORS(self_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];

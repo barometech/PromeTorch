@@ -27,17 +27,14 @@ using at::Tensor;
 // Outputs: grad_input [M, K], grad_weight [N, K], grad_bias [N]
 
 struct FusedLinearBackward : public Node {
-    Tensor input_;   // [M, K]
-    Tensor weight_;  // [N, K]
+    SavedTensor input_;   // [M, K]
+    SavedTensor weight_;  // [N, K]
     bool has_bias_;
 
     FusedLinearBackward(const Tensor& input, const Tensor& weight, bool has_bias)
         : input_(input), weight_(weight), has_bias_(has_bias) {}
 
-    void release_saved_tensors() override {
-        input_ = Tensor();
-        weight_ = Tensor();
-    }
+    PT_SAVED_TENSORS(input_, weight_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // grad_output [M, N]
@@ -110,20 +107,16 @@ struct FusedLinearBackward : public Node {
 // Outputs: grad_input [M, K], grad_weight [N, K], grad_bias [N]
 
 struct FusedLinearReluBackward : public Node {
-    Tensor input_;   // [M, K]
-    Tensor weight_;  // [N, K]
-    Tensor output_;  // [M, N] — post-relu output, used as mask
+    SavedTensor input_;   // [M, K]
+    SavedTensor weight_;  // [N, K]
+    SavedTensor output_;  // [M, N] — post-relu output, used as mask
     bool has_bias_;
 
     FusedLinearReluBackward(const Tensor& input, const Tensor& weight,
                             const Tensor& output, bool has_bias)
         : input_(input), weight_(weight), output_(output), has_bias_(has_bias) {}
 
-    void release_saved_tensors() override {
-        input_ = Tensor();
-        weight_ = Tensor();
-        output_ = Tensor();
-    }
+    PT_SAVED_TENSORS(input_, weight_, output_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // grad_output [M, N]
@@ -209,9 +202,9 @@ struct FusedLinearReluBackward : public Node {
 
 struct FusedMLPBackward : public Node {
     struct LayerData {
-        Tensor input;    // [M, in_features] — input to this layer
-        Tensor weight;   // [out_features, in_features]
-        Tensor output;   // [M, out_features] — post-relu output (for relu mask)
+        SavedTensor input;    // [M, in_features] — input to this layer
+        SavedTensor weight;   // [out_features, in_features]
+        SavedTensor output;   // [M, out_features] — post-relu output (for relu mask)
         bool has_bias;
         bool has_relu;   // Last layer typically has no relu
     };
@@ -219,6 +212,12 @@ struct FusedMLPBackward : public Node {
 
     FusedMLPBackward(std::vector<LayerData> layers)
         : layers_(std::move(layers)) {}
+
+    bool saved_tensors_modified() const override {
+        return std::any_of(layers_.begin(), layers_.end(), [](const LayerData& l) {
+            return l.input.modified() || l.weight.modified() || l.output.modified();
+        });
+    }
 
     void release_saved_tensors() override {
         for (auto& layer : layers_) {
@@ -348,22 +347,17 @@ struct FusedMLPBackward : public Node {
 // Saves: input [M, K], A [N, rank], B [rank, K], temp [M, rank]
 
 struct LowRankLinearBackward : public Node {
-    Tensor input_;  // [M, K]
-    Tensor A_;      // [N, rank]
-    Tensor B_;      // [rank, K]
-    Tensor temp_;   // [M, rank] = input @ B^T
+    SavedTensor input_;  // [M, K]
+    SavedTensor A_;      // [N, rank]
+    SavedTensor B_;      // [rank, K]
+    SavedTensor temp_;   // [M, rank] = input @ B^T
     bool has_bias_;
 
     LowRankLinearBackward(const Tensor& input, const Tensor& A, const Tensor& B,
                           const Tensor& temp, bool has_bias)
         : input_(input), A_(A), B_(B), temp_(temp), has_bias_(has_bias) {}
 
-    void release_saved_tensors() override {
-        input_ = Tensor();
-        A_ = Tensor();
-        B_ = Tensor();
-        temp_ = Tensor();
-    }
+    PT_SAVED_TENSORS(input_, A_, B_, temp_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];  // grad_output [M, N]

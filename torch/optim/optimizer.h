@@ -418,6 +418,15 @@ public:
     // Parameter Groups
     // ========================================================================
 
+    // Kernels write the parameters through raw pointers: tells autograd that they have changed.
+    void mark_parameters_modified() {
+        for (auto& group : param_groups_) {
+            for (auto* p : group.params) {
+                if (p && p->defined() && p->grad().defined()) p->data().bump_version();
+            }
+        }
+    }
+
     void add_param_group(ParamGroup group) {
         dedup_group(group);
         for (auto* p : group.params) {

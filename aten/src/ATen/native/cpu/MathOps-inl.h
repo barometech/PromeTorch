@@ -307,7 +307,7 @@ PT_OPS_API Tensor imag(const Tensor& self) {
 }
 
 // Zero and fill
-PT_OPS_API Tensor& zero_(Tensor& self) {
+PT_OPS_API Tensor& zero_(Tensor& self) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(zero_, self);
     if (self.is_contiguous()) {
         detail::zero_bytes(self.data_ptr(), self.nbytes());
@@ -319,7 +319,7 @@ PT_OPS_API Tensor& zero_(Tensor& self) {
     return self;
 }
 
-PT_OPS_API Tensor& fill_(Tensor& self, Scalar value) {
+PT_OPS_API Tensor& fill_(Tensor& self, Scalar value) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(fill_, self, value);
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "fill_", [&] {
         scalar_t val = value.to<scalar_t>();
@@ -393,7 +393,7 @@ PT_OPS_API Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::
 }
 
 // In-place clamp
-PT_OPS_API Tensor& clamp_(Tensor& self, Scalar min_val, Scalar max_val) {
+PT_OPS_API Tensor& clamp_(Tensor& self, Scalar min_val, Scalar max_val) { self.bump_version();
     PT_HOST_FALLBACK_INPLACE(clamp_, self, min_val, max_val);
     // A02: an in-place op cannot change self's dtype; for an integral self a floating bound
     // was silently truncated. PyTorch refuses (result type Float can't be cast to Long).

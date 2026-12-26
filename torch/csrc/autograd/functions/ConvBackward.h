@@ -25,7 +25,7 @@ struct ConvBackward : public Node {
                  const Shape& shape, bool transposed)
         : name_(name), input_(input), weight_(weight), has_bias_(has_bias), shape_(shape), transposed_(transposed) {}
 
-    void release_saved_tensors() override { input_ = Tensor(); weight_ = Tensor(); }
+    PT_SAVED_TENSORS(input_, weight_)
 
     variable_list apply(variable_list&& grads) override {
         if (!grads[0].defined()) return {Tensor(), Tensor(), Tensor()};
@@ -57,7 +57,7 @@ struct ConvBackward : public Node {
 
 private:
     const char* name_;
-    Tensor input_, weight_;
+    SavedTensor input_, weight_;
     bool has_bias_;
     Shape shape_;
     bool transposed_;
@@ -75,8 +75,8 @@ private:
 // ============================================================================
 
 struct BatchNorm2dBackward : public Node {
-    Tensor saved_input_;
-    Tensor saved_weight_;  // gamma
+    SavedTensor saved_input_;
+    SavedTensor saved_weight_;  // gamma
     std::vector<float> saved_mean_;
     std::vector<float> saved_var_;
     double eps_;
@@ -90,12 +90,7 @@ struct BatchNorm2dBackward : public Node {
         , eps_(eps), affine_(affine)
     {}
 
-    void release_saved_tensors() override {
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
-        saved_mean_.clear();
-        saved_var_.clear();
-    }
+    PT_SAVED_TENSORS(saved_input_, saved_weight_, saved_mean_, saved_var_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];  // [N, C, H, W]
@@ -208,7 +203,7 @@ struct BatchNorm2dBackward : public Node {
 // ============================================================================
 
 struct MaxPool2dBackward : public Node {
-    Tensor saved_indices_;  // [N, C, OH, OW] — flattened index into input spatial
+    SavedTensor saved_indices_;  // [N, C, OH, OW] — flattened index into input spatial
     int64_t in_height_, in_width_;
     int64_t channels_;
     int64_t batch_size_;
@@ -219,9 +214,7 @@ struct MaxPool2dBackward : public Node {
         , in_height_(in_height), in_width_(in_width)
     {}
 
-    void release_saved_tensors() override {
-        saved_indices_ = Tensor();
-    }
+    PT_SAVED_TENSORS(saved_indices_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];  // [N, C, OH, OW]
@@ -340,8 +333,8 @@ struct AvgPool2dBackward : public Node {
 // grad_input, grad_weight, grad_bias
 
 struct LayerNormBackward : public Node {
-    Tensor saved_input_;
-    Tensor saved_weight_;  // gamma, may be empty if !elementwise_affine
+    SavedTensor saved_input_;
+    SavedTensor saved_weight_;  // gamma, may be empty if !elementwise_affine
     int64_t norm_size_;
     double eps_;
     bool elementwise_affine_;
@@ -359,10 +352,7 @@ struct LayerNormBackward : public Node {
         , weight_shape_(std::move(weight_shape))
     {}
 
-    void release_saved_tensors() override {
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
-    }
+    PT_SAVED_TENSORS(saved_input_, saved_weight_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];
@@ -413,8 +403,8 @@ struct LayerNormBackward : public Node {
 // where mean_g, var_g are computed per (N, group)
 
 struct GroupNormBackward : public Node {
-    Tensor saved_input_;
-    Tensor saved_weight_;  // gamma [C], may be empty
+    SavedTensor saved_input_;
+    SavedTensor saved_weight_;  // gamma [C], may be empty
     int64_t num_groups_;
     double eps_;
     bool affine_;
@@ -425,10 +415,7 @@ struct GroupNormBackward : public Node {
         , num_groups_(num_groups), eps_(eps), affine_(affine)
     {}
 
-    void release_saved_tensors() override {
-        saved_input_ = Tensor();
-        saved_weight_ = Tensor();
-    }
+    PT_SAVED_TENSORS(saved_input_, saved_weight_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad_output = grads[0];

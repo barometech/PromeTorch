@@ -2268,3 +2268,41 @@ TEST(AutogradNonContiguousGrad, FusedLinearHessianVectorProduct) {
     expect_values(h[1], {0.865f, 0.8675f, -0.3175f, -3.27f, 1.44f, -0.825f}, 1e-4f, "Hv wrt W");
     expect_values(h[2], {2.475f, 22.8f}, 1e-4f, "Hv wrt b");
 }
+
+// ============================================================================
+// A tensor saved for backward must not change before backward
+// ============================================================================
+
+TEST(AutogradSavedTensors, InplaceWriteAfterForwardIsAnError) {
+    auto check = [](const char* what, const std::function<void(Tensor&)>& write, bool must_throw) {
+        Tensor x = at::randn({3, 4}), w = at::randn({3, 4});
+        x.set_requires_grad(true);
+        w.set_requires_grad(true);
+        Tensor y = mul_autograd(x, w);
+        {
+            NoGradGuard no_grad;
+            write(w);
+        }
+        if (must_throw) EXPECT_THROW(tensor_backward(y, at::ones({3, 4})), std::exception) << what;
+        else EXPECT_NO_THROW(tensor_backward(y, at::ones({3, 4}))) << what;
+    };
+    check("nothing", [](Tensor&) {}, false);
+    check("a copy", [](Tensor& w) { Tensor c = w.clone(); c.mul_(Scalar(2.0)); }, false);
+    check("mul_", [](Tensor& w) { w.mul_(Scalar(2.0)); }, true);
+    check("add_ tensor", [](Tensor& w) { w.add_(at::ones({3, 4})); }, true);
+    check("zero_", [](Tensor& w) { w.zero_(); }, true);
+    check("fill_", [](Tensor& w) { w.fill_(Scalar(1.0)); }, true);
+    check("copy_", [](Tensor& w) { w.copy_(at::ones({3, 4})); }, true);
+    check("through a view", [](Tensor& w) { w.select(0, 1).fill_(Scalar(0.0)); }, true);
+    check("masked_fill_", [](Tensor& w) { at::native::masked_fill_(w, w.gt(Scalar(0.0)), Scalar(0.0)); }, true);
+}
+
+TEST(AutogradSavedTensors, OperationsThatSaveNothingAllowInplace) {
+    Tensor x = at::randn({4});
+    x.set_requires_grad(true);
+    Tensor two = at::ones({4});
+    Tensor y = add_autograd(x, two);
+    two.mul_(Scalar(3.0));
+    tensor_backward(y, at::ones({4}));
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(x.grad().data_ptr<float>()[i], 1.0f);
+}

@@ -20,11 +20,11 @@ namespace nn {
 namespace detail {
 // Bilinear backward: y[b,k] = sum_ij x1[b,i] W[k,i,j] x2[b,j] + bias[k]
 struct BilinearBackward : public torch::autograd::Node {
-    Tensor x1_, x2_, w_;
+    torch::autograd::SavedTensor x1_, x2_, w_;
     bool has_bias_;
     BilinearBackward(const Tensor& x1, const Tensor& x2, const Tensor& w, bool has_bias)
         : x1_(x1), x2_(x2), w_(w), has_bias_(has_bias) {}
-    void release_saved_tensors() override { x1_ = Tensor(); x2_ = Tensor(); w_ = Tensor(); }
+    PT_SAVED_TENSORS(x1_, x2_, w_)
 
     torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
         const Tensor& g0 = grads[0];

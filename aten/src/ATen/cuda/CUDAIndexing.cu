@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cstdint>
+#include <algorithm>
 #include <type_traits>
 
 #include <cub/device/device_radix_sort.cuh>
@@ -350,6 +351,157 @@ __global__ void layer_norm_backward_kernel(const float* grad, const float* in, c
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Reductions
+// ---------------------------------------------------------------------------------------------
+
+struct Partial { float v; int64_t i; };
+
+template <ReduceOp Op> __device__ __forceinline__ Partial reduce_identity() {
+    return {Op == ReduceOp::Max ? -INFINITY : Op == ReduceOp::Min ? INFINITY : 0.0f, INT64_MAX};
+}
+
+template <ReduceOp Op> __device__ __forceinline__ Partial reduce_merge(Partial a, Partial b) {
+    if (Op == ReduceOp::Sum || Op == ReduceOp::SquaredDeviation) return {a.v + b.v, 0};
+    const bool na = isnan(a.v), nb = isnan(b.v);
+    if (na != nb) return na ? a : b;
+    if (na || a.v == b.v) return a.i <= b.i ? a : b;
+    return (Op == ReduceOp::Max ? a.v > b.v : a.v < b.v) ? a : b;
+}
+
+template <ReduceOp Op> __device__ __forceinline__ float reduce_load(float x, float center) {
+    if (Op != ReduceOp::SquaredDeviation) return x;
+    const float d = x - center;
+    return d * d;
+}
+
+template <ReduceOp Op> __device__ __forceinline__ Partial reduce_shuffle(Partial p, int o) {
+    const float v = __shfl_xor_sync(0xFFFFFFFFu, p.v, o);
+    if (Op == ReduceOp::Sum || Op == ReduceOp::SquaredDeviation) return reduce_merge<Op>(p, {v, 0});
+    return reduce_merge<Op>(p, {v, __shfl_xor_sync(0xFFFFFFFFu, static_cast<long long>(p.i), o)});
+}
+
+__device__ __forceinline__ void reduce_store(float* values, int64_t* indices, int64_t at, Partial p) {
+    if (values) values[at] = p.v;
+    if (indices) indices[at] = p.i;
+}
+
+// One block per segment of a dense row (inner == 1); out[row * segments + s].
+template <ReduceOp Op>
+__global__ void reduce_rows_kernel(const float* in, const float* centers, float* values, int64_t* indices,
+                                   int64_t rows, int64_t len, int64_t segments, int64_t segment_len) {
+    __shared__ Partial shared[kBlock >> 5];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int64_t task = blockIdx.x; task < rows * segments; task += gridDim.x) {
+        const int64_t row = task / segments, lo = (task % segments) * segment_len;
+        const int64_t hi = lo + segment_len < len ? lo + segment_len : len;
+        const float center = centers ? centers[row] : 0.0f;
+        const float* x = in + row * len;
+        Partial p = reduce_identity<Op>();
+        for (int64_t j = lo + threadIdx.x; j < hi; j += kBlock) p = reduce_merge<Op>(p, {reduce_load<Op>(x[j], center), j});
+        for (int o = 16; o > 0; o >>= 1) p = reduce_shuffle<Op>(p, o);
+        if (lane == 0) shared[warp] = p;
+        __syncthreads();
+        if (warp == 0) {
+            p = lane < (kBlock >> 5) ? shared[lane] : reduce_identity<Op>();
+            for (int o = 4; o > 0; o >>= 1) p = reduce_shuffle<Op>(p, o);
+            if (lane == 0) reduce_store(values, indices, task, p);
+        }
+        __syncthreads();
+    }
+}
+
+// One thread per segment of a column; out[(outer * segments + s) * inner + column]. `in_index`: the indices found by
+// the previous pass.
+template <ReduceOp Op>
+__global__ void reduce_columns_kernel(const float* in, const int64_t* in_index, const float* centers, float* values, int64_t* indices,
+                                      int64_t outer, int64_t len, int64_t inner, int64_t segments, int64_t segment_len) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x, n = outer * segments * inner;
+    for (int64_t t = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; t < n; t += step) {
+        const int64_t column = t % inner, block = t / inner, o = block / segments, lo = (block % segments) * segment_len;
+        const int64_t hi = lo + segment_len < len ? lo + segment_len : len, base = o * len * inner + column;
+        const float center = centers ? centers[o * inner + column] : 0.0f;
+        Partial p = reduce_identity<Op>();
+        for (int64_t j = lo; j < hi; ++j) {
+            const int64_t at = base + j * inner;
+            p = reduce_merge<Op>(p, {reduce_load<Op>(in[at], center), in_index ? in_index[at] : j});
+        }
+        reduce_store(values, indices, t, p);
+    }
+}
+
+// Enough independent pieces to fill the GPU, each long enough to be worth a thread (or a block of them).
+inline int64_t reduce_segments(int64_t outer, int64_t len, int64_t inner) {
+    const int64_t lines = outer * inner;
+    if (inner == 1 && len >= kBlock) return lines >= 512 ? 1 : std::max<int64_t>(1, std::min<int64_t>(len / 2048, 1024 / lines));
+    if (len < 64 || lines >= 65536) return 1;
+    int64_t s = 1;
+    while (s * s < len) s *= 2;
+    return s;
+}
+
+template <ReduceOp Op>
+void run_reduce(const float* in, const float* centers, float* values, int64_t* indices, int64_t outer, int64_t len, int64_t inner,
+                void* scratch, cudaStream_t stream) {
+    const int64_t segments = reduce_segments(outer, len, inner), segment_len = (len + segments - 1) / segments;
+    const int64_t partials = outer * segments * inner;
+    float* v = values;
+    int64_t* i = indices;
+    if (segments > 1) {
+        i = indices ? static_cast<int64_t*>(scratch) : nullptr;
+        v = reinterpret_cast<float*>(static_cast<int64_t*>(scratch) + partials);
+    }
+    if (inner == 1 && len >= kBlock) {
+        reduce_rows_kernel<Op><<<static_cast<int>(partials < 65535 ? partials : 65535), kBlock, 0, stream>>>(
+            in, centers, v, i, outer, len, segments, segment_len);
+    } else {
+        reduce_columns_kernel<Op><<<blocks_for(partials), kBlock, 0, stream>>>(
+            in, nullptr, centers, v, i, outer, len, inner, segments, segment_len);
+    }
+    if (segments == 1) return;
+    constexpr ReduceOp Join = Op == ReduceOp::SquaredDeviation ? ReduceOp::Sum : Op;
+    reduce_columns_kernel<Join><<<blocks_for(outer * inner), kBlock, 0, stream>>>(
+        v, i, nullptr, values, indices, outer, segments, inner, 1, segments);
+}
+
+template <ActivationGrad Op>
+__global__ void activation_grad_kernel(const float* in, const float* grad, float* out, int64_t n, float p0, float p1) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+        const float x = in[i], g = grad[i];
+        float r;
+        switch (Op) {
+            case ActivationGrad::Relu: r = x > 0.0f ? g : 0.0f; break;
+            case ActivationGrad::LeakyRelu: r = g * (x > 0.0f ? 1.0f : p0); break;
+            case ActivationGrad::Elu: r = x > 0.0f ? g : g * p0 * expf(x); break;
+            case ActivationGrad::Selu: {
+                const float scale = 1.0507009873554804934193349852946f, alpha = 1.6732632423543772848170429916717f;
+                r = x > 0.0f ? g * scale : g * scale * alpha * expf(x);
+                break;
+            }
+            case ActivationGrad::Mish: {
+                const float t = tanhf(log1pf(expf(x))), s = 1.0f / (1.0f + expf(-x));
+                r = g * (t + x * s * (1.0f - t * t));
+                break;
+            }
+            case ActivationGrad::Hardtanh: r = x >= p0 && x <= p1 ? g : 0.0f; break;
+            case ActivationGrad::Hardsigmoid: r = x > -3.0f && x < 3.0f ? g / 6.0f : 0.0f; break;
+            case ActivationGrad::Hardswish: r = x <= -3.0f ? 0.0f : x >= 3.0f ? g : g * (2.0f * x + 3.0f) / 6.0f; break;
+            case ActivationGrad::GeluTanh: {
+                const float k = 0.7978845608028654f, c = 0.044715f;
+                const float p = 1.0f / (1.0f + expf(-2.0f * k * (x + c * x * x * x)));
+                r = g * (p + 2.0f * x * p * (1.0f - p) * k * (1.0f + 3.0f * c * x * x));
+                break;
+            }
+            case ActivationGrad::Gelu:
+                r = g * (normcdff(x) + x * 0.3989422804014327f * expf(-0.5f * x * x));
+                break;
+            case ActivationGrad::Softplus: r = x * p0 > p1 ? g : g / (1.0f + expf(-p0 * x)); break;
+        }
+        out[i] = r;
+    }
+}
+
 template <typename F>
 bool by_element_size(int bytes, F&& f) {
     switch (bytes) {
@@ -493,6 +645,30 @@ int launch_sort(const float* in, float* values, int64_t* indices, int64_t outer,
     if (e != cudaSuccess) return static_cast<int>(e);
     sort_result_kernel<<<blocks_for(n), kBlock, 0, stream>>>(in, position.Current(), values, indices, outer, len, inner);
     return 0;
+}
+
+size_t reduce_scratch_bytes(int64_t outer, int64_t len, int64_t inner) {
+    const int64_t s = reduce_segments(outer, len, inner);
+    return s == 1 ? 0 : static_cast<size_t>(outer * s * inner) * (sizeof(int64_t) + sizeof(float));
+}
+
+void launch_reduce(ReduceOp op, const float* in, const float* centers, float* values, int64_t* indices,
+                   int64_t outer, int64_t len, int64_t inner, void* scratch, cudaStream_t stream) {
+    switch (op) {
+        case ReduceOp::Sum: return run_reduce<ReduceOp::Sum>(in, centers, values, indices, outer, len, inner, scratch, stream);
+        case ReduceOp::SquaredDeviation: return run_reduce<ReduceOp::SquaredDeviation>(in, centers, values, indices, outer, len, inner, scratch, stream);
+        case ReduceOp::Max: return run_reduce<ReduceOp::Max>(in, centers, values, indices, outer, len, inner, scratch, stream);
+        case ReduceOp::Min: return run_reduce<ReduceOp::Min>(in, centers, values, indices, outer, len, inner, scratch, stream);
+    }
+}
+
+void launch_activation_grad(ActivationGrad op, const float* x, const float* g, float* out, int64_t n, float p0, float p1, cudaStream_t stream) {
+#define PT_CASE(name) case ActivationGrad::name: activation_grad_kernel<ActivationGrad::name><<<blocks_for(n), kBlock, 0, stream>>>(x, g, out, n, p0, p1); return
+    switch (op) {
+        PT_CASE(Relu); PT_CASE(LeakyRelu); PT_CASE(Elu); PT_CASE(Selu); PT_CASE(Mish); PT_CASE(Hardtanh);
+        PT_CASE(Hardsigmoid); PT_CASE(Hardswish); PT_CASE(GeluTanh); PT_CASE(Gelu); PT_CASE(Softplus);
+    }
+#undef PT_CASE
 }
 
 void launch_dropout_mask(float* out, int64_t n, double p, uint64_t seed, cudaStream_t stream) {

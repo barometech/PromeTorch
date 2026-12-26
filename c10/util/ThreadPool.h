@@ -59,6 +59,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -67,6 +68,10 @@
 #endif
 
 #include "Futex.h"
+
+#if defined(__unix__) || defined(__APPLE__)
+#  include <pthread.h>
+#endif
 
 #if defined(__linux__) && !defined(_WIN32)
 #  ifndef _GNU_SOURCE
@@ -193,6 +198,19 @@ inline int current_numa_node() {
     return t_numa_node;
 }
 
+// Number of fork() calls between the original process and this one. A child has none of its
+// parent's threads: a pool created before the fork has to start its workers again.
+inline std::atomic<uint32_t>& fork_generation() {
+    static std::atomic<uint32_t> generation{0};
+#if defined(__unix__) || defined(__APPLE__)
+    static const int registered = pthread_atfork(nullptr, nullptr, [] {
+        fork_generation().fetch_add(1, std::memory_order_relaxed);
+    });
+    (void)registered;
+#endif
+    return generation;
+}
+
 // I4 reentrancy guard. thread_local — каждый воркер свой, master свой.
 inline thread_local bool t_in_parallel = false;
 
@@ -237,12 +255,15 @@ public:
         const char* spin = std::getenv("PT_TP_SPIN_US");
         spin_ = std::chrono::microseconds(spin && spin[0] ? std::max(0, std::atoi(spin)) : 100);
 
-        for (int i = 0; i < helpers_; ++i) {
-            workers_.emplace_back(&ThreadPool::worker_loop, this, i);
-        }
+        fork_generation_.store(fork_generation().load(std::memory_order_relaxed), std::memory_order_relaxed);
+        start_workers();
     }
 
     ~ThreadPool() {
+        if (fork_generation_.load(std::memory_order_relaxed) != fork_generation().load(std::memory_order_relaxed)) {
+            abandon_workers();   // they belong to the parent process
+            return;
+        }
         // Дождаться dispatch'а, который ещё исполняет другой поток.
         std::lock_guard<std::mutex> lk(dispatch_mu_);
         // Сигнал shutdown: stop=true, бамп gen, wake all workers
@@ -293,6 +314,8 @@ public:
             n_chunks++;
         }
         if (n_chunks <= 1) { fn(begin, end); return; }
+
+        restart_after_fork();
 
         // I0: дескриптор один на пул — публикует только один внешний поток.
         std::lock_guard<std::mutex> dispatch_lock(dispatch_mu_);
@@ -376,6 +399,35 @@ public:
     }
 
 private:
+    void start_workers() {
+        workers_.reserve(static_cast<size_t>(helpers_));
+        for (int i = 0; i < helpers_; ++i) workers_.emplace_back(&ThreadPool::worker_loop, this, i);
+    }
+
+    // The std::thread objects refer to threads that do not exist here: neither join() nor
+    // detach() is valid, so they are leaked.
+    void abandon_workers() { new std::vector<std::thread>(std::move(workers_)); }
+
+    void restart_after_fork() {
+        const uint32_t now = fork_generation().load(std::memory_order_relaxed);
+        if (fork_generation_.load(std::memory_order_acquire) == now) return;
+        while (restarting_.exchange(true, std::memory_order_acquire)) std::this_thread::yield();
+        if (fork_generation_.load(std::memory_order_relaxed) != now) {
+            abandon_workers();
+            new (&dispatch_mu_) std::mutex;   // may have been held by another thread of the parent
+            new (&error_mu_) std::mutex;
+            for (int i = 0; i < num_workers_; ++i) {
+                slots_[i].ack.store(0, std::memory_order_relaxed);
+                slots_[i].taken.store(0, std::memory_order_relaxed);
+            }
+            gen_.store(0, std::memory_order_relaxed);
+            sleepers_.store(0, std::memory_order_relaxed);
+            start_workers();
+            fork_generation_.store(now, std::memory_order_release);
+        }
+        restarting_.store(false, std::memory_order_release);
+    }
+
     struct alignas(64) Slot {
         std::atomic<uint32_t> ack{0};
         std::atomic<uint32_t> taken{0};   // gen, в котором чанк с номером слота уже взят
@@ -497,6 +549,9 @@ private:
 
     // I0: один внешний dispatch за раз.
     std::mutex dispatch_mu_;
+
+    std::atomic<uint32_t> fork_generation_{0};
+    std::atomic<bool>     restarting_{false};
 
     // Synchronization
     std::atomic<uint32_t> gen_{0};

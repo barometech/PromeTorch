@@ -222,7 +222,7 @@ struct LayerNormCudaBackward : public torch::autograd::Node {
     LayerNormCudaBackward(const Tensor& x, const Tensor& w, const Tensor& mean, const Tensor& rstd, int64_t len)
         : x_(x), w_(w), mean_(mean), rstd_(rstd), len_(len) {}
 
-    void release_saved_tensors() override { x_ = w_ = mean_ = rstd_ = Tensor(); }
+    PT_SAVED_TENSORS(x_, w_, mean_, rstd_)
 
     torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
         if (!grads[0].defined()) return {Tensor(), Tensor(), Tensor()};
@@ -242,7 +242,7 @@ struct LayerNormCudaBackward : public torch::autograd::Node {
     std::string name() const override { return "LayerNormBackward"; }
 
 private:
-    Tensor x_, w_, mean_, rstd_;
+    torch::autograd::SavedTensor x_, w_, mean_, rstd_;
     int64_t len_;
 };
 

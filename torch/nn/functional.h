@@ -69,12 +69,12 @@ inline void im2col_index(int64_t N, int64_t C, int64_t H, int64_t W, int64_t L,
 
 // grid_sample: one sampler for the forward pass and for both gradients.
 struct GridSampleBackward : public torch::autograd::Node {
-    Tensor input_, grid_;      // detached, contiguous, host
+    torch::autograd::SavedTensor input_, grid_;      // detached, contiguous, host
     bool bilinear_ = true;
     int pad_ = 0;              // 0 zeros, 1 border, 2 reflection
     bool align_corners_ = false;
 
-    void release_saved_tensors() override { input_ = Tensor(); grid_ = Tensor(); }
+    PT_SAVED_TENSORS(input_, grid_)
 
     // Normalised coordinate g -> pixel coordinate; d = d(pixel)/d(g).
     template <typename T>

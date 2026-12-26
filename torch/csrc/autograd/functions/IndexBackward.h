@@ -17,7 +17,7 @@ using at::Tensor;
 
 struct IndexWithTensorBackward : public Node {
     std::vector<int64_t> self_sizes_;
-    Tensor index_;
+    SavedTensor index_;
     int64_t dim_;
     c10::ScalarType dtype_;
 
@@ -25,9 +25,7 @@ struct IndexWithTensorBackward : public Node {
                             const Tensor& index, int64_t dim, c10::ScalarType dtype)
         : self_sizes_(self_sizes), index_(index), dim_(dim), dtype_(dtype) {}
 
-    void release_saved_tensors() override {
-        index_ = Tensor();
-    }
+    PT_SAVED_TENSORS(index_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -77,16 +75,14 @@ struct IndexWithTensorBackward : public Node {
 
 struct BooleanIndexBackward : public Node {
     std::vector<int64_t> self_sizes_;
-    Tensor mask_;
+    SavedTensor mask_;
     c10::ScalarType dtype_;
 
     BooleanIndexBackward(const std::vector<int64_t>& self_sizes,
                          const Tensor& mask, c10::ScalarType dtype)
         : self_sizes_(self_sizes), mask_(mask), dtype_(dtype) {}
 
-    void release_saved_tensors() override {
-        mask_ = Tensor();
-    }
+    PT_SAVED_TENSORS(mask_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -112,7 +108,7 @@ struct BooleanIndexBackward : public Node {
 // ============================================================================
 
 struct WhereBackward : public Node {
-    Tensor cond_;
+    SavedTensor cond_;
     std::vector<int64_t> x_sizes_;
     std::vector<int64_t> y_sizes_;
     c10::ScalarType dtype_;
@@ -123,9 +119,7 @@ struct WhereBackward : public Node {
                   c10::ScalarType dtype)
         : cond_(cond), x_sizes_(x_sizes), y_sizes_(y_sizes), dtype_(dtype) {}
 
-    void release_saved_tensors() override {
-        cond_ = Tensor();
-    }
+    PT_SAVED_TENSORS(cond_)
 
     size_t num_outputs() const override { return 2; }
 
@@ -183,11 +177,11 @@ struct WhereBackward : public Node {
 // ============================================================================
 
 struct MaskedFillBackward : public Node {
-    Tensor mask_;
+    SavedTensor mask_;
 
     explicit MaskedFillBackward(const Tensor& mask) : mask_(mask) {}
 
-    void release_saved_tensors() override { mask_ = Tensor(); }
+    PT_SAVED_TENSORS(mask_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];
@@ -215,7 +209,7 @@ struct MaskedFillBackward : public Node {
 // ============================================================================
 
 struct ScatterAddBackward : public Node {
-    Tensor index_;
+    SavedTensor index_;
     int64_t dim_;
     bool has_self_grad_;
     bool has_src_grad_;
@@ -225,7 +219,7 @@ struct ScatterAddBackward : public Node {
         : index_(index), dim_(dim),
           has_self_grad_(has_self_grad), has_src_grad_(has_src_grad) {}
 
-    void release_saved_tensors() override { index_ = Tensor(); }
+    PT_SAVED_TENSORS(index_)
 
     size_t num_outputs() const override { return 2; }
 
@@ -261,7 +255,7 @@ struct ScatterAddBackward : public Node {
 
 struct GatherBackward : public Node {
     std::vector<int64_t> self_sizes_;
-    Tensor index_;
+    SavedTensor index_;
     int64_t dim_;
     c10::ScalarType dtype_;
 
@@ -269,7 +263,7 @@ struct GatherBackward : public Node {
                    const Tensor& index, int64_t dim, c10::ScalarType dtype)
         : self_sizes_(self_sizes), index_(index), dim_(dim), dtype_(dtype) {}
 
-    void release_saved_tensors() override { index_ = Tensor(); }
+    PT_SAVED_TENSORS(index_)
 
     variable_list apply(variable_list&& grads) override {
         auto& grad = grads[0];

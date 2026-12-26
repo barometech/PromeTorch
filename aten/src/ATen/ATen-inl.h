@@ -88,7 +88,7 @@ PT_OPS_API Tensor Tensor::to(c10::MemoryFormat memory_format) const {
     return native::contiguous(*this, memory_format);
 }
 
-PT_OPS_API Tensor& Tensor::copy_(const Tensor& src) {
+PT_OPS_API Tensor& Tensor::copy_(const Tensor& src) { bump_version();
     PT_CHECK(defined() && src.defined());
     // Like PyTorch, the source is broadcast and converted to the destination.
     if (sizes() != src.sizes()) return copy_(src.expand(sizes()));
@@ -492,7 +492,7 @@ PT_OPS_API Tensor Tensor::clamp(Scalar min_val, Scalar max_val) const {
     return native::clamp(*this, min_val, max_val);
 }
 PT_OPS_API Tensor Tensor::clamp(std::optional<Scalar> min, std::optional<Scalar> max) const { return native::clamp(*this, min, max); }
-PT_OPS_API Tensor& Tensor::clamp_(Scalar min_val, Scalar max_val) { return native::clamp_(*this, min_val, max_val); }
+PT_OPS_API Tensor& Tensor::clamp_(Scalar min_val, Scalar max_val) { bump_version(); return native::clamp_(*this, min_val, max_val); }
 PT_OPS_API Tensor Tensor::clamp_min(Scalar min_val) const { return native::clamp_min(*this, min_val); }
 PT_OPS_API Tensor Tensor::clamp_max(Scalar max_val) const { return native::clamp_max(*this, max_val); }
 PT_OPS_API Tensor Tensor::triu(int64_t diagonal) const { return native::triu(*this, diagonal); }
@@ -500,7 +500,7 @@ PT_OPS_API Tensor Tensor::tril(int64_t diagonal) const { return native::tril(*th
 PT_OPS_API Tensor Tensor::diag(int64_t diagonal) const { return native::diag(*this, diagonal); }
 
 // In-place unary
-PT_OPS_API Tensor& Tensor::neg_() {
+PT_OPS_API Tensor& Tensor::neg_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, neg());
@@ -509,7 +509,7 @@ PT_OPS_API Tensor& Tensor::neg_() {
 #endif
     return native::neg_(*this);
 }
-PT_OPS_API Tensor& Tensor::abs_() {
+PT_OPS_API Tensor& Tensor::abs_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, abs());
@@ -518,7 +518,7 @@ PT_OPS_API Tensor& Tensor::abs_() {
 #endif
     return native::abs_(*this);
 }
-PT_OPS_API Tensor& Tensor::sqrt_() {
+PT_OPS_API Tensor& Tensor::sqrt_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, sqrt());
@@ -527,7 +527,7 @@ PT_OPS_API Tensor& Tensor::sqrt_() {
 #endif
     return native::sqrt_(*this);
 }
-PT_OPS_API Tensor& Tensor::exp_() {
+PT_OPS_API Tensor& Tensor::exp_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, exp());
@@ -536,7 +536,7 @@ PT_OPS_API Tensor& Tensor::exp_() {
 #endif
     return native::exp_(*this);
 }
-PT_OPS_API Tensor& Tensor::log_() {
+PT_OPS_API Tensor& Tensor::log_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, log());
@@ -545,7 +545,7 @@ PT_OPS_API Tensor& Tensor::log_() {
 #endif
     return native::log_(*this);
 }
-PT_OPS_API Tensor& Tensor::sin_() {
+PT_OPS_API Tensor& Tensor::sin_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, sin());
@@ -554,7 +554,7 @@ PT_OPS_API Tensor& Tensor::sin_() {
 #endif
     return native::sin_(*this);
 }
-PT_OPS_API Tensor& Tensor::cos_() {
+PT_OPS_API Tensor& Tensor::cos_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, cos());
@@ -563,7 +563,7 @@ PT_OPS_API Tensor& Tensor::cos_() {
 #endif
     return native::cos_(*this);
 }
-PT_OPS_API Tensor& Tensor::tanh_() {
+PT_OPS_API Tensor& Tensor::tanh_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, tanh());
@@ -572,7 +572,7 @@ PT_OPS_API Tensor& Tensor::tanh_() {
 #endif
     return native::tanh_(*this);
 }
-PT_OPS_API Tensor& Tensor::sigmoid_() {
+PT_OPS_API Tensor& Tensor::sigmoid_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, sigmoid());
@@ -581,7 +581,7 @@ PT_OPS_API Tensor& Tensor::sigmoid_() {
 #endif
     return native::sigmoid_(*this);
 }
-PT_OPS_API Tensor& Tensor::relu_() {
+PT_OPS_API Tensor& Tensor::relu_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, relu());
@@ -590,7 +590,7 @@ PT_OPS_API Tensor& Tensor::relu_() {
 #endif
     return native::relu_(*this);
 }
-PT_OPS_API Tensor& Tensor::ceil_() {
+PT_OPS_API Tensor& Tensor::ceil_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, ceil());
@@ -599,7 +599,7 @@ PT_OPS_API Tensor& Tensor::ceil_() {
 #endif
     return native::ceil_(*this);
 }
-PT_OPS_API Tensor& Tensor::floor_() {
+PT_OPS_API Tensor& Tensor::floor_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, floor());
@@ -608,7 +608,7 @@ PT_OPS_API Tensor& Tensor::floor_() {
 #endif
     return native::floor_(*this);
 }
-PT_OPS_API Tensor& Tensor::round_() {
+PT_OPS_API Tensor& Tensor::round_() { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, round());
@@ -617,7 +617,7 @@ PT_OPS_API Tensor& Tensor::round_() {
 #endif
     return native::round_(*this);
 }
-PT_OPS_API Tensor& Tensor::zero_() {
+PT_OPS_API Tensor& Tensor::zero_() { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         nmc_ops::fill_(*this, 0.0f);
@@ -638,7 +638,7 @@ PT_OPS_API Tensor& Tensor::zero_() {
 #endif
     return native::zero_(*this);
 }
-PT_OPS_API Tensor& Tensor::fill_(Scalar value) {
+PT_OPS_API Tensor& Tensor::fill_(Scalar value) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         nmc_ops::fill_(*this, static_cast<float>(value.toDouble()));
@@ -882,7 +882,7 @@ PT_OPS_API Tensor Tensor::div(Scalar other) const {
 }
 
 // In-place binary (with device dispatch)
-PT_OPS_API Tensor& Tensor::add_(const Tensor& other, Scalar alpha) {
+PT_OPS_API Tensor& Tensor::add_(const Tensor& other, Scalar alpha) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         Tensor other_c = nmc_ops::ensure_contiguous_nmcard(other);
@@ -901,6 +901,9 @@ PT_OPS_API Tensor& Tensor::add_(const Tensor& other, Scalar alpha) {
     }
 #endif
 #ifdef PT_USE_CUDA
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_binary_(*this, other, at::cuda::BinaryOp::Add, alpha.toDouble())) return *this;
+#endif
     if (Tensor result; cuda_ops::try_add(*this, other, alpha.toDouble(), result)) {
         at::cuda_copy_(*this, result);
         return *this;
@@ -908,7 +911,7 @@ PT_OPS_API Tensor& Tensor::add_(const Tensor& other, Scalar alpha) {
 #endif
     return native::add_(*this, other, alpha);
 }
-PT_OPS_API Tensor& Tensor::sub_(const Tensor& other, Scalar alpha) {
+PT_OPS_API Tensor& Tensor::sub_(const Tensor& other, Scalar alpha) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         Tensor other_c = nmc_ops::ensure_contiguous_nmcard(other);
@@ -922,6 +925,9 @@ PT_OPS_API Tensor& Tensor::sub_(const Tensor& other, Scalar alpha) {
     }
 #endif
 #ifdef PT_USE_CUDA
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_binary_(*this, other, at::cuda::BinaryOp::Add, -alpha.toDouble())) return *this;
+#endif
     if (Tensor result; cuda_ops::try_add(*this, other, -alpha.toDouble(), result)) {
         at::cuda_copy_(*this, result);
         return *this;
@@ -929,7 +935,7 @@ PT_OPS_API Tensor& Tensor::sub_(const Tensor& other, Scalar alpha) {
 #endif
     return native::sub_(*this, other, alpha);
 }
-PT_OPS_API Tensor& Tensor::mul_(const Tensor& other) {
+PT_OPS_API Tensor& Tensor::mul_(const Tensor& other) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         Tensor other_c = nmc_ops::ensure_contiguous_nmcard(other);
@@ -940,6 +946,9 @@ PT_OPS_API Tensor& Tensor::mul_(const Tensor& other) {
     }
 #endif
 #ifdef PT_USE_CUDA
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_binary_(*this, other, at::cuda::BinaryOp::Mul, 1.0)) return *this;
+#endif
     if (cuda_ops::usable<true>(*this, other)) {
         const Tensor result = cuda_ops::mul(*this, other);
         at::cuda_copy_(*this, result);
@@ -948,7 +957,7 @@ PT_OPS_API Tensor& Tensor::mul_(const Tensor& other) {
 #endif
     return native::mul_(*this, other);
 }
-PT_OPS_API Tensor& Tensor::div_(const Tensor& other) {
+PT_OPS_API Tensor& Tensor::div_(const Tensor& other) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         Tensor other_c = nmc_ops::ensure_contiguous_nmcard(other);
@@ -959,6 +968,9 @@ PT_OPS_API Tensor& Tensor::div_(const Tensor& other) {
     }
 #endif
 #ifdef PT_USE_CUDA
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_binary_(*this, other, at::cuda::BinaryOp::Div, 1.0)) return *this;
+#endif
     if (cuda_ops::usable<true>(*this, other)) {
         const Tensor result = cuda_ops::div(*this, other);
         at::cuda_copy_(*this, result);
@@ -967,7 +979,7 @@ PT_OPS_API Tensor& Tensor::div_(const Tensor& other) {
 #endif
     return native::div_(*this, other);
 }
-PT_OPS_API Tensor& Tensor::add_(Scalar other, Scalar alpha) {
+PT_OPS_API Tensor& Tensor::add_(Scalar other, Scalar alpha) { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, add(other, alpha));
@@ -976,7 +988,7 @@ PT_OPS_API Tensor& Tensor::add_(Scalar other, Scalar alpha) {
 #endif
     return native::add_(*this, other, alpha);
 }
-PT_OPS_API Tensor& Tensor::sub_(Scalar other, Scalar alpha) {
+PT_OPS_API Tensor& Tensor::sub_(Scalar other, Scalar alpha) { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, sub(other, alpha));
@@ -985,7 +997,7 @@ PT_OPS_API Tensor& Tensor::sub_(Scalar other, Scalar alpha) {
 #endif
     return native::sub_(*this, other, alpha);
 }
-PT_OPS_API Tensor& Tensor::mul_(Scalar other) {
+PT_OPS_API Tensor& Tensor::mul_(Scalar other) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         Tensor result = nmc_ops::mul_scalar(*this, other.to<float>());
@@ -1002,7 +1014,7 @@ PT_OPS_API Tensor& Tensor::mul_(Scalar other) {
 #endif
     return native::mul_(*this, other);
 }
-PT_OPS_API Tensor& Tensor::div_(Scalar other) {
+PT_OPS_API Tensor& Tensor::div_(Scalar other) { bump_version();
 #ifdef PT_USE_CUDA
     if (cuda_ops::usable(*this)) {
         at::cuda_copy_(*this, div(other));
@@ -1025,7 +1037,7 @@ PT_OPS_API Tensor Tensor::addcmul(const Tensor& tensor1, const Tensor& tensor2, 
 #endif
     return native::addcmul(*this, tensor1, tensor2, value);
 }
-PT_OPS_API Tensor& Tensor::addcmul_(const Tensor& tensor1, const Tensor& tensor2, Scalar value) {
+PT_OPS_API Tensor& Tensor::addcmul_(const Tensor& tensor1, const Tensor& tensor2, Scalar value) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         Tensor result = nmc_ops::addcmul(*this, tensor1, tensor2, value.to<float>());
@@ -1054,7 +1066,7 @@ PT_OPS_API Tensor Tensor::addcdiv(const Tensor& tensor1, const Tensor& tensor2, 
 #endif
     return native::addcdiv(*this, tensor1, tensor2, value);
 }
-PT_OPS_API Tensor& Tensor::addcdiv_(const Tensor& tensor1, const Tensor& tensor2, Scalar value) {
+PT_OPS_API Tensor& Tensor::addcdiv_(const Tensor& tensor1, const Tensor& tensor2, Scalar value) { bump_version();
 #ifdef PT_USE_NMCARD
     if (is_nmcard()) {
         Tensor result = nmc_ops::addcdiv(*this, tensor1, tensor2, value.to<float>());
@@ -1863,7 +1875,7 @@ PT_OPS_API Tensor pinverse(const Tensor& t, double rcond) { return at::native::p
 PT_OPS_API at::native::EigResult eig(const Tensor& t) { return at::native::eig(t); }
 
 // Index ops
-PT_OPS_API Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src, const std::string& reduce) {
+PT_OPS_API Tensor& scatter_reduce_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src, const std::string& reduce) { self.bump_version();
     return at::native::scatter_reduce_(self, dim, index, src, reduce);
 }
 PT_OPS_API Tensor searchsorted(const Tensor& sorted, const Tensor& values, bool right) {

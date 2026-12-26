@@ -107,10 +107,10 @@ inline Tensor to_device_autograd(const Tensor& t, const c10::Device& d) {
 // ----------------------------------------------------------------------------
 // y = softmax(x, dim):      dx = y * (g - sum(g * y, dim))
 struct SoftmaxBackward : public torch::autograd::Node {
-    Tensor y_;
+    torch::autograd::SavedTensor y_;
     int64_t dim_;
     SoftmaxBackward(const Tensor& y, int64_t dim) : y_(y), dim_(dim) {}
-    void release_saved_tensors() override { y_ = Tensor(); }
+    PT_SAVED_TENSORS(y_)
 
     torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
         const Tensor& g = grads[0];
@@ -127,10 +127,10 @@ struct SoftmaxBackward : public torch::autograd::Node {
 
 // z = log_softmax(x, dim):  dx = g - softmax(x) * sum(g, dim)
 struct LogSoftmaxDimBackward : public torch::autograd::Node {
-    Tensor z_;   // log_softmax output
+    torch::autograd::SavedTensor z_;   // log_softmax output
     int64_t dim_;
     LogSoftmaxDimBackward(const Tensor& z, int64_t dim) : z_(z), dim_(dim) {}
-    void release_saved_tensors() override { z_ = Tensor(); }
+    PT_SAVED_TENSORS(z_)
 
     torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
         const Tensor& g = grads[0];
