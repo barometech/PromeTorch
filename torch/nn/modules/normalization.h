@@ -114,7 +114,7 @@ inline Tensor batch_norm_cpu(const Tensor& input, const Tensor& weight, const Te
             const float mm = mean[c];
             const float* p = xd + u * S;
             float* o = od + u * S;
-            PT_IVDEP
+            PT_IVDEP_IN_LAMBDA
             for (int64_t s = 0; s < S; ++s) o[s] = (p[s] - mm) * inv_std * gg + bb;
         }
     });

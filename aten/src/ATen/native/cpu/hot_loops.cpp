@@ -836,14 +836,14 @@ void sum_dim_loop(const float* in, float* out, int64_t outer_size, int64_t reduc
             std::fill(part, part + w, 0.0f);
             for (int64_t r = r0; r < std::min(reduce_size, r0 + kRows); ++r) {
                 const float* x = in + (o * reduce_size + r) * inner_size + j0;
-                PT_IVDEP
+                PT_IVDEP_IN_LAMBDA
                 for (int64_t j = 0; j < w; ++j) part[j] += x[j];
             }
-            PT_IVDEP
+            PT_IVDEP_IN_LAMBDA
             for (int64_t j = 0; j < w; ++j) total[j] += part[j];
         }
         float* y = out + o * inner_size + j0;
-        PT_IVDEP
+        PT_IVDEP_IN_LAMBDA
         for (int64_t j = 0; j < w; ++j) y[j] = static_cast<float>(total[j]);
     });
 }

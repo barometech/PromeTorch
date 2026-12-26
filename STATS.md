@@ -9,7 +9,7 @@ CI-гейт: `python scripts/gen_stats.py --check`.
 определение `__global__` — рабочее ядро, макрос `TEST` — выполненный тест.
 Число реально выполненных тестов даёт только `ctest` (CI: `.github/workflows/ci.yml`).
 
-HEAD: `a6fac3e`
+HEAD: `c49ad2c`
 
 | Метрика | Значение | Что считается |
 |---------|---------:|---------------|
@@ -19,7 +19,7 @@ HEAD: `a6fac3e`
 | LR schedulers | 16 | классы `*LR`/`*Scheduler`/... в `torch/optim/lr_scheduler.h` |
 | Test macros (gtest) | 972 | `TEST`/`TEST_F`/`TEST_P`/`TYPED_TEST` в `test/`, `tests/` (с `<gtest/gtest.h>`), включая не собираемые по умолчанию |
 | Standalone test programs | 19 | тест-программы со своим `main()` без gtest в `test/`, `tests/` |
-| Строк C++/headers (всё) | 179,369 | все tracked `.cpp/.h/.hpp`, включая тесты и примеры |
-| Строк C++/headers (ядро) | 119,873 | только `c10/`, `aten/`, `torch/` |
+| Строк C++/headers (всё) | 179,375 | все tracked `.cpp/.h/.hpp`, включая тесты и примеры |
+| Строк C++/headers (ядро) | 119,879 | только `c10/`, `aten/`, `torch/` |
 | Строк CUDA | 9,430 | все tracked `.cu/.cuh` |
 | Строк Python | 20,957 | все tracked `.py` |

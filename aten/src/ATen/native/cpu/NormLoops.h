@@ -56,7 +56,7 @@ inline void run_norm(const RunNorm& v, const float* in, const float* gamma, cons
                           [&](int64_t i0, int64_t count, auto g, auto b) {
                 const float* p = in + u * v.n + i0;
                 float* o = out + u * v.n + i0;
-                PT_IVDEP
+                PT_IVDEP_IN_LAMBDA
                 for (int64_t i = 0; i < count; ++i) o[i] = (p[i] - st.mean) * st.inv_std * g(i) + b(i);
             });
         }
@@ -90,7 +90,7 @@ inline void run_norm_backward(const RunNorm& v, const float* in, const float* go
                 float* w = into + at;
                 float* b = into + size + at;
                 if (v.span == 1) {
-                    PT_IVDEP
+                    PT_IVDEP_IN_LAMBDA
                     for (int64_t i = 0; i < v.n; ++i) { w[i] += d[i] * ((p[i] - st.mean) * st.inv_std); b[i] += d[i]; }
                 } else {
                     for (int64_t q = 0; q < v.params(); ++q) {
@@ -108,7 +108,7 @@ inline void run_norm_backward(const RunNorm& v, const float* in, const float* go
                 const float* x = p + i0;
                 const float* y = d + i0;
                 float* to = o + i0;
-                PT_IVDEP
+                PT_IVDEP_IN_LAMBDA
                 for (int64_t i = 0; i < count; ++i) {
                     to[i] = st.inv_std * (y[i] * g(i) - mean_dg - (x[i] - st.mean) * st.inv_std * mean_dgx);
                 }

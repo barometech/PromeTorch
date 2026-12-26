@@ -27,6 +27,12 @@
 #else
 #define PT_IVDEP
 #endif
+// Visual Studio 2022 rejects __pragma(loop(...)) inside a lambda body (C2059, C3925); 2019 accepts it.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PT_IVDEP_IN_LAMBDA
+#else
+#define PT_IVDEP_IN_LAMBDA PT_IVDEP
+#endif
 
 namespace at {
 namespace native {

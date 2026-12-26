@@ -171,7 +171,7 @@ struct BatchNorm2dBackward : public Node {
                     const float* d = go_data + (n * C + c) * spatial;
                     const float* x = in_data + (n * C + c) * spatial;
                     float* o = gi_data + (n * C + c) * spatial;
-                    PT_IVDEP
+                    PT_IVDEP_IN_LAMBDA
                     for (int64_t i = 0; i < spatial; ++i) {
                         o[i] = g * inv_std * (d[i] - mean_dout - (x[i] - mean_c) * inv_std * mean_dout_xhat);
                     }
