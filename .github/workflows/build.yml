@@ -105,7 +105,7 @@ jobs:
     # macos-13 (Intel) чинит -mavx, но Intel-раннеры дефицитны (очередь 60+ мин).
     # macOS — НЕ целевая платформа (Эльбрус/NVIDIA/x86/NM Card), поэтому job
     # advisory: не валит бейдж из-за scarcity/arm64. Виден в списке проверок.
-    runs-on: macos-13
+    runs-on: macos-15-intel   # macos-13 GitHub убрал
     continue-on-error: true
     # Только по ручному запуску: Intel-раннеры macos-13 дефицитны и держали
     # push-триггерный Build в очереди 60+ мин. macOS не целевая платформа —

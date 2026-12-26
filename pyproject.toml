@@ -101,7 +101,7 @@ PT_USE_NMQUAD = "OFF"
 PT_BUILD_SHARED_LIBS = "ON"
 
 # ============================================================================
-# cibuildwheel — производит manylinux2014 + Windows + macOS wheels.
+# cibuildwheel — производит manylinux_2_28 + Windows wheels.
 # Activated через `pip install cibuildwheel && cibuildwheel` либо CI.
 # ============================================================================
 [tool.cibuildwheel]

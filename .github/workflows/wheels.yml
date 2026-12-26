@@ -72,7 +72,8 @@ jobs:
 
   # ==========================================================================
   # WHEELS — prebuilt binary distributions через cibuildwheel.
-  # Matrix: 3 OS × 5 Python = 15 wheels.
+  # Matrix: 2 OS × 5 Python = 10 wheels. macOS не целевая платформа (и образа macos-13
+  # на GitHub больше нет: задания висели сутки и валили весь workflow).
   # ==========================================================================
   build_wheels:
     name: Wheel for ${{ matrix.os }} / ${{ matrix.python }}
@@ -80,7 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2022, macos-13]
+        os: [ubuntu-22.04, windows-2022]
         python: ["cp39", "cp310", "cp311", "cp312", "cp313"]
     steps:
       - uses: actions/checkout@v4
