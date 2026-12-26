@@ -1461,32 +1461,31 @@ namespace detail_to {
 // through float32 first (Double -> Float -> Half: the same two roundings PyTorch does), then
 // float32 -> Half / BFloat16 rounds to nearest even (c10::detail::fp32_to_*_bits_rne);
 // Half / BFloat16 -> wider types is exact. The source is read through its strides.
+
+// dst[i] = read(offset of element i in src). A function of its own: MSVC 2019 cannot parse the dispatch macro
+// inside a generic lambda.
+template <typename Read>
+void store_as(Tensor& dst, const Tensor& src, Read read) {
+    if (dst.dtype() == c10::ScalarType::Half) {
+        uint16_t* out = static_cast<uint16_t*>(dst.mutable_data_ptr());
+        for_each_strided_offset(src, [&](int64_t i, int64_t off) { out[i] = c10::detail::fp32_to_fp16_bits_rne(read(off)); });
+    } else if (dst.dtype() == c10::ScalarType::BFloat16) {
+        uint16_t* out = static_cast<uint16_t*>(dst.mutable_data_ptr());
+        for_each_strided_offset(src, [&](int64_t i, int64_t off) { out[i] = c10::detail::fp32_to_bf16_bits_rne(read(off)); });
+    } else {
+        PT_DISPATCH_ALL_TYPES_AND_BOOL(dst.dtype(), "to_from_reduced_float", [&] {
+            scalar_t* out = dst.mutable_data_ptr<scalar_t>();
+            for_each_strided_offset(src, [&](int64_t i, int64_t off) { out[i] = static_cast<scalar_t>(read(off)); });
+        });
+    }
+}
+
 PT_OPS_API void convert_reduced_float(const Tensor& src, Tensor& dst) {
     const c10::ScalarType st = src.dtype();
     const c10::ScalarType dt = dst.dtype();
     PT_CHECK_MSG(!c10::isComplexType(st) && !c10::isComplexType(dt),
         "to(): conversion from ", c10::toString(st), " to ", c10::toString(dt), " is not supported");
-    auto run = [&](auto&& read) {
-        if (is_reduced_float(dt)) {
-            uint16_t* out = static_cast<uint16_t*>(dst.mutable_data_ptr());
-            if (dt == c10::ScalarType::Half) {
-                for_each_strided_offset(src, [&](int64_t i, int64_t off) {
-                    out[i] = c10::detail::fp32_to_fp16_bits_rne(read(off));
-                });
-            } else {
-                for_each_strided_offset(src, [&](int64_t i, int64_t off) {
-                    out[i] = c10::detail::fp32_to_bf16_bits_rne(read(off));
-                });
-            }
-        } else {
-            PT_DISPATCH_ALL_TYPES_AND_BOOL(dt, "to_from_reduced_float", [&] {
-                scalar_t* out = dst.mutable_data_ptr<scalar_t>();
-                for_each_strided_offset(src, [&](int64_t i, int64_t off) {
-                    out[i] = static_cast<scalar_t>(read(off));
-                });
-            });
-        }
-    };
+    auto run = [&](auto read) { store_as(dst, src, read); };
     if (st == c10::ScalarType::Half) {
         const c10::Half* p = static_cast<const c10::Half*>(src.data_ptr());
         run([p](int64_t off) { return static_cast<float>(p[off]); });

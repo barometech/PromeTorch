@@ -480,7 +480,8 @@ int main(int argc, char* argv[]) {
             std::cout << "  w[" << i << "]: numerical=" << numerical
                       << " analytical=" << analytical
                       << " rel_error=" << rel_error;
-            if (rel_error > 0.01f) {
+            // A float32 difference quotient is only good to about 1e-3 here: small gradients need the absolute bound.
+            if (rel_error > 0.01f && std::abs(numerical - analytical) > 1e-3f) {
                 std::cout << " MISMATCH!";
                 grad_ok = false;
             }

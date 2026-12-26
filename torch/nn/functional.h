@@ -672,6 +672,49 @@ inline Tensor nll_loss(
 // Input: (N, C, H, W) or (C, H, W) or (H, W)
 // Output: resized to target size or scaled by scale_factor
 
+namespace detail {
+// Two source positions and the weight of the second one per output position.
+struct InterpAxis { std::vector<int64_t> i0, i1; std::vector<double> w1; };
+
+// Writes the output and, for the backward pass, lists its (output, input, weight) terms.
+// A function of its own: MSVC 2019 cannot compile it as a lambda inside a lambda.
+template <typename T>
+void interpolate_kernel(const T* src, T* dst, int64_t outer, int64_t ih, int64_t iw, int64_t oh_n, int64_t ow_n,
+                        const InterpAxis& rows, const InterpAxis& cols, bool bilinear, bool grad,
+                        std::vector<int64_t>& out_idx, std::vector<int64_t>& in_idx, std::vector<float>& w) {
+    for (int64_t o = 0; o < outer; ++o) {
+        const int64_t ib = o * ih * iw, ob = o * oh_n * ow_n;
+        for (int64_t oh = 0; oh < oh_n; ++oh) {
+            const int64_t r0 = ib + rows.i0[oh] * iw, r1 = ib + rows.i1[oh] * iw;
+            const double dh = rows.w1[oh];
+            for (int64_t ow = 0; ow < ow_n; ++ow) {
+                const int64_t oi = ob + oh * ow_n + ow;
+                const int64_t c0 = cols.i0[ow], c1 = cols.i1[ow];
+                if (!bilinear) {
+                    dst[oi] = src[r0 + c0];
+                    if (grad) { out_idx.push_back(oi); in_idx.push_back(r0 + c0); }
+                    continue;
+                }
+                const double dw = cols.w1[ow];
+                const int64_t ii[4] = {r0 + c0, r0 + c1, r1 + c0, r1 + c1};
+                const double ww[4] = {(1.0 - dh) * (1.0 - dw), (1.0 - dh) * dw,
+                                      dh * (1.0 - dw), dh * dw};
+                double v = 0.0;
+                for (int k = 0; k < 4; ++k) {
+                    v += ww[k] * static_cast<double>(src[ii[k]]);
+                    if (grad) {
+                        out_idx.push_back(oi);
+                        in_idx.push_back(ii[k]);
+                        w.push_back(static_cast<float>(ww[k]));
+                    }
+                }
+                dst[oi] = static_cast<T>(v);
+            }
+        }
+    }
+}
+} // namespace detail
+
 inline Tensor interpolate(const Tensor& input,
                            std::vector<int64_t> size = {},
                            std::vector<double> scale_factor = {},
@@ -703,8 +746,7 @@ inline Tensor interpolate(const Tensor& input,
     PT_CHECK_MSG(in_h > 0 && in_w > 0 && out_h > 0 && out_w > 0,
                  "interpolate: input and output spatial sizes must be positive");
 
-    // Two source positions and the weight of the second one per output position.
-    struct Axis { std::vector<int64_t> i0, i1; std::vector<double> w1; };
+    using Axis = detail::InterpAxis;
     auto make_axis = [&](int64_t in, int64_t out, double sf) {
         Axis a;
         a.i0.resize(out); a.i1.resize(out); a.w1.assign(out, 0.0);
@@ -748,38 +790,8 @@ inline Tensor interpolate(const Tensor& input,
         std::vector<float> w;
 
         PT_DISPATCH_FLOATING_TYPES(x.dtype(), "interpolate", [&] {
-            const scalar_t* src = inp.data_ptr<scalar_t>();
-            scalar_t* dst = result.mutable_data_ptr<scalar_t>();
-            for (int64_t o = 0; o < outer; ++o) {
-                const int64_t ib = o * in_h * in_w, ob = o * out_h * out_w;
-                for (int64_t oh = 0; oh < out_h; ++oh) {
-                    const int64_t r0 = ib + ah.i0[oh] * in_w, r1 = ib + ah.i1[oh] * in_w;
-                    const double dh = ah.w1[oh];
-                    for (int64_t ow = 0; ow < out_w; ++ow) {
-                        const int64_t oi = ob + oh * out_w + ow;
-                        const int64_t c0 = aw.i0[ow], c1 = aw.i1[ow];
-                        if (!bilinear) {
-                            dst[oi] = src[r0 + c0];
-                            if (grad) { out_idx.push_back(oi); in_idx.push_back(r0 + c0); }
-                            continue;
-                        }
-                        const double dw = aw.w1[ow];
-                        const int64_t ii[4] = {r0 + c0, r0 + c1, r1 + c0, r1 + c1};
-                        const double ww[4] = {(1.0 - dh) * (1.0 - dw), (1.0 - dh) * dw,
-                                              dh * (1.0 - dw), dh * dw};
-                        double v = 0.0;
-                        for (int k = 0; k < 4; ++k) {
-                            v += ww[k] * static_cast<double>(src[ii[k]]);
-                            if (grad) {
-                                out_idx.push_back(oi);
-                                in_idx.push_back(ii[k]);
-                                w.push_back(static_cast<float>(ww[k]));
-                            }
-                        }
-                        dst[oi] = static_cast<scalar_t>(v);
-                    }
-                }
-            }
+            detail::interpolate_kernel(inp.data_ptr<scalar_t>(), result.mutable_data_ptr<scalar_t>(), outer, in_h, in_w, out_h, out_w,
+                                       ah, aw, bilinear, grad, out_idx, in_idx, w);
         });
         return nn::detail::attach_linear_map(result, x, std::move(out_idx), std::move(in_idx), std::move(w));
     });
@@ -877,6 +889,24 @@ inline Tensor grid_sample(const Tensor& input, const Tensor& grid,
 // Affine Grid — generate sampling grid from affine transformation matrix
 // ============================================================================
 
+namespace detail {
+// Rows (x, y, 1) of the untransformed grid. A function of its own: MSVC 2019 cannot compile it as a lambda in a lambda.
+template <typename T>
+void affine_base(T* b, int64_t N, int64_t H, int64_t W, bool align_corners) {
+    auto coord = [align_corners](int64_t i, int64_t n) -> T {
+        if (align_corners) return n > 1 ? static_cast<T>(2.0 * i / (n - 1) - 1.0) : T(0);
+        return static_cast<T>((2.0 * i + 1.0) / n - 1.0);
+    };
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t h = 0; h < H; ++h)
+            for (int64_t w = 0; w < W; ++w) {
+                *b++ = coord(w, W);
+                *b++ = coord(h, H);
+                *b++ = T(1);
+            }
+}
+} // namespace detail
+
 inline Tensor affine_grid(const Tensor& theta, const std::vector<int64_t>& size, bool align_corners = false) {
     namespace ag = torch::autograd;
     PT_CHECK_MSG(theta.dim() == 3 && theta.size(1) == 2 && theta.size(2) == 3,
@@ -890,18 +920,7 @@ inline Tensor affine_grid(const Tensor& theta, const std::vector<int64_t>& size,
         // grid = base [N, H*W, 3] @ theta^T [N, 3, 2]; base rows are (x, y, 1)
         Tensor base = at::empty({N, H * W, 3}, at::TensorOptions().dtype(th.dtype()));
         PT_DISPATCH_FLOATING_TYPES(th.dtype(), "affine_grid", [&] {
-            scalar_t* b = base.mutable_data_ptr<scalar_t>();
-            auto coord = [&](int64_t i, int64_t n) -> scalar_t {
-                if (align_corners) return n > 1 ? static_cast<scalar_t>(2.0 * i / (n - 1) - 1.0) : scalar_t(0);
-                return static_cast<scalar_t>((2.0 * i + 1.0) / n - 1.0);
-            };
-            for (int64_t n = 0; n < N; ++n)
-                for (int64_t h = 0; h < H; ++h)
-                    for (int64_t w = 0; w < W; ++w) {
-                        *b++ = coord(w, W);
-                        *b++ = coord(h, H);
-                        *b++ = scalar_t(1);
-                    }
+            detail::affine_base(base.mutable_data_ptr<scalar_t>(), N, H, W, align_corners);
         });
         Tensor tt = ag::transpose_autograd(th, 1, 2);
         tt = ag::reshape_autograd(tt, tt.sizes().vec());

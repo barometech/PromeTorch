@@ -302,6 +302,17 @@ TEST(NNFunctionalSpatial, PadConstant) {
     EXPECT_FLOAT_EQ(d[center], 1.0f);
 }
 
+TEST(NNFunctionalSpatial, PadOfASliceReadsTheSlice) {
+    // The slice starts inside its storage: its offset must be counted in elements.
+    const Tensor t = make_tensor({0, 1, 2, 3, 4, 5, 6, 7}, {4, 2}).narrow(0, 1, 2);
+    const Tensor c = F::pad(t, {1, 1}, "constant", 9.0f).contiguous(), r = F::pad(t, {1, 1}, "replicate").contiguous();
+    const float want_c[8] = {9, 2, 3, 9, 9, 4, 5, 9}, want_r[8] = {2, 2, 3, 3, 4, 4, 5, 5};
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_EQ(c.data_ptr<float>()[i], want_c[i]);
+        EXPECT_EQ(r.data_ptr<float>()[i], want_r[i]);
+    }
+}
+
 TEST(NNFunctionalSpatial, PadReflect) {
     // Input: [1, 1, 4, 4]
     Tensor input = at::randn({1, 1, 4, 4});

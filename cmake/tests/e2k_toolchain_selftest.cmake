@@ -36,7 +36,12 @@ if(DEFINED PT_TC_CASE)
             set(${_v} "")
         endif()
     endforeach()
-    set(ENV{PT_E2K_TEST_HOST_MODEL} "${PT_TC_HOST_MODEL}")   # всегда: не читать /proc/cpuinfo
+    # Всегда: не читать /proc/cpuinfo. Пустое значение CMake превращает в снятую переменную,
+    # и на настоящем Эльбрусе читалась модель хоста — неизвестную модель задаём словом.
+    if(NOT PT_TC_HOST_MODEL)
+        set(PT_TC_HOST_MODEL "unknown")
+    endif()
+    set(ENV{PT_E2K_TEST_HOST_MODEL} "${PT_TC_HOST_MODEL}")
     if(DEFINED PT_TC_ENV_MARCH)
         set(ENV{PT_E2K_MARCH} "${PT_TC_ENV_MARCH}")
     else()

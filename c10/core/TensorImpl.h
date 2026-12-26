@@ -440,7 +440,8 @@ public:
 
     template<typename T>
     T* data() const {
-        return storage_.data<T>() + storage_offset_;
+        if constexpr (std::is_void<T>::value) return data();   // the offset is in elements, void* has no size
+        else return storage_.data<T>() + storage_offset_;
     }
 
     void* data() const {
@@ -450,7 +451,8 @@ public:
 
     template<typename T>
     T* mutable_data() {
-        return storage_.mutable_data<T>() + storage_offset_;
+        if constexpr (std::is_void<T>::value) return data();
+        else return storage_.mutable_data<T>() + storage_offset_;
     }
 
     void* mutable_data() {

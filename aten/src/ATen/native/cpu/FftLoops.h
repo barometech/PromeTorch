@@ -233,7 +233,7 @@ enum class Form { Real, Complex, Half };   // Half: the spectrum of a real signa
 template <typename T>
 void transform(const T* in, Form in_form, int64_t outer, int64_t n_in, int64_t inner, int64_t n, bool inverse,
                T* out, int64_t n_out, bool complex_out) {
-    constexpr int64_t kLines = 16;
+    static constexpr int64_t kLines = 16;
     const auto plan = get_plan<T>(n);
     const int64_t used = std::min(n_in, in_form == Form::Half ? n / 2 + 1 : n), total = outer * inner;
     const T scale = inverse ? static_cast<T>(1.0 / static_cast<double>(n)) : T(1);

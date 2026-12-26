@@ -22,11 +22,14 @@
 #  include <cerrno>
 #  include <climits>
 #elif defined(_WIN32)
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <windows.h>
-#  include <synchapi.h>
+// Declared here: <windows.h> in a core header brings its macros (small, near, min, ERROR) into every
+// user's file and clashes with <winsock2.h>. The types are those of <synchapi.h>.
+#  include <cstddef>
+extern "C" {
+int __stdcall WaitOnAddress(volatile void* address, void* compare, size_t bytes, unsigned long ms);
+void __stdcall WakeByAddressAll(void* address);
+void __stdcall WakeByAddressSingle(void* address);
+}
 #  if defined(_MSC_VER)
 #    pragma comment(lib, "synchronization.lib")
 #  endif
@@ -48,7 +51,7 @@ inline void futex_wait(std::atomic<uint32_t>* addr, uint32_t expected) {
 #elif defined(_WIN32)
     uint32_t cmp = expected;
     WaitOnAddress(reinterpret_cast<volatile void*>(addr),
-                  &cmp, sizeof(cmp), INFINITE);
+                  &cmp, sizeof(cmp), 0xFFFFFFFFul);
 #else
     while (addr->load(std::memory_order_acquire) == expected) {
         std::this_thread::yield();

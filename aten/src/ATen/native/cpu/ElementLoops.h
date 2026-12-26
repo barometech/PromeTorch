@@ -141,7 +141,7 @@ inline Tensor repack_if_scattered(const Tensor& t, const Tensor& out) {
 template <typename Out, typename... In, typename Fn, size_t... I>
 void map_elements_impl(Tensor& out, int64_t grain, Fn& fn, const Tensor (&in)[sizeof...(In)],
                        std::index_sequence<I...> seq) {
-    constexpr int K = static_cast<int>(sizeof...(In)) + 1;
+    static constexpr int K = static_cast<int>(sizeof...(In)) + 1;   // static: MSVC needs it for the arrays in the lambda
     if (out.numel() == 0) return;
     const LoopNest<K> nest(out, in);
     Out* const out0 = static_cast<Out*>(out.data_ptr());

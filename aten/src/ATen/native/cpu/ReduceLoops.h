@@ -149,8 +149,8 @@ void extreme_dim(const T* in, T* values, int64_t* indices, const DimBlock& b, Im
             if (values) values[o] = best;
             if (indices) {
                 int64_t r = 0;
-                if (best == best) { while (!(base[r] == best)) ++r; }
-                else              { while (base[r] == base[r]) ++r; }
+                if (best == best) { while (r + 1 < b.n && !(base[r] == best)) ++r; }
+                else              { while (r + 1 < b.n && base[r] == base[r]) ++r; }
                 indices[o] = r;
             }
             return;

@@ -404,3 +404,42 @@ TEST(OpsExpansion, Atan2) {
     EXPECT_NEAR(r.data_ptr<float>()[0], static_cast<float>(M_PI / 4), 1e-5f);
     EXPECT_NEAR(r.data_ptr<float>()[1], static_cast<float>(M_PI), 1e-5f);
 }
+
+// P(i, then j) = p_i * p_j / (1 - p_i)
+TEST(Multinomial, DrawsWithoutReplacementFollowTheExactLaw) {
+    const double p[4] = {0.1, 0.2, 0.3, 0.4};
+    at::manual_seed(2024);
+    at::Tensor probs = at::empty({4});
+    for (int i = 0; i < 4; ++i) probs.mutable_data_ptr<float>()[i] = static_cast<float>(7.0 * p[i]);
+    const int rounds = 100000;
+    std::vector<int> count(16, 0);
+    for (int t = 0; t < rounds; ++t) {
+        const at::Tensor r = at::multinomial(probs, 2, false);
+        ++count[static_cast<size_t>(r.data_ptr<int64_t>()[0] * 4 + r.data_ptr<int64_t>()[1])];
+    }
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            const double exact = i == j ? 0.0 : p[i] * p[j] / (1.0 - p[i]);
+            EXPECT_NEAR(count[static_cast<size_t>(i * 4 + j)] / double(rounds), exact, 0.008) << i << ", " << j;
+        }
+    }
+}
+
+TEST(Multinomial, NeverDrawsAnImpossibleCategory) {
+    at::manual_seed(1);
+    at::Tensor probs = at::zeros({6});
+    probs.mutable_data_ptr<float>()[1] = 1.0f;
+    probs.mutable_data_ptr<float>()[4] = 3.0f;
+    const at::Tensor many = at::multinomial(probs, 20000, true);
+    int ones = 0;
+    for (int64_t i = 0; i < many.numel(); ++i) {
+        const int64_t k = many.data_ptr<int64_t>()[i];
+        ASSERT_TRUE(k == 1 || k == 4);
+        ones += k == 1;
+    }
+    EXPECT_NEAR(ones / 20000.0, 0.25, 0.02);
+    EXPECT_NO_THROW(at::multinomial(probs, 2, false));
+    EXPECT_THROW(at::multinomial(probs, 3, false), std::exception);
+    probs.mutable_data_ptr<float>()[0] = -1.0f;
+    EXPECT_THROW(at::multinomial(probs, 1, true), std::exception);
+}

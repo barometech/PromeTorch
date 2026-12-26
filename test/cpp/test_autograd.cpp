@@ -180,7 +180,7 @@ TEST(AutogradTest, LogBackward) {
 
 TEST(AutogradTest, SinCosBackward) {
     // y = sin(x), dy/dx = cos(x)
-    Tensor x = tensor({0.0f, static_cast<float>(M_PI/2), static_cast<float>(M_PI)});
+    Tensor x = tensor({0.0f, 1.57079632679489661923f, 3.14159265358979323846f});
     x.set_requires_grad(true);
 
     Tensor y = sin_autograd(x);

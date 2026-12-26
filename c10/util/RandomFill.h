@@ -62,9 +62,9 @@ private:
 // convert(words, out, count) turns count * WordsPerItem random words into `count` values.
 template <int WordsPerItem, typename T, typename Convert>
 void random_fill(T* data, int64_t n, uint64_t key, Convert convert) {
-    constexpr int64_t kBlock = 1024;
+    static constexpr int64_t kBlock = 1024;   // static: MSVC needs it for the array in the lambda
     auto run = [&](int64_t begin, int64_t end) {
-        alignas(64) uint32_t words[kBlock * WordsPerItem];
+        alignas(16) uint32_t words[kBlock * WordsPerItem];
         for (int64_t b = begin; b < end; ++b) {
             const int64_t count = std::min(kBlock, n - b * kBlock);
             RandomLanes(key, static_cast<uint64_t>(b)).fill(words, (count * WordsPerItem + 7) / 8 * 8);
@@ -105,7 +105,7 @@ inline void uniform_fill(double* data, int64_t n, double low, double high, uint6
 // Normal(mean, std), Box-Muller. The radius uses a full 32-bit (float) / 53-bit (double) uniform.
 template <typename T>
 void normal_fill(T* data, int64_t n, double mean, double std, uint64_t key) {
-    constexpr int kWords = sizeof(T) == 4 ? 1 : 2;
+    static constexpr int kWords = sizeof(T) == 4 ? 1 : 2;
     const T m = static_cast<T>(mean), s = static_cast<T>(std), tau = static_cast<T>(6.283185307179586476925286766559);
     random_fill<kWords>(data, n, key, [=](const uint32_t* w, T* out, int64_t count) {
         for (int64_t i = 0; i < count; i += 2) {

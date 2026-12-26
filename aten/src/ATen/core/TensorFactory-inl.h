@@ -381,7 +381,15 @@ PT_OPS_API void set_rng_state(const Tensor& state) {
 // Multinomial — sample from probability distribution
 // ============================================================================
 
+#ifdef PT_USE_CUDA
+inline Tensor to_cpu(const Tensor& tensor);
+inline Tensor to_cuda_like(const Tensor& tensor, const Tensor& ref);
+#endif
+
 PT_OPS_API Tensor multinomial(const Tensor& probs, int64_t num_samples, bool replacement) {
+#ifdef PT_USE_CUDA
+    if (probs.is_cuda()) return to_cuda_like(multinomial(to_cpu(probs), num_samples, replacement), probs);
+#endif
     PT_CHECK_MSG(probs.dim() == 1 || probs.dim() == 2,
         "multinomial: probs must be 1D or 2D");
 
@@ -416,50 +424,42 @@ PT_OPS_API Tensor multinomial(const Tensor& probs, int64_t num_samples, bool rep
         for (int64_t b = 0; b < batch; ++b) {
             const scalar_t* row = p_data + b * n_categories;
 
-            // Build CDF
-            std::vector<double> cdf(n_categories);
-            cdf[0] = static_cast<double>(row[0]);
-            for (int64_t j = 1; j < n_categories; ++j) {
-                cdf[j] = cdf[j - 1] + static_cast<double>(row[j]);
+            std::vector<double> cdf(n_categories);   // running sum of the weights
+            double total = 0.0;
+            int64_t possible = 0;
+            for (int64_t j = 0; j < n_categories; ++j) {
+                const double w = static_cast<double>(row[j]);
+                PT_CHECK_MSG(w >= 0 && std::isfinite(w),
+                    "multinomial: probability tensor contains either inf, nan or element < 0");
+                possible += w > 0;
+                cdf[j] = total += w;
             }
-            // Normalize
-            double total = cdf[n_categories - 1];
-            // A02: an all-zero (or non-finite) row used to be sampled silently from an
-            // unnormalized all-zero CDF; PyTorch rejects it.
             PT_CHECK_MSG(total > 0 && std::isfinite(total),
                 "multinomial: invalid multinomial distribution (sum of probabilities <= 0)");
-            for (auto& c : cdf) c /= total;
+            int64_t* draws = out_data + b * num_samples;
 
-            std::vector<bool> used(n_categories, false);
-
-            for (int64_t s = 0; s < num_samples; ++s) {
-                double u = udist(gen.engine());
-
-                // Binary search in CDF
-                int64_t lo = 0, hi = n_categories;
-                while (lo < hi) {
-                    int64_t mid = lo + (hi - lo) / 2;
-                    double cdf_val = cdf[mid];
-                    // For no-replacement, skip used entries
-                    if (!replacement && used[mid]) {
-                        lo = mid + 1;
-                        continue;
-                    }
-                    if (cdf_val < u) lo = mid + 1;
-                    else hi = mid;
+            if (replacement) {
+                for (int64_t s = 0; s < num_samples; ++s) {
+                    // The first category whose running sum exceeds u: never one of probability 0.
+                    const double u = udist(gen.engine()) * total;
+                    int64_t k = std::upper_bound(cdf.begin(), cdf.end(), u) - cdf.begin();
+                    if (k == n_categories) while (row[--k] == scalar_t(0)) {}   // u rounded up to total
+                    draws[s] = k;
                 }
-
-                if (!replacement) {
-                    // Simple approach: sample with replacement then reject
-                    int64_t idx = lo < n_categories ? lo : n_categories - 1;
-                    while (used[idx] && idx < n_categories - 1) idx++;
-                    while (used[idx] && idx > 0) idx--;
-                    used[idx] = true;
-                    out_data[b * num_samples + s] = idx;
-                } else {
-                    out_data[b * num_samples + s] = lo < n_categories ? lo : n_categories - 1;
-                }
+                continue;
             }
+            PT_CHECK_MSG(possible >= num_samples, "multinomial: cannot draw ", num_samples,
+                " samples without replacement from ", possible, " categories with a non-zero probability");
+            // Exponential clocks: the categories in the order in which clocks of rate w ring are exactly
+            // successive draws without replacement. Skipping the used entries of the running sum, as before,
+            // gave their mass to a neighbour.
+            std::vector<std::pair<double, int64_t>> clock;
+            clock.reserve(static_cast<size_t>(possible));
+            for (int64_t j = 0; j < n_categories; ++j) {
+                if (row[j] > scalar_t(0)) clock.emplace_back(-std::log1p(-udist(gen.engine())) / static_cast<double>(row[j]), j);
+            }
+            std::partial_sort(clock.begin(), clock.begin() + num_samples, clock.end());
+            for (int64_t s = 0; s < num_samples; ++s) draws[s] = clock[static_cast<size_t>(s)].second;
         }
     });
 

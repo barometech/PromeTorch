@@ -144,7 +144,7 @@ if(PT_USE_TUDA)
             add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:__AVX2__> $<$<COMPILE_LANGUAGE:CXX>:__FMA__>)
             # NOMINMAX prevents <windows.h> from defining min/max as macros,
             # which breaks std::min/std::max calls in headers.
-            add_compile_definitions(NOMINMAX)
+            add_compile_definitions(NOMINMAX _USE_MATH_DEFINES)   # M_PI
         endif()
     else()
         message(STATUS "TUDA: Unknown arch '${CMAKE_SYSTEM_PROCESSOR}' — Scalar fallback")
@@ -184,7 +184,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
     #
     # Table 6.2 p.74 shows -O3 vs -O3 -ffast: 1.05s → 0.69s (34% speedup)
     # on a benchmark that looks very similar to our inner loop shape.
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffast -faligned")
+    # -fno-finite-math-only: -ffast alone lets LCC fold x - x == 0 to true, so isfinite(inf) was true
+    # and the search for a NaN maximum ran off the end of the array.
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffast -fno-finite-math-only -faligned")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fprefetch -fcache-opt")
     # -mtune НЕ передаём вообще. -march уже задаёт target ISA, а названия
     # моделей в -mtune (elbrus-4c/8c/8c2/16c) разные у каждого LCC release.
@@ -1042,7 +1044,13 @@ if(PT_USE_NMQUAD)
     # NM QUAD backend — links against libnm_quad_load.so (real hardware)
     target_compile_definitions(aten_cpu PUBLIC PT_USE_NMQUAD)
     target_compile_definitions(c10 PUBLIC PT_USE_NMQUAD)
-    target_link_libraries(aten_cpu PUBLIC nm_quad_load)
+    # The driver library comes with the board; there is no emulator to fall back to.
+    find_library(NMQUAD_DRIVER nm_quad_load HINTS "${NMQUAD_SDK}/lib" "$ENV{NMQUAD_SDK}/lib" "${NMQUAD_SDK}")
+    if(NOT NMQUAD_DRIVER)
+        message(FATAL_ERROR "PT_USE_NMQUAD=ON needs the board driver libnm_quad_load, which was not found. "
+                            "Give its place with -DNMQUAD_SDK=<dir> or -DNMQUAD_DRIVER=<file>.")
+    endif()
+    target_link_libraries(aten_cpu PUBLIC "${NMQUAD_DRIVER}")
 endif()
 
 # ============================================================================

@@ -454,10 +454,10 @@ struct CompiledMicro {
 };
 
 inline void run_fused_chain(const std::vector<CompiledMicro>& chain,
-                            const float* __restrict__ base,
-                            float* __restrict__ out, int64_t n) {
+                            const float* PT_RESTRICT base,
+                            float* PT_RESTRICT out, int64_t n) {
     const size_t L = chain.size();
-    const CompiledMicro* __restrict__ ops = chain.data();
+    const CompiledMicro* PT_RESTRICT ops = chain.data();
 
     auto kernel = [&](int64_t start, int64_t end) {
         for (int64_t k = start; k < end; ++k) {
