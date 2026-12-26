@@ -162,7 +162,7 @@ endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/E2KIntrinsicChecks.cmake)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
-    message(STATUS "Elbrus E2K: enabling -O3, -ffast-math, LTO, EML BLAS")
+    message(STATUS "Elbrus E2K: enabling -O3, -ffast, EML BLAS")
 
     # Aggressive optimization: LCC VLIW scheduling benefits hugely from -O3
     # -ffast (below) subsumes -ffast-math so we don't add both.
@@ -198,10 +198,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
     else()
         message(STATUS "Elbrus E2K: -mtune не передан (LCC сам подберёт под -march)")
     endif()
-    # -frestrict-all applies __restrict to every pointer declared in the TU,
-    # including vector-intrinsic contexts where -frestrict-params alone is
-    # ignored. Upgrade from params-only.
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -frestrict-all")
+    # Never add -frestrict-all / -frestrict-params here: they declare that no two
+    # pointers alias, which is false for ordinary C++. With LCC 1.26 on E2S even
+    # std::vector<std::thread> + join() died with "Invalid argument" (c10_tests).
+    # Hot loops that do satisfy it say so with __restrict.
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fswp-maxopers=800")
     # Intentionally NOT using -fwhole / -fwhole-shared. Both produce .o files
     # in LCC's internal EIR format which the system `ld` cannot link:

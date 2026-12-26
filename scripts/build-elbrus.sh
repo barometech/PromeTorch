@@ -49,7 +49,7 @@ Env:
   PT_E2K_MARCH=elbrus-vN       override -march (default — auto-detect)
   PT_E2K_MTUNE=elbrus-8c2      override -mtune (по умолчанию не передаётся)
   PT_BUILD_DIR=path            build dir (default: build_elbrus/)
-  PT_TARGETS="..."             список targets
+  PT_TARGETS="..."             список targets (all — всё)
   PT_JOBS=N                    параллельность сборки
   PT_RECONFIGURE=1             принудительный re-configure
   PT_USE_EML_BLAS=OFF          то же что --no-eml
@@ -358,10 +358,15 @@ fi
 # цели собраны в одну — pt_bundle (конец CMakeLists.txt).
 JOBS="${PT_JOBS:-$(nproc)}"
 echo "[build] Targets: $TARGETS · jobs=$JOBS"
-cmake . -DPT_BUNDLE="$(echo $TARGETS | tr ' ' ';')" > "$BUILD_DIR/pt_bundle.log" 2>&1 || {
-    cat "$BUILD_DIR/pt_bundle.log"; exit 1; }
+if [ "$TARGETS" = all ]; then
+    BUNDLE=all
+else
+    BUNDLE=pt_bundle
+    cmake . -DPT_BUNDLE="$(echo $TARGETS | tr ' ' ';')" > "$BUILD_DIR/pt_bundle.log" 2>&1 || {
+        cat "$BUILD_DIR/pt_bundle.log"; exit 1; }
+fi
 
-if ! cmake --build . --target pt_bundle --parallel "$JOBS"; then
+if ! cmake --build . --target "$BUNDLE" --parallel "$JOBS"; then
     echo
     echo "ERROR: сборка упала. Проверь логи в $BUILD_DIR/CMakeFiles/*.dir/"
     echo "       Полный вывод CMake configure: $BUILD_DIR/pt_cmake.log"
