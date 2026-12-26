@@ -1,5 +1,6 @@
 #pragma once
 
+#include "torch/csrc/autograd/functions/CuDNNBackward.h"
 #include "torch/nn/module.h"
 #include "torch/nn/init.h"
 #include "torch/amp/autocast.h"
@@ -426,9 +427,23 @@ public:
                     static_cast<int>(groups_)
                 );
             }
-            // Training: the CUDA/cuDNN kernels above have no backward wired here
-            // (input/weight gradients were lost). Compute on the host with
-            // graph-preserving copies until the cuDNN backward is connected.
+#ifdef PT_USE_CUDNN
+            const auto room = [&](int i) {
+                return input.size(i + 2) + 2 * padding_[i] - dilation_[i] * (kernel_size_[i] - 1) - 1;
+            };
+            if (input.dtype() == c10::ScalarType::Float && W.dtype() == input.dtype() && W.device() == input.device() &&
+                input.numel() > 0 && room(0) >= 0 && room(1) >= 0) {
+                const Tensor x = input.contiguous().detach(), w = W.contiguous().detach();
+                const c10::cuda::CUDAGuard guard(input.device().index());
+                Tensor y = at::cudnn::cudnn_convolution_forward(x, w, padding_[0], padding_[1], stride_[0], stride_[1],
+                                                                dilation_[0], dilation_[1], groups_);
+                if (bias_tensor.defined()) y = y.add(bias_tensor.detach().view({1, out_channels_, 1, 1}));
+                return torch::autograd::attach_cudnn_node(
+                    y.detach(), std::make_shared<torch::autograd::CudnnConv2dBackward>(x, w, stride_, padding_, dilation_, groups_),
+                    {input, W, bias_tensor});
+            }
+#endif
+            // Other dtypes, or no cuDNN: compute on the host with graph-preserving copies.
             Tensor y = detail::conv_cpu("conv2d", detail::conv_host(input), detail::conv_host(W),
                                         detail::conv_host(bias_tensor), in_channels_, out_channels_,
                                         groups_, kernel_size_, stride_, padding_, dilation_);

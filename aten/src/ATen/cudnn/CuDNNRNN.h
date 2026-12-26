@@ -25,16 +25,14 @@
 // - Reserve space is produced by forward-training and consumed by
 //   backward; caller must keep it alive between the two calls.
 //
-// Thread safety: handle is thread_local via CuDNNHandle. Workspace is
-// a process-wide singleton (WorkspaceManager) — do not call forward
-// concurrently on the same handle.
+// Thread safety: the handle is thread_local (CuDNNHandle), the workspace belongs to one call.
 // ============================================================================
 
 #ifdef PT_USE_CUDA
 #ifdef PT_USE_CUDNN
 
 #include "aten/src/ATen/cudnn/CuDNNHandle.h"
-#include "aten/src/ATen/cudnn/CuDNNConvolution.h"   // WorkspaceManager
+#include "aten/src/ATen/cudnn/CuDNNConvolution.h"   // Workspace
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 
@@ -300,7 +298,8 @@ inline std::tuple<Tensor, Tensor, Tensor, Tensor> cudnn_rnn_forward(
     size_t workspace_bytes = 0;
     CUDNN_CHECK(cudnnGetRNNWorkspaceSize(
         handle, rnn_desc.get(), seq_len, x_descs.data(), &workspace_bytes));
-    void* workspace = WorkspaceManager::instance().get(workspace_bytes);
+    Workspace scratch(workspace_bytes, input.device());
+    void* workspace = scratch.data();
 
     Tensor reserve;
     size_t reserve_bytes = 0;
@@ -435,7 +434,8 @@ inline std::tuple<Tensor, Tensor, Tensor, Tensor> cudnn_rnn_backward(
     size_t workspace_bytes = 0;
     CUDNN_CHECK(cudnnGetRNNWorkspaceSize(
         handle, rnn_desc.get(), seq_len, x_descs.data(), &workspace_bytes));
-    void* workspace = WorkspaceManager::instance().get(workspace_bytes);
+    Workspace scratch(workspace_bytes, input.device());
+    void* workspace = scratch.data();
 
     size_t reserve_bytes = reserve.numel() * sizeof(float);
     void*  reserve_ptr   = reserve.mutable_data_ptr<void>();

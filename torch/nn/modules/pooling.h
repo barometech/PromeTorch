@@ -1,5 +1,6 @@
 #pragma once
 
+#include "torch/csrc/autograd/functions/CuDNNBackward.h"
 #include "aten/src/ATen/native/cpu/ReduceLoops.h"
 #include "torch/nn/module.h"
 #include "torch/nn/modules/autograd_helpers.h"
@@ -375,6 +376,20 @@ public:
                     static_cast<int>(padding_[0]), static_cast<int>(padding_[1])
                 );
             }
+#ifdef PT_USE_CUDNN
+            if (detail::pool_needs_grad(input) && !ceil_mode_ && dilation_[0] == 1 && dilation_[1] == 1 &&
+                input.dtype() == c10::ScalarType::Float && input.dim() == 4 && input.numel() > 0 &&
+                input.size(2) + 2 * padding_[0] >= kernel_size_[0] && input.size(3) + 2 * padding_[1] >= kernel_size_[1] &&
+                2 * padding_[0] <= kernel_size_[0] && 2 * padding_[1] <= kernel_size_[1]) {
+                const Tensor x = input.contiguous().detach();
+                const c10::cuda::CUDAGuard guard(input.device().index());
+                Tensor y = at::cudnn::cudnn_max_pool2d_forward(x, kernel_size_[0], kernel_size_[1], stride_[0], stride_[1],
+                                                               padding_[0], padding_[1]);
+                return torch::autograd::attach_cudnn_node(
+                    y, std::make_shared<torch::autograd::CudnnMaxPool2dBackward>(x, y.detach(), kernel_size_, stride_, padding_),
+                    {input});
+            }
+#endif
             return detail::pool_on_host(input, [&](const Tensor& x) {
                 return detail::max_pool2d_cpu(x, kernel_size_, stride_, padding_, dilation_, ceil_mode_);
             });

@@ -10,6 +10,7 @@
 #include "aten/src/ATen/cudnn/CuDNNHandle.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
+#include <algorithm>
 #include <vector>
 #include <unordered_map>
 
@@ -17,38 +18,19 @@ namespace at {
 namespace cudnn {
 
 // ============================================================================
-// Workspace Manager
+// Workspace
 // ============================================================================
-// Manages GPU workspace memory for cuDNN algorithms
-
-class WorkspaceManager {
+// Scratch memory of one cuDNN call. It comes from the caching allocator of the given device and goes back to it
+// when the holder is destroyed: the next user is on the same stream, hence after this call.
+class Workspace {
 public:
-    static WorkspaceManager& instance() {
-        static WorkspaceManager mgr;
-        return mgr;
-    }
-
-    void* get(size_t size) {
-        if (size > workspace_size_) {
-            if (workspace_) {
-                cudaFree(workspace_);
-            }
-            cudaMalloc(&workspace_, size);
-            workspace_size_ = size;
-        }
-        return workspace_;
-    }
-
-    ~WorkspaceManager() {
-        if (workspace_) {
-            cudaFree(workspace_);
-        }
-    }
+    Workspace(size_t bytes, const c10::Device& device)
+        : memory_(at::empty({static_cast<int64_t>(std::max<size_t>(bytes, 1))},
+                            TensorOptions().dtype(c10::ScalarType::Byte).device(device))) {}
+    void* data() { return memory_.mutable_data_ptr(); }
 
 private:
-    WorkspaceManager() : workspace_(nullptr), workspace_size_(0) {}
-    void* workspace_;
-    size_t workspace_size_;
+    Tensor memory_;
 };
 
 // ============================================================================
@@ -125,7 +107,8 @@ inline Tensor cudnn_convolution_forward(
     size_t workspaceSize = perfResults[0].memory;
 
     // Get workspace
-    void* workspace = WorkspaceManager::instance().get(workspaceSize);
+    Workspace scratch(workspaceSize, input.device());
+    void* workspace = scratch.data();
 
     // Perform convolution
     float alpha = 1.0f, beta = 0.0f;
@@ -215,7 +198,8 @@ inline Tensor cudnn_convolution_backward_data(
     cudnnConvolutionBwdDataAlgo_t algo = perfResults[0].algo;
     size_t workspaceSize = perfResults[0].memory;
 
-    void* workspace = WorkspaceManager::instance().get(workspaceSize);
+    Workspace scratch(workspaceSize, grad_output.device());
+    void* workspace = scratch.data();
 
     float alpha = 1.0f, beta = 0.0f;
     CUDNN_CHECK(cudnnConvolutionBackwardData(
@@ -304,7 +288,8 @@ inline Tensor cudnn_convolution_backward_filter(
     cudnnConvolutionBwdFilterAlgo_t algo = perfResults[0].algo;
     size_t workspaceSize = perfResults[0].memory;
 
-    void* workspace = WorkspaceManager::instance().get(workspaceSize);
+    Workspace scratch(workspaceSize, input.device());
+    void* workspace = scratch.data();
 
     float alpha = 1.0f, beta = 0.0f;
     CUDNN_CHECK(cudnnConvolutionBackwardFilter(
@@ -393,7 +378,8 @@ inline Tensor cudnn_convolution_bias_activation(
 
     cudnnConvolutionFwdAlgo_t algo = perfResults[0].algo;
     size_t workspaceSize = perfResults[0].memory;
-    void* workspace = WorkspaceManager::instance().get(workspaceSize);
+    Workspace scratch(workspaceSize, input.device());
+    void* workspace = scratch.data();
 
     float alpha1 = 1.0f, alpha2 = 1.0f;
 

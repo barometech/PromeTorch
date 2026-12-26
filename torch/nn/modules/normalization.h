@@ -1,5 +1,6 @@
 #pragma once
 
+#include "torch/csrc/autograd/functions/CuDNNBackward.h"
 #include "torch/nn/module.h"
 #include "torch/nn/modules/autograd_helpers.h"
 #include "torch/csrc/autograd/autograd.h"
@@ -389,7 +390,24 @@ public:
                         input, gamma, beta, rm, rv, static_cast<float>(eps_));
                 }
             }
-            // Gradient required (or training without cuDNN): host computation with a
+#ifdef PT_USE_CUDNN
+            const auto here = [&](const Tensor& t) {
+                return t.is_cuda() && t.device() == input.device() && t.dtype() == c10::ScalarType::Float;
+            };
+            if (update && here(input) && input.dim() == 4 && input.size(1) == num_features_ && input.numel() > num_features_ &&
+                eps_ >= 1e-5 && here(rm_buf->data()) && here(rv_buf->data()) && (!affine_ || (here(w) && here(b)))) {
+                const Tensor x = input.contiguous().detach();
+                const Tensor gamma = affine_ ? w.contiguous().detach() : at::to_cuda_like(at::ones({num_features_}), input);
+                const Tensor beta = affine_ ? b.contiguous().detach() : at::to_cuda_like(at::zeros({num_features_}), input);
+                const c10::cuda::CUDAGuard guard(input.device().index());
+                Tensor rm = rm_buf->data(), rv = rv_buf->data();
+                auto [y, mean, inv_var] = at::cudnn::cudnn_batch_norm_forward_training(x, gamma, beta, rm, rv, momentum_, eps_);
+                return torch::autograd::attach_cudnn_node(
+                    y, std::make_shared<torch::autograd::CudnnBatchNorm2dBackward>(x, gamma, mean, inv_var, eps_, affine_),
+                    {input, affine_ ? w : Tensor(), affine_ ? b : Tensor()});
+            }
+#endif
+            // Other dtypes, or no cuDNN: host computation with a
             // graph-preserving bounce; running statistics are written back.
             const c10::Device host(c10::DeviceType::CPU);
             Tensor rm = rm_buf ? detail::copy_to_device(rm_buf->data(), host) : Tensor();
