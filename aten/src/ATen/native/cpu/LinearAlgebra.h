@@ -7,6 +7,7 @@
 #include "aten/src/ATen/native/cpu/MathOps.h"
 #include "aten/src/ATen/native/cpu/ShapeOps.h"
 #include "aten/src/ATen/native/cpu/PromeBLAS.h"
+#include "aten/src/ATen/native/cpu/LuLoops.h"
 #include "aten/src/ATen/native/cpu/hot_loops.h"
 #ifdef PT_USE_NMQUAD
 #include "aten/src/ATen/nmquad/NMQuadOps.h"
@@ -871,44 +872,9 @@ inline LUResult lu(const Tensor& self) {
     Tensor A = self.contiguous().clone();
     int64_t n = A.size(0);
 
-    // Initialize permutation as identity
-    std::vector<int64_t> perm(n);
-    std::iota(perm.begin(), perm.end(), 0);
-
+    std::vector<int64_t> perm;
     PT_DISPATCH_FLOATING_TYPES(A.dtype(), "lu", [&] {
-        scalar_t* data = A.mutable_data_ptr<scalar_t>();
-
-        for (int64_t k = 0; k < n; ++k) {
-            // Find pivot
-            int64_t max_row = k;
-            scalar_t max_val = std::abs(data[k * n + k]);
-            for (int64_t i = k + 1; i < n; ++i) {
-                scalar_t val = std::abs(data[i * n + k]);
-                if (val > max_val) {
-                    max_val = val;
-                    max_row = i;
-                }
-            }
-
-            // Swap rows
-            if (max_row != k) {
-                std::swap(perm[k], perm[max_row]);
-                for (int64_t j = 0; j < n; ++j) {
-                    std::swap(data[k * n + j], data[max_row * n + j]);
-                }
-            }
-
-            // Check for singularity
-            if (std::abs(data[k * n + k]) < 1e-12) continue;
-
-            // Eliminate below
-            for (int64_t i = k + 1; i < n; ++i) {
-                data[i * n + k] /= data[k * n + k];
-                for (int64_t j = k + 1; j < n; ++j) {
-                    data[i * n + j] -= data[i * n + k] * data[k * n + j];
-                }
-            }
-        }
+        detail::lu_factor(A.mutable_data_ptr<scalar_t>(), n, perm);
     });
 
     // Extract L, U, P
@@ -942,61 +908,14 @@ inline LUResult lu(const Tensor& self) {
 // A^{-1} = solve(A, I)
 // ============================================================================
 
+inline Tensor solve(const Tensor& A, const Tensor& b);
+
 inline Tensor inverse(const Tensor& self) {
     PT_HOST_FALLBACK(inverse, self);
     PT_CHECK_MSG(self.dim() == 2, "inverse requires 2D tensor");
     PT_CHECK_MSG(self.size(0) == self.size(1), "inverse requires square matrix");
 
-    int64_t n = self.size(0);
-    auto lu_r_ = lu(self);
-    Tensor L = lu_r_.L; Tensor U = lu_r_.U; Tensor P = lu_r_.P;
-
-    Tensor result = zeros({n, n}, TensorOptions().dtype(self.dtype()));
-
-    PT_DISPATCH_FLOATING_TYPES(self.dtype(), "inverse", [&] {
-        const scalar_t* L_data = L.data_ptr<scalar_t>();
-        const scalar_t* U_data = U.data_ptr<scalar_t>();
-        const scalar_t* P_data = P.data_ptr<scalar_t>();
-        scalar_t* res_data = result.mutable_data_ptr<scalar_t>();
-
-        // Solve AX = I column by column
-        // PA = LU, so AX = I => LU X = P I = P
-        for (int64_t col = 0; col < n; ++col) {
-            // b = P * e_col
-            std::vector<scalar_t> b(n, 0);
-            for (int64_t i = 0; i < n; ++i) {
-                for (int64_t j = 0; j < n; ++j) {
-                    if (j == col) b[i] += P_data[i * n + j];
-                }
-            }
-
-            // Forward substitution: Ly = b
-            std::vector<scalar_t> y(n);
-            for (int64_t i = 0; i < n; ++i) {
-                scalar_t sum = b[i];
-                for (int64_t j = 0; j < i; ++j) {
-                    sum -= L_data[i * n + j] * y[j];
-                }
-                y[i] = sum; // L has unit diagonal
-            }
-
-            // Backward substitution: Ux = y
-            std::vector<scalar_t> x(n);
-            for (int64_t i = n - 1; i >= 0; --i) {
-                scalar_t sum = y[i];
-                for (int64_t j = i + 1; j < n; ++j) {
-                    sum -= U_data[i * n + j] * x[j];
-                }
-                x[i] = sum / U_data[i * n + i];
-            }
-
-            for (int64_t i = 0; i < n; ++i) {
-                res_data[i * n + col] = x[i];
-            }
-        }
-    });
-
-    return result;
+    return solve(self, eye(self.size(0), self.size(0), TensorOptions().dtype(self.dtype())));
 }
 
 // ============================================================================
@@ -1023,48 +942,21 @@ inline Tensor solve(const Tensor& A, const Tensor& b) {
     PT_CHECK_MSG(B.size(0) == n, "solve: dimensions mismatch");
 
     int64_t nrhs = B.size(1);
-    auto lu_ra_ = lu(A);
-    Tensor L = lu_ra_.L; Tensor U = lu_ra_.U; Tensor P = lu_ra_.P;
-
-    Tensor result = zeros({n, nrhs}, TensorOptions().dtype(A.dtype()));
+    Tensor result = empty({n, nrhs}, TensorOptions().dtype(A.dtype()));
+    Tensor factors = A.contiguous().clone();
+    const Tensor rhs = B.contiguous();
 
     PT_DISPATCH_FLOATING_TYPES(A.dtype(), "solve", [&] {
-        const scalar_t* L_data = L.data_ptr<scalar_t>();
-        const scalar_t* U_data = U.data_ptr<scalar_t>();
-        const scalar_t* P_data = P.data_ptr<scalar_t>();
-        Tensor B_contig = B.contiguous();
-        const scalar_t* B_data = B_contig.data_ptr<scalar_t>();
-        scalar_t* res_data = result.mutable_data_ptr<scalar_t>();
-
-        for (int64_t col = 0; col < nrhs; ++col) {
-            // Pb
-            std::vector<scalar_t> pb(n, 0);
-            for (int64_t i = 0; i < n; ++i) {
-                for (int64_t j = 0; j < n; ++j) {
-                    pb[i] += P_data[i * n + j] * B_data[j * nrhs + col];
-                }
-            }
-
-            // Forward substitution: Ly = Pb
-            std::vector<scalar_t> y(n);
-            for (int64_t i = 0; i < n; ++i) {
-                scalar_t s = pb[i];
-                for (int64_t j = 0; j < i; ++j) s -= L_data[i * n + j] * y[j];
-                y[i] = s;
-            }
-
-            // Backward substitution: Ux = y
-            std::vector<scalar_t> x(n);
-            for (int64_t i = n - 1; i >= 0; --i) {
-                scalar_t s = y[i];
-                for (int64_t j = i + 1; j < n; ++j) s -= U_data[i * n + j] * x[j];
-                x[i] = s / U_data[i * n + i];
-            }
-
-            for (int64_t i = 0; i < n; ++i) {
-                res_data[i * nrhs + col] = x[i];
-            }
+        scalar_t* a = factors.mutable_data_ptr<scalar_t>();
+        const scalar_t* from = rhs.data_ptr<scalar_t>();
+        scalar_t* x = result.mutable_data_ptr<scalar_t>();
+        std::vector<int64_t> perm;
+        detail::lu_factor(a, n, perm);
+        for (int64_t i = 0; i < n; ++i) {
+            PT_CHECK_MSG(a[i * n + i] != scalar_t(0), "linalg.solve: The matrix is singular (U[", i, ",", i, "] is exactly zero).");
+            std::copy(from + perm[static_cast<size_t>(i)] * nrhs, from + (perm[static_cast<size_t>(i)] + 1) * nrhs, x + i * nrhs);
         }
+        detail::lu_solve(a, n, x, nrhs);
     });
 
     return is_vector ? result.squeeze(1) : result;
@@ -1080,52 +972,16 @@ inline Tensor det(const Tensor& self) {
     PT_CHECK_MSG(self.dim() == 2, "det requires 2D tensor");
     PT_CHECK_MSG(self.size(0) == self.size(1), "det requires square matrix");
 
-    auto lu_r_ = lu(self);
-    Tensor L = lu_r_.L; Tensor U = lu_r_.U; Tensor P = lu_r_.P;
-    int64_t n = self.size(0);
-
+    const int64_t n = self.size(0);
+    Tensor factors = self.contiguous().clone();
     Tensor result = zeros({}, TensorOptions().dtype(self.dtype()));
 
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "det", [&] {
-        const scalar_t* U_data = U.data_ptr<scalar_t>();
-        const scalar_t* P_data = P.data_ptr<scalar_t>();
-
-        // Product of diagonal of U
-        scalar_t prod = 1;
-        for (int64_t i = 0; i < n; ++i) {
-            prod *= U_data[i * n + i];
-        }
-
-        // Sign of permutation: count swaps
-        // Extract permutation vector from P matrix
-        std::vector<int64_t> perm(n);
-        for (int64_t i = 0; i < n; ++i) {
-            for (int64_t j = 0; j < n; ++j) {
-                if (static_cast<double>(P_data[i * n + j]) > 0.5) {
-                    perm[i] = j;
-                    break;
-                }
-            }
-        }
-
-        // Count inversions (number of swaps)
-        int swaps = 0;
-        std::vector<bool> visited(n, false);
-        for (int64_t i = 0; i < n; ++i) {
-            if (!visited[i]) {
-                int64_t j = i;
-                int cycle_len = 0;
-                while (!visited[j]) {
-                    visited[j] = true;
-                    j = perm[j];
-                    cycle_len++;
-                }
-                swaps += cycle_len - 1;
-            }
-        }
-
-        scalar_t sign = (swaps % 2 == 0) ? 1 : -1;
-        result.mutable_data_ptr<scalar_t>()[0] = sign * prod;
+        scalar_t* a = factors.mutable_data_ptr<scalar_t>();
+        std::vector<int64_t> perm;
+        scalar_t prod = static_cast<scalar_t>(detail::lu_factor(a, n, perm));   // sign of the permutation
+        for (int64_t i = 0; i < n; ++i) prod *= a[i * n + i];
+        result.mutable_data_ptr<scalar_t>()[0] = prod;
     });
 
     return result;

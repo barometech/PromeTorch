@@ -22,6 +22,29 @@ namespace at {
 namespace native {
 namespace detail {
 
+// Large blocks are shared by the pool: the part a thread writes is then in its core's cache for
+// the next operator.
+constexpr int64_t kSerialBytes = int64_t(1) << 17;
+
+inline void copy_bytes(void* dst, const void* src, size_t nbytes) {
+    const int64_t n = static_cast<int64_t>(nbytes);
+    if (n == 0) return;   // memcpy of null pointers is undefined
+    if (n <= kSerialBytes) { std::memcpy(dst, src, nbytes); return; }
+    c10::get_thread_pool().parallel_for(0, n, [&](int64_t b, int64_t e) {
+        std::memcpy(static_cast<char*>(dst) + b, static_cast<const char*>(src) + b, static_cast<size_t>(e - b));
+    }, /*min_grain=*/1);
+}
+
+template <typename T>
+void fill_elements(T* p, int64_t n, T value) {
+    if (n * static_cast<int64_t>(sizeof(T)) <= kSerialBytes) { std::fill(p, p + n, value); return; }
+    c10::get_thread_pool().parallel_for(0, n, [&](int64_t b, int64_t e) { std::fill(p + b, p + e, value); }, /*min_grain=*/1);
+}
+
+inline void zero_bytes(void* p, size_t nbytes) {
+    if (nbytes != 0) fill_elements(static_cast<unsigned char*>(p), static_cast<int64_t>(nbytes), static_cast<unsigned char>(0));
+}
+
 template <typename T>
 void strided_copy_elements(T* dst, const T* src, int64_t ndim, const int64_t* sizes,
                            const int64_t* dst_strides, const int64_t* src_strides) {
@@ -66,7 +89,45 @@ void strided_copy_elements(T* dst, const T* src, int64_t ndim, const int64_t* si
     int64_t outer = 1;
     for (const Dim& d : dims) outer *= d.n;
 
-    // One unit of work: one inner run, or kTile rows of a transposed pair.
+    // Inner runs: any range of elements is a unit of work, so one long run is shared too.
+    if (row.n == 1) {
+        auto run = [&](int64_t begin, int64_t end) {
+            for (int64_t pos = begin; pos < end;) {
+                int64_t rest = pos / inner.n;
+                const int64_t skip = pos % inner.n;
+                T* d0 = dst + skip * inner.d;
+                const T* s0 = src + skip * inner.s;
+                for (size_t i = dims.size(); i-- > 0;) {
+                    const int64_t at = rest % dims[i].n;
+                    rest /= dims[i].n;
+                    d0 += at * dims[i].d;
+                    s0 += at * dims[i].s;
+                }
+                // Walk the innermost outer dimension without recomputing the offsets.
+                const Dim step = dims.empty() ? Dim{1, 0, 0} : dims.back();
+                int64_t left = step.n - (pos / inner.n) % step.n, from = skip;
+                for (; left > 0 && pos < end; --left) {
+                    const int64_t n = std::min(inner.n - from, end - pos);
+                    if (dense) {
+                        std::memcpy(static_cast<void*>(d0), s0, static_cast<size_t>(n) * sizeof(T));
+                    } else if (inner.d == 1) {
+                        for (int64_t j = 0; j < n; ++j) d0[j] = s0[j * inner.s];
+                    } else {
+                        for (int64_t j = 0; j < n; ++j) d0[j * inner.d] = s0[j * inner.s];
+                    }
+                    pos += n;
+                    d0 += step.d - from * inner.d;
+                    s0 += step.s - from * inner.s;
+                    from = 0;
+                }
+            }
+        };
+        if (total * static_cast<int64_t>(sizeof(T)) <= kSerialBytes) run(0, total);
+        else c10::get_thread_pool().parallel_for(0, total, run, /*min_grain=*/1);
+        return;
+    }
+
+    // One unit of work: kTile rows of a transposed pair.
     auto run = [&](int64_t begin, int64_t end) {
         for (int64_t unit = begin; unit < end;) {
             int64_t rest = unit / tiles;
@@ -77,22 +138,6 @@ void strided_copy_elements(T* dst, const T* src, int64_t ndim, const int64_t* si
                 rest /= dims[i].n;
                 d0 += at * dims[i].d;
                 s0 += at * dims[i].s;
-            }
-            if (row.n == 1) {
-                // Walk the innermost outer dimension without recomputing the offsets.
-                const Dim step = dims.empty() ? Dim{1, 0, 0} : dims.back();
-                const int64_t count = std::min(end - unit, step.n - unit % step.n);
-                for (int64_t k = 0; k < count; ++k, d0 += step.d, s0 += step.s) {
-                    if (dense) {
-                        std::memcpy(static_cast<void*>(d0), s0, static_cast<size_t>(inner.n) * sizeof(T));
-                    } else if (inner.d == 1) {
-                        for (int64_t j = 0; j < inner.n; ++j) d0[j] = s0[j * inner.s];
-                    } else {
-                        for (int64_t j = 0; j < inner.n; ++j) d0[j * inner.d] = s0[j * inner.s];
-                    }
-                }
-                unit += count;
-                continue;
             }
             const int64_t r0 = (unit % tiles) * kTile, r1 = std::min(row.n, r0 + kTile);
             for (int64_t c0 = 0; c0 < inner.n; c0 += kTile) {
@@ -108,7 +153,7 @@ void strided_copy_elements(T* dst, const T* src, int64_t ndim, const int64_t* si
     };
 
     const int64_t units = outer * tiles;
-    if (total * static_cast<int64_t>(sizeof(T)) < (int64_t(1) << 18) || units == 1) {
+    if (total * static_cast<int64_t>(sizeof(T)) < 2 * kSerialBytes || units == 1) {
         run(0, units);
     } else {
         c10::get_thread_pool().parallel_for(0, units, run, /*min_grain=*/1);

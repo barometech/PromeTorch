@@ -51,6 +51,15 @@ void sgemm(int64_t M, int64_t K, int64_t N,
 // itself, and EML raises SIGILL outside the main thread.
 bool blas_runs_on_pool();
 
+// The register tile of the built-in GEMM, for kernels that build a packed operand themselves
+// (convolution unfolds straight into it). {0, 0} with a library BLAS.
+struct GemmTile { int64_t rows, cols; };
+GemmTile gemm_tile();
+// A [M, K] as groups of tile rows, each [K][rows]; needs M rounded up to a multiple of `rows`, times K.
+void pack_tile_rows(int64_t M, int64_t K, const float* A, int64_t lda, float* packed);
+// C [M, n] = rows @ panel + beta * C; panel is [K][cols], zero beyond column n <= cols.
+void gemm_tile_panel(int64_t M, int64_t K, int64_t n, const float* rows, const float* panel, float beta, float* C, int64_t ldc);
+
 // `batch` dense products [M,K] x [K,N].
 void sgemm_batch(int64_t batch, int64_t M, int64_t K, int64_t N, const float* A, const float* B, float* C);
 // C += A x B; element (i, j) of an operand is at i * rs + j * cs.

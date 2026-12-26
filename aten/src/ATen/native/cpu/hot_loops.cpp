@@ -7,6 +7,7 @@
 
 #include "aten/src/ATen/native/cpu/hot_loops.h"
 #include "aten/src/ATen/native/cpu/ReduceLoops.h"
+#include "aten/src/ATen/native/cpu/VecMath.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaGemm.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
@@ -508,6 +509,22 @@ bool blas_runs_on_pool() {
 #endif
 }
 
+GemmTile gemm_tile() {
+    return blas_runs_on_pool() ? GemmTile{tuda::blas::MR, tuda::blas::NR} : GemmTile{0, 0};
+}
+
+void pack_tile_rows(int64_t M, int64_t K, const float* A, int64_t lda, float* packed) {
+    tuda::blas::pack_a(M, K, A, lda, packed);
+}
+
+void gemm_tile_panel(int64_t M, int64_t K, int64_t n, const float* rows, const float* panel, float beta, float* C, int64_t ldc) {
+    constexpr int64_t MR = tuda::blas::MR, NR = tuda::blas::NR;
+    for (int64_t i = 0; i < M; i += MR, rows += K * MR) {
+        const int64_t m = std::min(MR, M - i);
+        tuda::blas::tile(m, n, K, rows, panel, C + i * ldc, ldc, 1.0f, beta);
+    }
+}
+
 void sgemm_batch(int64_t batch, int64_t M, int64_t K, int64_t N, const float* A, const float* B, float* C) {
     auto run = [&](int64_t b, int64_t e) {
         for (; b < e; ++b) sgemm(M, K, N, 1.0f, A + b * M * K, K, B + b * K * N, N, 0.0f, C + b * M * N, N);
@@ -994,33 +1011,30 @@ void cross_entropy_fused(const float* logits, const int64_t* targets,
     // exp() sees logit - max <= 0, so finite logits of any size cannot overflow. inf/NaN
     // logits give a NaN loss like PyTorch (clamping to +-88 hid them and returned wrong
     // losses for large finite logits).
-    float total_loss = 0.0f;
-    for (int64_t b = 0; b < batch; b++) {
-        const float* row = logits + b * classes;
-        float* grow = grad_out + b * classes;
-        int64_t tgt = targets[b];
-
-        const float mx = tuda::vec_max(row, classes);
-
-        // Compute exp(logit - max) and sum_exp
-        float sum_exp = 0;
-        for (int64_t c = 0; c < classes; c++) {
-            grow[c] = expf(row[c] - mx);
-            sum_exp += grow[c];
+    // grad_out may be null.
+    std::vector<double> losses(static_cast<size_t>(batch));
+    const float inv_batch = 1.0f / static_cast<float>(batch);
+    detail::parallel_units(batch, 4 * classes, [&](int64_t begin, int64_t end) {
+        std::vector<float> own(grad_out ? 0 : static_cast<size_t>(classes));
+        for (int64_t b = begin; b < end; ++b) {
+            const float* row = logits + b * classes;
+            float* e = grad_out ? grad_out + b * classes : own.data();
+            const int64_t t = targets[b];
+            const float mx = detail::fold_run<float>(row, classes, row[0],
+                [](float a, float v) { return detail::max_improves(v, a) ? v : a; });
+            PT_IVDEP
+            for (int64_t c = 0; c < classes; ++c) e[c] = vmath::exp(row[c] - mx);
+            const float sum = detail::fold_run<float>(e, classes, 0.0f, [](float a, float v) { return a + v; });
+            losses[static_cast<size_t>(b)] = static_cast<double>(mx - row[t] + std::log(sum));
+            if (!grad_out) continue;
+            const float scale = inv_batch / sum;   // (softmax - one_hot) / batch
+            for (int64_t c = 0; c < classes; ++c) e[c] *= scale;
+            e[t] -= inv_batch;
         }
-
-        // Softmax and gradient: (softmax - one_hot) / batch
-        float inv = 1.0f / sum_exp;
-        float inv_batch = 1.0f / (float)batch;
-        for (int64_t c = 0; c < classes; c++) {
-            float sm = grow[c] * inv;
-            grow[c] = (sm - (c == tgt ? 1.0f : 0.0f)) * inv_batch;
-        }
-
-        // Loss: -log(softmax[tgt]) = -(logit[tgt] - max - log(sum_exp))
-        total_loss += mx - row[tgt] + logf(sum_exp);
-    }
-    *loss_out = total_loss / (float)batch;
+    });
+    double total = 0.0;
+    for (double l : losses) total += l;
+    *loss_out = static_cast<float>(total / static_cast<double>(batch));
 }
 
 

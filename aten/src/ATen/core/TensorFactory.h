@@ -4,6 +4,8 @@
 #include "c10/core/TensorImpl.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/Device.h"
+#include "aten/src/ATen/native/cpu/StridedCopy.h"
+#include "c10/util/RandomFill.h"
 #include <random>
 #include <chrono>
 #include <cstring>
@@ -185,50 +187,22 @@ inline Tensor make_tensor(
 // Fill tensor with value
 template<typename T>
 void fill_tensor(Tensor& tensor, T value) {
-    T* data = tensor.mutable_data_ptr<T>();
-    int64_t n = tensor.numel();
-
-    #pragma omp parallel for if(n > 10000)
-    for (int64_t i = 0; i < n; ++i) {
-        data[i] = value;
-    }
+    native::detail::fill_elements(tensor.mutable_data_ptr<T>(), tensor.numel(), value);
 }
 
 // Fill tensor with uniform random values
 template<typename T>
 void fill_uniform(Tensor& tensor, T low, T high, Generator& gen) {
-    T* data = tensor.mutable_data_ptr<T>();
-    int64_t n = tensor.numel();
     std::lock_guard<std::mutex> lock(gen.mutex());
-
-    if constexpr (std::is_floating_point_v<T>) {
-        std::uniform_real_distribution<T> dist(low, high);
-        for (int64_t i = 0; i < n; ++i) {
-            data[i] = dist(gen.engine());
-        }
-    } else {
-        std::uniform_int_distribution<T> dist(low, high);
-        for (int64_t i = 0; i < n; ++i) {
-            data[i] = dist(gen.engine());
-        }
-    }
+    if constexpr (std::is_floating_point_v<T>) c10::uniform_fill(tensor.mutable_data_ptr<T>(), tensor.numel(), low, high, gen.engine()());
+    else c10::integer_fill(tensor.mutable_data_ptr<T>(), tensor.numel(), static_cast<int64_t>(low), static_cast<int64_t>(high) + 1, gen.engine()());
 }
 
 // Fill tensor with normal random values
 template<typename T>
 void fill_normal(Tensor& tensor, T mean, T std, Generator& gen) {
-    T* data = tensor.mutable_data_ptr<T>();
-    int64_t n = tensor.numel();
-
-    std::normal_distribution<double> dist(
-        static_cast<double>(mean),
-        static_cast<double>(std)
-    );
-
     std::lock_guard<std::mutex> lock(gen.mutex());
-    for (int64_t i = 0; i < n; ++i) {
-        data[i] = static_cast<T>(dist(gen.engine()));
-    }
+    c10::normal_fill(tensor.mutable_data_ptr<T>(), tensor.numel(), static_cast<double>(mean), static_cast<double>(std), gen.engine()());
 }
 
 } // namespace detail
@@ -280,7 +254,7 @@ inline Tensor zeros(
     Tensor result = empty(sizes, options);
 
     // Zero out memory (A02: an empty tensor has a null data pointer; memset(nullptr, 0, 0) is UB)
-    if (result.nbytes() > 0) std::memset(result.data_ptr(), 0, result.nbytes());
+    native::detail::zero_bytes(result.data_ptr(), result.nbytes());
 
     // Trust propagated from empty() — still float32 contiguous CPU
     return result;
@@ -385,13 +359,17 @@ inline Tensor arange(
 
     PT_DISPATCH_ALL_TYPES(options.dtype(), "arange", [&] {
         scalar_t* data = result.mutable_data_ptr<scalar_t>();
-        if constexpr (std::is_floating_point<scalar_t>::value) {
-            // start + i * step: a running sum accumulates one rounding error per element
-            for (int64_t i = 0; i < size; ++i) data[i] = static_cast<scalar_t>(start_d + static_cast<double>(i) * step_d);
-        } else {
-            const scalar_t first = start.to<scalar_t>(), delta = step.to<scalar_t>();
-            for (int64_t i = 0; i < size; ++i) data[i] = static_cast<scalar_t>(first + static_cast<scalar_t>(i) * delta);
-        }
+        const auto run = [&](int64_t begin, int64_t end) {
+            if constexpr (std::is_floating_point<scalar_t>::value) {
+                // start + i * step: a running sum accumulates one rounding error per element
+                for (int64_t i = begin; i < end; ++i) data[i] = static_cast<scalar_t>(start_d + static_cast<double>(i) * step_d);
+            } else {
+                const scalar_t first = start.to<scalar_t>(), delta = step.to<scalar_t>();
+                for (int64_t i = begin; i < end; ++i) data[i] = static_cast<scalar_t>(first + static_cast<scalar_t>(i) * delta);
+            }
+        };
+        if (size <= 32768) run(0, size);
+        else c10::get_thread_pool().parallel_for(0, size, run, /*min_grain=*/1);
     });
 
     return result;
@@ -564,20 +542,10 @@ inline Tensor randint(
 
     Tensor result = empty(sizes, options);
 
-    std::uniform_int_distribution<int64_t> dist(low, high - 1);
     auto& gen = Generator::getDefault();
-
-    // A02: write in the requested dtype. Values were stored through an int64_t* for every
-    // dtype, so randint(..., dtype=Float/Int) wrote 8 bytes per 4-byte element — a heap
-    // out-of-bounds write of numel*4 bytes — and produced garbage values. The RNG is consumed
-    // exactly as before (one draw per element), so Long results are unchanged.
     std::lock_guard<std::mutex> lock(gen.mutex());
     PT_DISPATCH_ALL_TYPES(result.dtype(), "randint", [&] {
-        scalar_t* data = result.mutable_data_ptr<scalar_t>();
-        int64_t n = result.numel();
-        for (int64_t i = 0; i < n; ++i) {
-            data[i] = static_cast<scalar_t>(dist(gen.engine()));
-        }
+        c10::integer_fill(result.mutable_data_ptr<scalar_t>(), result.numel(), low, high, gen.engine()());
     });
 
     return result;

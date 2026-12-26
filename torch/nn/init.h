@@ -19,10 +19,7 @@ namespace detail {
 inline void uniform_fill(float* data, int64_t n, double a, double b) {
     auto& gen = at::Generator::getDefault();
     std::lock_guard<std::mutex> lock(gen.mutex());
-    std::uniform_real_distribution<float> dist(static_cast<float>(a), static_cast<float>(b));
-    for (int64_t i = 0; i < n; ++i) {
-        data[i] = dist(gen.engine());
-    }
+    c10::uniform_fill(data, n, a, b, gen.engine()());
 }
 } // namespace detail
 
@@ -95,12 +92,7 @@ inline Tensor& normal_(Tensor& tensor, double mean = 0.0, double std = 1.0) {
 
     auto& gen = at::Generator::getDefault();
     std::lock_guard<std::mutex> lock(gen.mutex());
-    std::normal_distribution<float> dist(static_cast<float>(mean), static_cast<float>(std));
-
-    for (int64_t i = 0; i < n; ++i) {
-        data[i] = dist(gen.engine());
-    }
-
+    c10::normal_fill(data, n, mean, std, gen.engine()());
     return tensor;
 }
 

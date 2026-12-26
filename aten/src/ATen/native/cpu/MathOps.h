@@ -138,6 +138,15 @@ inline T integral_pow(T base, int64_t exp) {
     return static_cast<T>(r);
 }
 
+// The in-place loop can write self directly: same dtype, and `other` is either of the same shape or
+// broadcasts to self from another storage (its elements are read after some of self is written).
+inline bool writes_in_place(const Tensor& self, const Tensor& other) {
+    if (self.dtype() != other.dtype()) return false;
+    if (self.sizes() == other.sizes()) return true;
+    return other.dim() <= self.dim() && broadcast_shapes(self.sizes(), other.sizes()) == self.sizes().vec() &&
+           self.storage().unsafeGetStorageImpl() != other.storage().unsafeGetStorageImpl();
+}
+
 // In-place op finishing step: `result` was computed out-of-place with broadcasting and type
 // promotion; write it back into `self` if the shapes agree and the result type may be cast to
 // self's dtype (PyTorch: "result type Float can't be cast to the desired output type Long").
@@ -430,11 +439,7 @@ inline Tensor imag(const Tensor& self) {
 inline Tensor& zero_(Tensor& self) {
     PT_HOST_FALLBACK_INPLACE(zero_, self);
     if (self.is_contiguous()) {
-        // For large tensors, parallelize via typed zero-fill
-        int64_t n = self.numel();
-        {
-            if (n > 0) std::memset(self.data_ptr(), 0, self.nbytes());   // A02: empty -> null data
-        }
+        detail::zero_bytes(self.data_ptr(), self.nbytes());
     } else {
         PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "zero_", [&] {
             detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain, [](scalar_t) { return scalar_t(0); }, self);
@@ -445,21 +450,10 @@ inline Tensor& zero_(Tensor& self) {
 
 inline Tensor& fill_(Tensor& self, Scalar value) {
     PT_HOST_FALLBACK_INPLACE(fill_, self, value);
-    // SIMD fast path for contiguous float
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
-        float* data = self.mutable_data_ptr<float>();
-        float fval = static_cast<float>(value.toDouble());
-        int64_t n = self.numel();
-        tuda::vec_fill(data, fval, n);
-        return self;
-    }
-
     PT_DISPATCH_ALL_TYPES_AND_BOOL(self.dtype(), "fill_", [&] {
         scalar_t val = value.to<scalar_t>();
         if (self.is_contiguous()) {
-            scalar_t* data = self.mutable_data_ptr<scalar_t>();
-            int64_t numel = self.numel();
-            for (int64_t i = 0; i < numel; ++i) data[i] = val;
+            detail::fill_elements(self.mutable_data_ptr<scalar_t>(), self.numel(), val);
         } else {
             detail::map_elements<scalar_t, scalar_t>(self, detail::kCheapGrain, [val](scalar_t) { return val; }, self);
         }
@@ -667,19 +661,6 @@ inline Tensor add(const Tensor& self, const Tensor& other, Scalar alpha = 1) {
         hot::add_loop(self.data_ptr<float>(), other.data_ptr<float>(),
                       result.mutable_data_ptr<float>(), result.numel(),
                       static_cast<float>(alpha.toDouble()));
-        return result;
-    }
-
-    // SIMD broadcast fast path: [*, N] + [N] (bias addition pattern)
-    if (self.dtype() == c10::ScalarType::Float && other.dtype() == c10::ScalarType::Float &&
-        self.is_contiguous() && other.is_contiguous() && other.dim() == 1 &&
-        self.dim() >= 2 && self.size(-1) == other.size(0)) {
-        Tensor result = empty_like(self);
-        int64_t inner = other.size(0);
-        int64_t outer = self.numel() / inner;
-        hot::add_broadcast_loop(self.data_ptr<float>(), other.data_ptr<float>(),
-                                result.mutable_data_ptr<float>(), outer, inner,
-                                static_cast<float>(alpha.toDouble()));
         return result;
     }
 
@@ -958,12 +939,12 @@ inline Tensor pow(const Tensor& self, const Tensor& exponent) {
 // The same-shape same-dtype fast paths are unchanged.
 inline Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
     PT_HOST_FALLBACK_INPLACE(add_, self, other, alpha);
-    if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
+    if (!detail::writes_in_place(self, other)) {
         return detail::assign_inplace_result(self, add(self, other, alpha), "add_");
     }
 
     // FAST PATH: trusted tensors (float32/contiguous/CPU); shape & dtype checked above.
-    if (self.is_trusted() && other.is_trusted()) {
+    if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
         hot::axpy_inplace(self.mutable_data_ptr<float>(),
                           static_cast<float>(alpha.toDouble()),
                           other.data_ptr<float>(), self.numel());
@@ -991,12 +972,12 @@ inline Tensor& sub_(Tensor& self, const Tensor& other, Scalar alpha = 1) {
 inline Tensor& mul_(Tensor& self, const Tensor& other) {
     PT_HOST_FALLBACK_INPLACE(mul_, self, other);
     // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
-    if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
+    if (!detail::writes_in_place(self, other)) {
         return detail::assign_inplace_result(self, mul(self, other), "mul_");
     }
 
     // FAST PATH: trusted tensors (float32/contiguous/CPU); shape & dtype checked above.
-    if (self.is_trusted() && other.is_trusted()) {
+    if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
         hot::mul_loop(self.data_ptr<float>(), other.data_ptr<float>(),
                       self.mutable_data_ptr<float>(), self.numel());
         return self;
@@ -1014,7 +995,7 @@ inline Tensor& mul_(Tensor& self, const Tensor& other) {
 inline Tensor& div_(Tensor& self, const Tensor& other) {
     PT_HOST_FALLBACK_INPLACE(div_, self, other);
     // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
-    if (self.sizes() != other.sizes() || self.dtype() != other.dtype()) {
+    if (!detail::writes_in_place(self, other)) {
         return detail::assign_inplace_result(self, div(self, other), "div_");
     }
     // True division of an integral self yields Float, which cannot be stored in place.

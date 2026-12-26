@@ -619,8 +619,7 @@ inline Tensor clone(const Tensor& self) {
     Tensor result = empty(self.sizes(), TensorOptions().dtype(self.dtype()).device(self.device()));
 
     if (self.is_contiguous()) {
-        // A02: skip empty tensors (null data pointers; memcpy(nullptr, nullptr, 0) is UB)
-        if (self.nbytes() > 0) std::memcpy(result.data_ptr(), self.data_ptr(), self.nbytes());
+        detail::copy_bytes(result.data_ptr(), self.data_ptr(), self.nbytes());
     } else {
         result = contiguous(self);
     }

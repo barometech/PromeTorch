@@ -653,15 +653,16 @@ public:
 
             if (targets_valid) {
                 Tensor output = at::empty({});
-                Tensor grad_buf = at::empty({batch_size, num_classes});
+                const bool need_grad = torch::autograd::compute_requires_grad(input);
+                Tensor grad_buf = need_grad ? at::empty({batch_size, num_classes}) : Tensor();
 
                 at::native::hot::cross_entropy_fused(
                     input_c.data_ptr<float>(), targets_i64.data(),
-                    output.mutable_data_ptr<float>(), grad_buf.mutable_data_ptr<float>(),
+                    output.mutable_data_ptr<float>(), need_grad ? grad_buf.mutable_data_ptr<float>() : nullptr,
                     batch_size, num_classes);
 
                 // Wire autograd: backward just returns the pre-computed gradient
-                if (torch::autograd::compute_requires_grad(input)) {
+                if (need_grad) {
                     auto grad_fn = torch::autograd::NodePool<torch::autograd::PrecomputedGradBackward>::make_shared(grad_buf);
                     grad_fn->add_input_metadata(input);
                     torch::autograd::set_grad_fn(output, grad_fn);

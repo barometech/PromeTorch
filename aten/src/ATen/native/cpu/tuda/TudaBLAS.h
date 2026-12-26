@@ -183,16 +183,18 @@ static inline void dispatch_microkernel(
 #endif
 }
 
-static inline void dispatch_microkernel_edge(
-    int64_t mr, int64_t nr, int64_t K,
-    const float* __restrict A,
-    const float* __restrict B,
-    float* __restrict C,
-    int64_t ldc,
-    float alpha,
-    float beta
-) {
-    kernels::microkernel_scalar(mr, nr, K, A, B, C, ldc, alpha, beta, MR, NR);
+// One m x n tile (m <= MR, n <= NR) from packed operands. A partial tile is computed whole aside:
+// its scalar kernel cost several full ones.
+static inline void tile(int64_t m, int64_t n, int64_t K, const float* A, const float* B, float* C, int64_t ldc,
+                        float alpha, float beta) {
+    if (m == MR && n == NR) { dispatch_microkernel(K, A, B, C, ldc, alpha, beta); return; }
+    float full[MR * NR];
+    dispatch_microkernel(K, A, B, full, NR, alpha, 0.0f);
+    for (int64_t i = 0; i < m; ++i) {
+        for (int64_t j = 0; j < n; ++j) {
+            C[i * ldc + j] = full[i * NR + j] + (beta == 0.0f ? 0.0f : beta * C[i * ldc + j]);
+        }
+    }
 }
 
 // ============================================================================
@@ -304,11 +306,7 @@ static inline void macro_kernel(
         for (int64_t ir = 0; ir < mc; ir += MR) {
             int64_t mr = std::min(MR, mc - ir);
             float* c_ptr = C + (ic + ir) * ldc + (jc + jr);
-            if (mr == MR && nr == NR) {
-                dispatch_microkernel(kc, pa, pb, c_ptr, ldc, alpha, beta_k);
-            } else {
-                dispatch_microkernel_edge(mr, nr, kc, pa, pb, c_ptr, ldc, alpha, beta_k);
-            }
+            tile(mr, nr, kc, pa, pb, c_ptr, ldc, alpha, beta_k);
             pa += kc * MR;
         }
         pb += kc * NR;

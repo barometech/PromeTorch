@@ -305,15 +305,10 @@ private:
         // ---- softmax over keys (+ dropout on the attention weights)
         Tensor attn = functional::softmax(scores, -1);                           // [N*H, L, S]
         if (is_training() && dropout_ > 0.0) {
-            Tensor drop = at::empty({N * H, L, S});
-            float* dm = drop.mutable_data_ptr<float>();
-            const float keep_scale = static_cast<float>(1.0 / (1.0 - dropout_));
-            std::bernoulli_distribution keep(1.0 - dropout_);
             // default generator: reproducible with at::manual_seed
             auto& rng = at::Generator::getDefault();
             std::lock_guard<std::mutex> rng_lock(rng.mutex());
-            for (int64_t i = 0; i < drop.numel(); ++i) dm[i] = keep(rng.engine()) ? keep_scale : 0.0f;
-            attn = ag::mul_autograd(attn, drop);
+            attn = detail::dropout_autograd(attn, dropout_, rng.engine());
         }
 
         // ---- attention output and out-projection

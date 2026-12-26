@@ -100,8 +100,73 @@ inline void patches(const ConvShape& v, const float* image, int64_t j0, int64_t 
     });
 }
 
+inline void add_bias(float* out, int64_t rows, int64_t width, int64_t stride, const float* bias) {
+    for (int64_t m = 0; m < rows; ++m) {
+        const float value = bias[m];
+        for (int64_t j = 0; j < width; ++j) out[m * stride + j] += value;
+    }
+}
+
+// Forward pass on the register tiles of the GEMM: patches are unfolded directly into packed panels
+// and the weight is packed once for all images.
+inline void conv_forward_tiles(const ConvShape& v, hot::GemmTile tile, const float* x, const float* w, const float* bias, float* y) {
+    const int64_t K = v.rows(), L = v.positions(), yg = v.yg(), xg = v.xg(), per = v.kernel(), NR = tile.cols;
+    const int64_t padded = (yg + tile.rows - 1) / tile.rows * tile.rows;
+    const int64_t chunk = std::max<int64_t>(1, 288 / per);        // channels whose panel stays in L1
+    std::vector<float> packed(static_cast<size_t>(v.groups * padded * K));
+    conv_units(v.groups, yg * K, [&](int64_t begin, int64_t end) {
+        for (int64_t g = begin; g < end; ++g) {
+            for (int64_t c = 0; c < xg; c += chunk) {
+                hot::pack_tile_rows(yg, std::min(chunk, xg - c) * per, w + g * yg * K + c * per, K,
+                                    packed.data() + (g * K + c * per) * padded);
+            }
+        }
+    });
+    const int64_t B = (conv_block(v, 240) + NR - 1) / NR * NR, blocks = (L + B - 1) / B;
+    struct Run { int64_t to, count, from; };
+    conv_units(v.n * v.groups * blocks, yg * K * B, [&](int64_t begin, int64_t end) {
+        std::vector<Run> runs;
+        float* const panel = conv_buffer(std::min(chunk, xg) * per * NR);
+        const int64_t step = v.s[2];
+        for (int64_t u = begin; u < end; ++u) {
+            const int64_t i = u / blocks, g = i % v.groups, first = (u % blocks) * B, last = std::min(L, first + B);
+            const float* image = x + i * xg * v.image();
+            float* out = y + i * yg * L;
+            for (int64_t j = first; j < last; j += NR) {
+                const int64_t width = std::min(NR, last - j);
+                // The runs of one channel; the others only shift the source.
+                runs.clear();
+                for_patch_runs(v, 0, 1, j, j + width, [&](int64_t row, int64_t at, int64_t count, int64_t from) {
+                    runs.push_back({row * NR + at, count, from});
+                });
+                for (int64_t c = 0; c < xg; c += chunk) {
+                    const int64_t channels = std::min(chunk, xg - c);
+                    if (width < NR) std::memset(panel, 0, static_cast<size_t>(channels * per * NR) * sizeof(float));
+                    for (int64_t q = 0; q < channels; ++q) {
+                        const float* plane = image + (c + q) * v.image();
+                        float* to = panel + q * per * NR;
+                        for (const Run& r : runs) {
+                            float* d = to + r.to;
+                            const float* s = plane + r.from;
+                            if (r.from < 0) for (int64_t e = 0; e < r.count; ++e) d[e] = 0.0f;
+                            else if (step == 1 && r.count == 16) std::memcpy(d, s, 16 * sizeof(float));
+                            else if (step == 1) for (int64_t e = 0; e < r.count; ++e) d[e] = s[e];
+                            else for (int64_t e = 0; e < r.count; ++e) d[e] = s[e * step];
+                        }
+                    }
+                    hot::gemm_tile_panel(yg, channels * per, width, packed.data() + (g * K + c * per) * padded, panel,
+                                         c == 0 ? 0.0f : 1.0f, out + j, L);
+                }
+            }
+            if (bias) add_bias(out + first, yg, last - first, L, bias + g * yg);
+        }
+    });
+}
+
 // y = conv(x, w) + bias (bias may be null)
 inline void conv_forward(const ConvShape& v, const float* x, const float* w, const float* bias, float* y) {
+    const hot::GemmTile tile = hot::gemm_tile();
+    if (tile.rows > 0 && v.yg() >= tile.rows) { conv_forward_tiles(v, tile, x, w, bias, y); return; }
     const int64_t K = v.rows(), L = v.positions(), yg = v.yg(), B = conv_block(v, 240), blocks = (L + B - 1) / B;
     conv_units(v.n * v.groups * blocks, yg * K * B, [&](int64_t begin, int64_t end) {
         float* const col = v.direct() ? nullptr : conv_buffer(K * std::min(B, L));
@@ -111,11 +176,7 @@ inline void conv_forward(const ConvShape& v, const float* x, const float* w, con
             if (col) patches(v, image, j0, j1, col);
             float* out = y + i * yg * L + j0;
             hot::sgemm(yg, K, j1 - j0, 1.0f, w + g * yg * K, K, col ? col : image + j0, col ? j1 - j0 : L, 0.0f, out, L);
-            if (!bias) continue;
-            for (int64_t m = 0; m < yg; ++m) {
-                const float value = bias[g * yg + m];
-                for (int64_t j = 0; j < j1 - j0; ++j) out[m * L + j] += value;
-            }
+            if (bias) add_bias(out, yg, j1 - j0, L, bias + g * yg);
         }
     });
 }

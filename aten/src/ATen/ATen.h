@@ -332,7 +332,7 @@ inline Tensor& Tensor::copy_(const Tensor& src) {
                 "tensor refer to a single memory location. Please clone() the tensor before "
                 "performing the operation.");
         }
-        if (nbytes() != 0) std::memcpy(data_ptr(), src.data_ptr(), nbytes());   // A02: empty -> null data
+        native::detail::copy_bytes(data_ptr(), src.data_ptr(), nbytes());
     } else {
         // Stride-aware copy. It only moves bytes, so any dtype of a given width will do.
         const Tensor from = storage().unsafeGetStorageImpl() == src.storage().unsafeGetStorageImpl()
@@ -1814,11 +1814,8 @@ inline Tensor Tensor::to(c10::ScalarType dtype) const {
         using src_t = scalar_t;
         PT_DISPATCH_ALL_TYPES_AND_BOOL(dtype, "to_dst", [&] {
             using dst_t = scalar_t;
-            const src_t* src = src_c.data_ptr<src_t>();
-            dst_t* dst = result.mutable_data_ptr<dst_t>();
-            for (int64_t i = 0; i < n; ++i) {
-                dst[i] = static_cast<dst_t>(src[i]);
-            }
+            native::detail::map_elements<dst_t, src_t>(result, native::detail::kCheapGrain,
+                [](src_t v) { return static_cast<dst_t>(v); }, src_c);
         });
     });
     }

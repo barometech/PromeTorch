@@ -44,19 +44,11 @@ public:
 
         // Generate mask on CPU (random number generation)
         Tensor mask = at::empty(input.sizes());
-        float* mask_data = mask.mutable_data_ptr<float>();
-        int64_t numel = input.numel();
-
-        std::bernoulli_distribution dist(1.0 - p_);
-        float scale = static_cast<float>(1.0 / (1.0 - p_));
-
         {
             // default generator: controlled by at::manual_seed / get_rng_state
             auto& rng = at::Generator::getDefault();
             std::lock_guard<std::mutex> rng_lock(rng.mutex());
-            for (int64_t i = 0; i < numel; ++i) {
-                mask_data[i] = dist(rng.engine()) ? scale : 0.0f;
-            }
+            c10::dropout_fill(mask.mutable_data_ptr<float>(), mask.numel(), p_, static_cast<float>(1.0 / (1.0 - p_)), rng.engine()());
         }
 
 #ifdef PT_USE_CUDA
