@@ -217,6 +217,69 @@ inline Tensor layer_norm_cpu(const Tensor& input, const std::vector<int64_t>& no
     return output;
 }
 
+#ifdef PT_CUDA_INDEXING
+struct LayerNormCudaBackward : public torch::autograd::Node {
+    LayerNormCudaBackward(const Tensor& x, const Tensor& w, const Tensor& mean, const Tensor& rstd, int64_t len)
+        : x_(x), w_(w), mean_(mean), rstd_(rstd), len_(len) {}
+
+    void release_saved_tensors() override { x_ = w_ = mean_ = rstd_ = Tensor(); }
+
+    torch::autograd::variable_list apply(torch::autograd::variable_list&& grads) override {
+        if (!grads[0].defined()) return {Tensor(), Tensor(), Tensor()};
+        const Tensor g = at::to_cuda_like(grads[0], x_).contiguous();
+        const c10::cuda::CUDAGuard guard(x_.device().index());
+        const int64_t lines = x_.numel() / len_;
+        const bool affine = w_.defined(), want_w = affine && should_compute_output(1);
+        Tensor gx = at::empty_cuda_like(x_.sizes(), x_), g_hat = want_w ? at::empty_cuda_like(x_.sizes(), x_) : Tensor(), gw, gb;
+        at::cuda::launch_layer_norm_backward(g.data_ptr<float>(), x_.data_ptr<float>(), affine ? w_.data_ptr<float>() : nullptr,
+                                             mean_.data_ptr<float>(), rstd_.data_ptr<float>(), gx.mutable_data_ptr<float>(),
+                                             want_w ? g_hat.mutable_data_ptr<float>() : nullptr, lines, len_, nullptr);
+        if (want_w) gw = g_hat.view({lines, len_}).sum(0).view(w_.sizes().vec());
+        if (affine && should_compute_output(2)) gb = g.view({lines, len_}).sum(0).view(w_.sizes().vec());
+        return {gx, gw, gb};
+    }
+
+    std::string name() const override { return "LayerNormBackward"; }
+
+private:
+    Tensor x_, w_, mean_, rstd_;
+    int64_t len_;
+};
+
+// False when no kernel fits; the caller then takes the host path, which also reports wrong shapes.
+inline bool layer_norm_cuda(const Tensor& input, const std::vector<int64_t>& shape, const Tensor& w, const Tensor& b,
+                            double eps, Tensor& out) {
+    if (!at::cuda_ops::usable(input) || input.dim() < static_cast<int64_t>(shape.size())) return false;
+    int64_t len = 1;
+    for (size_t i = 0; i < shape.size(); ++i) {
+        if (input.size(input.dim() - static_cast<int64_t>(shape.size() - i)) != shape[i]) return false;
+        len *= shape[i];
+    }
+    if (w.defined() != b.defined() || (w.defined() && !at::cuda_ops::usable_any_shape(input, w, b))) return false;
+    const c10::cuda::CUDAGuard guard(input.device().index());
+    const Tensor x = input.contiguous().detach(), wc = w.defined() ? w.contiguous().detach() : Tensor();
+    const Tensor bc = b.defined() ? b.contiguous().detach() : Tensor();
+    const int64_t lines = x.numel() / len;
+    Tensor y = at::empty_cuda_like(x.sizes(), x), mean = at::empty_cuda_like({lines}, x), rstd = at::empty_cuda_like({lines}, x);
+    at::cuda::launch_layer_norm(x.data_ptr<float>(), wc.defined() ? wc.data_ptr<float>() : nullptr,
+                                bc.defined() ? bc.data_ptr<float>() : nullptr, y.mutable_data_ptr<float>(),
+                                mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(), lines, len,
+                                static_cast<float>(eps), nullptr);
+    if (norm_needs_grad(input, w, b)) {
+        auto grad_fn = std::make_shared<LayerNormCudaBackward>(x, wc, mean, rstd, len);
+        grad_fn->add_input_metadata(input);
+        if (w.defined()) {
+            grad_fn->add_input_metadata(w);
+            grad_fn->add_input_metadata(b);
+        }
+        torch::autograd::set_grad_fn(y, grad_fn);
+        y.set_requires_grad(true);
+    }
+    out = y;
+    return true;
+}
+#endif
+
 #ifdef PT_USE_CUDA
 inline Tensor host_copy(const Tensor& t) {
     return to_device_autograd(t, c10::Device(c10::DeviceType::CPU));
@@ -478,7 +541,10 @@ public:
         Tensor b = elementwise_affine_ ? get_parameter("bias")->data() : Tensor();
 #ifdef PT_USE_CUDA
         if (input.is_cuda()) {
-            // R04: no native LayerNorm CUDA kernel. The host bounce used to return
+#ifdef PT_CUDA_INDEXING
+            if (Tensor y; detail::layer_norm_cuda(input, normalized_shape_, w, b, eps_, y)) return y;
+#endif
+            // R04: other dtypes go through the host. The host bounce used to return
             // at::to_cuda(output) BEFORE any autograd wiring, so input / weight /
             // bias never received gradients on CUDA. The copies are now
             // differentiable and the CPU kernel wires LayerNormBackward.

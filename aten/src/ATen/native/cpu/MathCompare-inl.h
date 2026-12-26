@@ -13,8 +13,9 @@ namespace native {
 // both buffers were read linearly through self's scalar_t: wrong values for transposed/sliced
 // views, out-of-bounds reads for zero-stride expanded tensors or a narrower-dtype `other`.
 // NaN in either operand gives NaN, as in PyTorch.
-#define A02_DEFINE_MINMAX(name, op)                                                            \
+#define A02_DEFINE_MINMAX(name, op, gpu)                                                       \
 PT_OPS_API Tensor name(const Tensor& self, const Tensor& other) { \
+    PT_TRY_CUDA(try_binary, self, other, cuda::BinaryOp::gpu, 1.0); \
     PT_HOST_FALLBACK(name, self, other); \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes());                  \
     c10::ScalarType rt = c10::promoteTypes(self.dtype(), other.dtype());                         \
@@ -28,8 +29,8 @@ PT_OPS_API Tensor name(const Tensor& self, const Tensor& other) { \
     return result;                                                                               \
 }
 
-A02_DEFINE_MINMAX(maximum, >)
-A02_DEFINE_MINMAX(minimum, <)
+A02_DEFINE_MINMAX(maximum, >, Max)
+A02_DEFINE_MINMAX(minimum, <, Min)
 #undef A02_DEFINE_MINMAX
 
 // ============================================================================
@@ -40,8 +41,9 @@ A02_DEFINE_MINMAX(minimum, <)
 // through self's scalar_t (Int vs Float compared bit patterns; a narrower other was read past
 // its buffer). A floating Scalar against an integral tensor is compared in double
 // (PyTorch: Long.lt(2.5) -> [T, T, F]); it used to be truncated to 2.
-#define DEFINE_COMPARISON_OP(name, op) \
+#define DEFINE_COMPARISON_OP(name, op, gpu) \
 PT_OPS_API Tensor name(const Tensor& self, const Tensor& other) { \
+    PT_TRY_CUDA(try_binary, self, other, cuda::BinaryOp::gpu, 1.0); \
     PT_HOST_FALLBACK(name, self, other); \
     auto result_shape = detail::broadcast_shapes(self.sizes(), other.sizes()); \
     Tensor result = empty(result_shape, TensorOptions().dtype(c10::ScalarType::Bool).device(self.device())); \
@@ -75,12 +77,12 @@ PT_OPS_API Tensor name(const Tensor& self, Scalar other) { \
     return result; \
 }
 
-DEFINE_COMPARISON_OP(eq, ==)
-DEFINE_COMPARISON_OP(ne, !=)
-DEFINE_COMPARISON_OP(lt, <)
-DEFINE_COMPARISON_OP(le, <=)
-DEFINE_COMPARISON_OP(gt, >)
-DEFINE_COMPARISON_OP(ge, >=)
+DEFINE_COMPARISON_OP(eq, ==, Eq)
+DEFINE_COMPARISON_OP(ne, !=, Ne)
+DEFINE_COMPARISON_OP(lt, <, Lt)
+DEFINE_COMPARISON_OP(le, <=, Le)
+DEFINE_COMPARISON_OP(gt, >, Gt)
+DEFINE_COMPARISON_OP(ge, >=, Ge)
 
 #undef DEFINE_COMPARISON_OP
 

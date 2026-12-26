@@ -608,12 +608,23 @@ public:
         // no weights / smoothing, mean over ALL rows): any ignored or out-of-range
         // target, other reductions, weights or smoothing go to the exact host path.
         if (at::cuda_ops::usable(input) && plain) {
-            Tensor tf = detail::to_index_float(target);            // kernel reads float targets
-            Tensor th = detail::host_const(tf);
-            bool all_valid = true;
-            for (int64_t i = 0; i < th.numel(); ++i) {
-                const int64_t t = static_cast<int64_t>(th.data_ptr<float>()[i]);
-                if (t == ignore_index_ || t < 0 || t >= input.size(1)) { all_valid = false; break; }
+            Tensor tf;                                             // kernel reads float targets
+            bool all_valid = target.numel() == input.size(0);
+#ifdef PT_CUDA_INDEXING
+            const bool ignores = ignore_index_ >= 0 && ignore_index_ < input.size(1);
+            if (!ignores && target.is_cuda() && target.device() == input.device() &&
+                c10::isIntegralType(target.dtype(), /*include_bool=*/false)) {
+                all_valid = all_valid && at::cuda_ops::values_in_range(target, 0, input.size(1));
+                if (all_valid) tf = target.to(c10::ScalarType::Float);
+            } else
+#endif
+            {
+                tf = detail::to_index_float(target);
+                const Tensor th = detail::host_const(tf);
+                for (int64_t i = 0; i < th.numel(); ++i) {
+                    const int64_t t = static_cast<int64_t>(th.data_ptr<float>()[i]);
+                    if (t == ignore_index_ || t < 0 || t >= input.size(1)) { all_valid = false; break; }
+                }
             }
             if (all_valid) {
                 Tensor target_cuda = tf.is_cuda() ? tf : at::to_cuda(tf, input.device().index() >= 0 ? input.device().index() : 0);

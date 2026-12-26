@@ -267,6 +267,53 @@ inline bool try_softmax(const Tensor& self, int64_t dim, bool log, Tensor& out) 
     return true;
 }
 
+// a (op) b with broadcasting, float32, any strides.
+inline bool try_binary(const Tensor& a, const Tensor& b, at::cuda::BinaryOp op, double alpha, Tensor& out) {
+    using namespace indexing;
+    if (!usable(a) || !usable(b) || !same_device(a, b)) return false;
+    std::vector<int64_t> shape = a.sizes().vec();
+    if (!broadcast_to(shape, b)) return false;
+    const bool compares = static_cast<int>(op) >= static_cast<int>(at::cuda::BinaryOp::Eq);
+    Tensor result = empty_cuda(shape, compares ? c10::ScalarType::Bool : c10::ScalarType::Float, device_index(a));
+    at::cuda::StridedLoop loop;
+    if (!make_loop(shape, {result.strides().vec(), strides_as(a, shape), strides_as(b, shape)}, loop)) return false;
+    const c10::cuda::CUDAGuard guard(device_index(a));
+    at::cuda::launch_binary(loop, op, result.data_ptr(), a.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(alpha), nullptr);
+    out = result;
+    return true;
+}
+
+// self = self (op) b. A `b` that shares memory with self is read before self is written.
+inline bool try_binary_(const Tensor& self, const Tensor& b_, at::cuda::BinaryOp op, double alpha) {
+    using namespace indexing;
+    if (!usable(self) || !usable(b_) || !same_device(self, b_)) return false;
+    const Tensor b = overlap(self, b_) ? b_.clone() : b_;
+    const std::vector<int64_t> shape = self.sizes().vec(), sb = strides_as(b, shape);
+    at::cuda::StridedLoop loop;
+    if (sb.size() != shape.size() || !make_loop(shape, {self.strides().vec(), self.strides().vec(), sb}, loop)) return false;
+    const c10::cuda::CUDAGuard guard(device_index(self));
+    at::cuda::launch_binary(loop, op, self.data_ptr(), self.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(alpha), nullptr);
+    return true;
+}
+
+inline bool try_convert(const Tensor& self, c10::ScalarType to, Tensor& out) {
+    using namespace indexing;
+    if (!self.is_cuda()) return false;
+    const Tensor in = self.contiguous();
+    Tensor result = empty_cuda(self.sizes(), to, device_index(self));
+    const c10::cuda::CUDAGuard guard(device_index(self));
+    if (in.numel() > 0 && !at::cuda::launch_convert(result.data_ptr(), to, in.data_ptr(), in.dtype(), in.numel(), nullptr)) return false;
+    out = result;
+    return true;
+}
+
+// Every value of an integer tensor lies in [low, high).
+inline bool values_in_range(const Tensor& index, int64_t low, int64_t high) {
+    if (index.numel() == 0) return true;
+    const c10::cuda::CUDAGuard guard(indexing::device_index(index));
+    return indexing::index_in_range(index.dtype() == c10::ScalarType::Long ? index : index.to(c10::ScalarType::Long), low, high);
+}
+
 // 0 with probability p, else 1/(1-p); the seed comes from the default generator (manual_seed).
 inline Tensor dropout_mask(c10::IntArrayRef sizes, double p, const Tensor& ref) {
     uint64_t seed;

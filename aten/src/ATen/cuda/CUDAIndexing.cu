@@ -5,13 +5,16 @@
 // transposed, narrowed and expanded views are handled without a detour through host memory.
 // ============================================================================
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cstdint>
+#include <type_traits>
 
 #include <cub/device/device_radix_sort.cuh>
 
 #include "aten/src/ATen/cuda/CUDAOps.h"
+#include "c10/core/ScalarType.h"
 
 namespace at {
 namespace cuda {
@@ -232,6 +235,121 @@ __global__ void dropout_mask_kernel(float* out, int64_t n, uint32_t drop_below, 
         out[i] = philox(static_cast<uint64_t>(i) >> 2, static_cast<uint32_t>(i & 3), seed) < drop_below ? 0.0f : keep_value;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Broadcasting arithmetic, conversions, layer normalisation
+// ---------------------------------------------------------------------------------------------
+
+template <BinaryOp Op>
+__device__ __forceinline__ auto binary_value(float a, float b, float alpha) {
+    if constexpr (Op == BinaryOp::Add) return a + alpha * b;
+    else if constexpr (Op == BinaryOp::Mul) return a * b;
+    else if constexpr (Op == BinaryOp::Div) return a / b;
+    else if constexpr (Op == BinaryOp::Max) return isnan(a) || isnan(b) ? a + b : (a > b ? a : b);
+    else if constexpr (Op == BinaryOp::Min) return isnan(a) || isnan(b) ? a + b : (a < b ? a : b);
+    else if constexpr (Op == BinaryOp::Eq) return a == b;
+    else if constexpr (Op == BinaryOp::Ne) return a != b;
+    else if constexpr (Op == BinaryOp::Lt) return a < b;
+    else if constexpr (Op == BinaryOp::Le) return a <= b;
+    else if constexpr (Op == BinaryOp::Gt) return a > b;
+    else return a >= b;
+}
+
+template <BinaryOp Op, typename Out>
+__global__ void binary_kernel(StridedLoop l, Out* dst, const float* a, const float* b, float alpha) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < l.numel; i += step) {
+        int64_t o[3]; offsets_at<3>(l, i, o);
+        dst[o[0]] = binary_value<Op>(a[o[1]], b[o[2]], alpha);
+    }
+}
+
+template <typename To, typename From>
+__device__ __forceinline__ To convert_value(From v) {
+    if constexpr (std::is_same_v<To, bool>) return v != From(0);
+    else if constexpr (std::is_floating_point_v<From> && std::is_integral_v<To> && sizeof(To) < 4)
+        return static_cast<To>(static_cast<int32_t>(v));   // as x86: through int, then the low bits
+    else return static_cast<To>(v);
+}
+
+// Half is stored as __half and computed as float.
+template <typename T> struct Stored { using type = T; __device__ static T load(T v) { return v; } __device__ static T store(T v) { return v; } };
+struct HalfTag {};
+template <> struct Stored<HalfTag> { using type = __half; __device__ static float load(__half v) { return __half2float(v); }
+                                     __device__ static __half store(float v) { return __float2half(v); } };
+
+template <typename To, typename From>
+__global__ void convert_kernel(typename Stored<To>::type* dst, const typename Stored<From>::type* src, int64_t n) {
+    using Value = std::conditional_t<std::is_same_v<To, HalfTag>, float, To>;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step)
+        dst[i] = Stored<To>::store(convert_value<Value>(Stored<From>::load(src[i])));
+}
+
+template <typename F>
+bool by_dtype(c10::ScalarType t, F&& f) {
+    switch (t) {
+        case c10::ScalarType::Float: return f(float());
+        case c10::ScalarType::Double: return f(double());
+        case c10::ScalarType::Half: return f(HalfTag());
+        case c10::ScalarType::Long: return f(int64_t());
+        case c10::ScalarType::Int: return f(int32_t());
+        case c10::ScalarType::Short: return f(int16_t());
+        case c10::ScalarType::Char: return f(int8_t());
+        case c10::ScalarType::Byte: return f(uint8_t());
+        case c10::ScalarType::Bool: return f(bool());
+        default: return false;
+    }
+}
+
+struct AddFloats { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
+
+__global__ void layer_norm_kernel(const float* in, const float* w, const float* b, float* out, float* means, float* rstds,
+                                  int64_t lines, int64_t len, float eps) {
+    __shared__ float shared[kBlock >> 5];
+    for (int64_t line = blockIdx.x; line < lines; line += gridDim.x) {
+        const float* x = in + line * len;
+        float* y = out + line * len;
+        float s = 0.0f;
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) s += x[j];
+        const float mean = block_fold(s, shared, AddFloats()) / static_cast<float>(len);
+        s = 0.0f;
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) { const float d = x[j] - mean; s += d * d; }
+        const float rstd = 1.0f / sqrtf(block_fold(s, shared, AddFloats()) / static_cast<float>(len) + eps);
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) {
+            float v = (x[j] - mean) * rstd;
+            if (w) v *= w[j];
+            if (b) v += b[j];
+            y[j] = v;
+        }
+        if (threadIdx.x == 0) { means[line] = mean; rstds[line] = rstd; }
+        __syncthreads();
+    }
+}
+
+// h = g * w, x' = (x - mean) * rstd: gx = rstd * (h - mean(h) - x' * mean(h * x'))
+__global__ void layer_norm_backward_kernel(const float* grad, const float* in, const float* w, const float* means, const float* rstds,
+                                           float* out, float* g_hat, int64_t lines, int64_t len) {
+    __shared__ float shared[kBlock >> 5];
+    for (int64_t line = blockIdx.x; line < lines; line += gridDim.x) {
+        const float* x = in + line * len;
+        const float* g = grad + line * len;
+        const float mean = means[line], rstd = rstds[line];
+        float sh = 0.0f, shx = 0.0f;
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) {
+            const float h = w ? g[j] * w[j] : g[j];
+            sh += h; shx += h * ((x[j] - mean) * rstd);
+        }
+        const float mh = block_fold(sh, shared, AddFloats()) / static_cast<float>(len);
+        const float mhx = block_fold(shx, shared, AddFloats()) / static_cast<float>(len);
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) {
+            const float h = w ? g[j] * w[j] : g[j], xn = (x[j] - mean) * rstd;
+            out[line * len + j] = rstd * (h - mh - xn * mhx);
+            if (g_hat) g_hat[line * len + j] = g[j] * xn;
+        }
+        __syncthreads();
+    }
+}
+
 template <typename F>
 bool by_element_size(int bytes, F&& f) {
     switch (bytes) {
@@ -279,6 +397,51 @@ bool launch_gather(const StridedLoop& l, void* dst, const int64_t* index, const 
 
 void launch_scatter_add(const StridedLoop& l, float* dst, const int64_t* index, const float* src, int64_t dim_size, int64_t dim_stride, cudaStream_t stream) {
     scatter_add_kernel<<<blocks_for(l.numel), kBlock, 0, stream>>>(l, dst, index, src, dim_size, dim_stride);
+}
+
+namespace indexing_kernels {
+template <BinaryOp Op, typename Out>
+void run_binary(const StridedLoop& l, void* dst, const float* a, const float* b, float alpha, cudaStream_t stream) {
+    binary_kernel<Op, Out><<<blocks_for(l.numel), kBlock, 0, stream>>>(l, static_cast<Out*>(dst), a, b, alpha);
+}
+}  // namespace indexing_kernels
+
+void launch_binary(const StridedLoop& l, BinaryOp op, void* dst, const float* a, const float* b, float alpha, cudaStream_t stream) {
+    switch (op) {
+        case BinaryOp::Add: return run_binary<BinaryOp::Add, float>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Mul: return run_binary<BinaryOp::Mul, float>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Div: return run_binary<BinaryOp::Div, float>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Max: return run_binary<BinaryOp::Max, float>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Min: return run_binary<BinaryOp::Min, float>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Eq: return run_binary<BinaryOp::Eq, bool>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Ne: return run_binary<BinaryOp::Ne, bool>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Lt: return run_binary<BinaryOp::Lt, bool>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Le: return run_binary<BinaryOp::Le, bool>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Gt: return run_binary<BinaryOp::Gt, bool>(l, dst, a, b, alpha, stream);
+        case BinaryOp::Ge: return run_binary<BinaryOp::Ge, bool>(l, dst, a, b, alpha, stream);
+    }
+}
+
+bool launch_convert(void* dst, c10::ScalarType to, const void* src, c10::ScalarType from, int64_t n, cudaStream_t stream) {
+    return by_dtype(from, [&](auto f) {
+        return by_dtype(to, [&](auto t) {
+            using From = decltype(f); using To = decltype(t);
+            convert_kernel<To, From><<<blocks_for(n), kBlock, 0, stream>>>(
+                static_cast<typename Stored<To>::type*>(dst), static_cast<const typename Stored<From>::type*>(src), n);
+            return true;
+        });
+    });
+}
+
+void launch_layer_norm(const float* x, const float* w, const float* b, float* y, float* mean, float* rstd,
+                       int64_t lines, int64_t len, float eps, cudaStream_t stream) {
+    layer_norm_kernel<<<static_cast<int>(lines < 65535 ? lines : 65535), kBlock, 0, stream>>>(x, w, b, y, mean, rstd, lines, len, eps);
+}
+
+void launch_layer_norm_backward(const float* g, const float* x, const float* w, const float* mean, const float* rstd,
+                                float* gx, float* g_hat, int64_t lines, int64_t len, cudaStream_t stream) {
+    layer_norm_backward_kernel<<<static_cast<int>(lines < 65535 ? lines : 65535), kBlock, 0, stream>>>(
+        g, x, w, mean, rstd, gx, g_hat, lines, len);
 }
 
 void launch_index_range_check(const int64_t* index, int64_t n, int64_t low, int64_t high, int* bad, cudaStream_t stream) {

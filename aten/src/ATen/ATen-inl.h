@@ -1503,7 +1503,11 @@ PT_OPS_API Tensor Tensor::to(c10::ScalarType dtype) const {
                                detail_to::is_reduced_float(this->dtype());
 #ifdef PT_USE_CUDA
     if (is_cuda()) {
-        Tensor converted = at::to_cuda(at::to_cpu(*this).to(dtype), this->device().index());
+        Tensor converted;
+#ifdef PT_CUDA_INDEXING
+        if (!cuda_ops::try_convert(*this, dtype, converted))
+#endif
+        converted = at::to_cuda(at::to_cpu(*this).to(dtype), this->device().index());
         if (requires_grad()) converted.set_requires_grad(true);
         return converted;
     }

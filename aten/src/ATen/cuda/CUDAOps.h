@@ -23,6 +23,8 @@
     #define ATEN_CUDA_API __attribute__((visibility("default")))
 #endif
 
+namespace c10 { enum class ScalarType : int8_t; }
+
 namespace at {
 namespace cuda {
 
@@ -833,6 +835,22 @@ ATEN_CUDA_API void launch_cumsum(const float* in, float* out, int64_t outer, int
 ATEN_CUDA_API size_t sort_workspace_bytes(int64_t outer, int64_t len, int64_t inner);
 ATEN_CUDA_API int launch_sort(const float* in, float* values, int64_t* indices, int64_t outer, int64_t len, int64_t inner,
                               bool descending, void* workspace, size_t workspace_bytes, cudaStream_t stream = nullptr);
+
+// Broadcasting element-wise operators, float32. Comparisons write bool.
+enum class BinaryOp { Add, Mul, Div, Max, Min, Eq, Ne, Lt, Le, Gt, Ge };   // Add: a + alpha * b
+ATEN_CUDA_API void launch_binary(const StridedLoop& l, BinaryOp op, void* dst, const float* a, const float* b, float alpha,
+                                 cudaStream_t stream = nullptr);
+
+// Conversion of n consecutive elements; false for a dtype without a kernel.
+ATEN_CUDA_API bool launch_convert(void* dst, c10::ScalarType to, const void* src, c10::ScalarType from, int64_t n,
+                                  cudaStream_t stream = nullptr);
+
+// Normalises each of `lines` rows of `len` elements. mean / rstd: one value per row, for the backward pass, which
+// writes the gradient of the input and (when asked) grad * normalised input, whose column sum is the gradient of w.
+ATEN_CUDA_API void launch_layer_norm(const float* x, const float* w, const float* b, float* y, float* mean, float* rstd,
+                                     int64_t lines, int64_t len, float eps, cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_layer_norm_backward(const float* g, const float* x, const float* w, const float* mean, const float* rstd,
+                                              float* gx, float* g_hat, int64_t lines, int64_t len, cudaStream_t stream = nullptr);
 
 ATEN_CUDA_API void launch_dropout_mask(float* out, int64_t n, double p, uint64_t seed, cudaStream_t stream = nullptr);
 

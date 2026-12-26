@@ -15,6 +15,7 @@ namespace native {
 
 // Tensor + Tensor with broadcasting
 PT_OPS_API Tensor add(const Tensor& self, const Tensor& other, Scalar alpha) {
+    PT_TRY_CUDA(try_binary, self, other, cuda::BinaryOp::Add, alpha.toDouble());
     PT_HOST_FALLBACK(add, self, other, alpha);
     // FAST PATH: trusted tensors skip all dtype/contiguous/device checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
@@ -68,6 +69,7 @@ PT_OPS_API Tensor add(const Tensor& self, const Tensor& other, Scalar alpha) {
 }
 
 PT_OPS_API Tensor sub(const Tensor& self, const Tensor& other, Scalar alpha) {
+    PT_TRY_CUDA(try_binary, self, other, cuda::BinaryOp::Add, -alpha.toDouble());
     PT_HOST_FALLBACK(sub, self, other, alpha);
     // FAST PATH: trusted tensors skip all checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes() && alpha.toDouble() == 1.0) {
@@ -92,6 +94,7 @@ PT_OPS_API Tensor sub(const Tensor& self, const Tensor& other, Scalar alpha) {
 }
 
 PT_OPS_API Tensor mul(const Tensor& self, const Tensor& other) {
+    PT_TRY_CUDA(try_binary, self, other, cuda::BinaryOp::Mul, 1.0);
     PT_HOST_FALLBACK(mul, self, other);
     // FAST PATH: trusted tensors skip all checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
@@ -134,6 +137,7 @@ PT_OPS_API Tensor mul(const Tensor& self, const Tensor& other) {
 }
 
 PT_OPS_API Tensor div(const Tensor& self, const Tensor& other) {
+    PT_TRY_CUDA(try_binary, self, other, cuda::BinaryOp::Div, 1.0);
     PT_HOST_FALLBACK(div, self, other);
     // FAST PATH: trusted tensors skip all checks
     if (self.is_trusted() && other.is_trusted() && self.sizes() == other.sizes()) {
@@ -309,6 +313,9 @@ PT_OPS_API Tensor pow(const Tensor& self, const Tensor& exponent) {
 //   * the generic path read `other` through self's scalar_t (narrower other -> OOB read).
 // The same-shape same-dtype fast paths are unchanged.
 PT_OPS_API Tensor& add_(Tensor& self, const Tensor& other, Scalar alpha) {
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_binary_(self, other, cuda::BinaryOp::Add, alpha.toDouble())) return self;
+#endif
     PT_HOST_FALLBACK_INPLACE(add_, self, other, alpha);
     if (!detail::writes_in_place(self, other)) {
         return detail::assign_inplace_result(self, add(self, other, alpha), "add_");
@@ -341,6 +348,9 @@ PT_OPS_API Tensor& sub_(Tensor& self, const Tensor& other, Scalar alpha) {
 }
 
 PT_OPS_API Tensor& mul_(Tensor& self, const Tensor& other) {
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_binary_(self, other, cuda::BinaryOp::Mul, 1.0)) return self;
+#endif
     PT_HOST_FALLBACK_INPLACE(mul_, self, other);
     // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
     if (!detail::writes_in_place(self, other)) {
@@ -364,6 +374,9 @@ PT_OPS_API Tensor& mul_(Tensor& self, const Tensor& other) {
 }
 
 PT_OPS_API Tensor& div_(Tensor& self, const Tensor& other) {
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_binary_(self, other, cuda::BinaryOp::Div, 1.0)) return self;
+#endif
     PT_HOST_FALLBACK_INPLACE(div_, self, other);
     // A02: see add_ — broadcast / mixed dtype via the out-of-place op + checked write-back.
     if (!detail::writes_in_place(self, other)) {

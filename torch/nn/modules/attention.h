@@ -163,8 +163,21 @@ public:
             bo = get_parameter("out_proj.bias")->data();
         }
 #ifdef PT_USE_CUDA
+#ifdef PT_CUDA_INDEXING
+        const auto here = [&](const Tensor& t) {
+            return !t.defined() || (t.is_cuda() && t.device() == query.device() && t.dtype() == c10::ScalarType::Float);
+        };
+        if (query.is_cuda() && query.numel() > 0 && key.numel() > 0 && here(query) && here(key) && here(value) && here(W) &&
+            here(b) && here(Wo) && here(bo)) {
+            const c10::Device mask_device = attn_mask.defined() && attn_mask.dtype() == c10::ScalarType::Float
+                                                ? query.device() : c10::Device(c10::DeviceType::CPU);   // bool masks are merged on the host
+            return forward_attention_impl(query, key, value, detail::copy_to_device(attn_mask, mask_device),
+                                          detail::copy_to_device(key_padding_mask, c10::Device(c10::DeviceType::CPU)),
+                                          W, b, Wo, bo, need_weights, average_attn_weights);
+        }
+#endif
         if (query.is_cuda() || key.is_cuda() || value.is_cuda() || W.is_cuda()) {
-            // R04: attention has no native CUDA path here. Compute on the host,
+            // R04: other dtypes and mixed devices. Compute on the host,
             // but move inputs AND parameters through differentiable copies so
             // gradients reach the CUDA leaves (previously: parameter data was
             // swapped for detached CPU copies and the result re-uploaded with
@@ -299,12 +312,15 @@ private:
         }
         Tensor masked = build_bool_mask(attn_mask_bool, key_padding_mask, N, H, L, S);
         if (masked.defined()) {
+            if (scores.is_cuda()) masked = detail::copy_to_device(masked, scores.device());
             scores = ag::masked_fill_autograd(scores, masked, at::Scalar(-1e9));
         }
 
         // ---- softmax over keys (+ dropout on the attention weights)
         Tensor attn = functional::softmax(scores, -1);                           // [N*H, L, S]
-        if (is_training() && dropout_ > 0.0) {
+        if (is_training() && dropout_ > 0.0 && attn.is_cuda()) {
+            attn = functional::dropout(attn, dropout_, true);
+        } else if (is_training() && dropout_ > 0.0) {
             // default generator: reproducible with at::manual_seed
             auto& rng = at::Generator::getDefault();
             std::lock_guard<std::mutex> rng_lock(rng.mutex());
