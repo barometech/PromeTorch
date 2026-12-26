@@ -1,13 +1,13 @@
 {
-  "head": "940713c",
+  "head": "6c22dbb",
   "backward_functions": 121,
-  "cuda_kernels": 193,
+  "cuda_kernels": 194,
   "optimizers": 16,
   "lr_schedulers": 16,
   "test_gtest_macros": 972,
   "test_standalone_programs": 19,
-  "lines_cpp_h": 179385,
-  "lines_cpp_h_core": 119879,
-  "lines_cuda": 9430,
-  "lines_python": 20958
+  "lines_cpp_h": 179529,
+  "lines_cpp_h_core": 119971,
+  "lines_cuda": 9506,
+  "lines_python": 20959
 }
