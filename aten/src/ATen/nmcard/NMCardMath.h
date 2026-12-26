@@ -191,6 +191,9 @@ inline fixed32 sin_fixed(fixed32 x) {
     // Range reduction to [-pi, pi]
     while (x > FIXED_PI) x = sub_fixed(x, FIXED_TWO_PI);
     while (x < -FIXED_PI) x = add_fixed(x, FIXED_TWO_PI);
+    // Fold to [-pi/2, pi/2], sin(x) = sin(pi - x): three Taylor terms are off by 0.52 at pi and by 0.005 here
+    if (x > FIXED_PI_HALF) x = sub_fixed(FIXED_PI, x);
+    if (x < -FIXED_PI_HALF) x = sub_fixed(-FIXED_PI, x);
 
     // Taylor: sin(x) = x - x^3/6 + x^5/120
     fixed32 x2 = mul_fixed(x, x);

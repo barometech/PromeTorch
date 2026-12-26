@@ -202,6 +202,15 @@ inline void launch_mul_broadcast_col(const float* a, const float* b, float* out,
     }
 }
 
+inline void launch_add_broadcast_row(const float* a, const float* b, float* out,
+                                      int64_t outer_size, int64_t inner_size) {
+    for (int64_t i = 0; i < outer_size; i++) {
+        for (int64_t j = 0; j < inner_size; j++) {
+            out[i * inner_size + j] = a[i * inner_size + j] + b[j];
+        }
+    }
+}
+
 inline void launch_add_broadcast_col(const float* a, const float* b, float* out,
                                       int64_t outer_size, int64_t inner_size) {
     for (int64_t i = 0; i < outer_size; i++) {
