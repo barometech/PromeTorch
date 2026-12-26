@@ -336,8 +336,10 @@ inline Tensor add_broadcast(const Tensor& a, const Tensor& b) {
     Tensor ac = ensure_contiguous_nmcard(a);
     Tensor bc = ensure_contiguous_nmcard(b);
     auto output = empty_nmcard(ac.sizes().vec(), ac.dtype());
-    at::nmcard_ops::launch_add_broadcast_col(ac.data_ptr<float>(), bc.data_ptr<float>(),
-        output.mutable_data_ptr<float>(), ac.size(0), ac.size(1));
+    PT_CHECK_MSG(bc.numel() > 0 && bc.numel() == ac.size(ac.dim() - 1),
+                 "nmcard add_broadcast: the second operand must match the last dimension");
+    at::nmcard_ops::launch_add_broadcast_row(ac.data_ptr<float>(), bc.data_ptr<float>(),
+        output.mutable_data_ptr<float>(), ac.numel() / bc.numel(), bc.numel());
     return output;
 }
 

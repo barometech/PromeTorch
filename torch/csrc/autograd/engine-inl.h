@@ -4,6 +4,13 @@
 // that header in header-only builds.
 
 #include "torch/csrc/autograd/engine.h"
+#include "aten/src/ATen/cuda/CUDADispatch.h"
+#ifdef PT_USE_NMCARD
+#include "aten/src/ATen/nmcard/NMCardDispatch.h"
+#endif
+#ifdef PT_USE_LINQ
+#include "aten/src/ATen/linq/LinQDispatch.h"
+#endif
 
 namespace torch {
 namespace autograd {

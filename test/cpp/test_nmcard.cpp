@@ -142,16 +142,17 @@ void test_q16_math() {
         PASS();
     } catch (...) { FAIL("exception"); }
 
-    // Known defect (audit 1fe1c4a, PT-AUDIT-A17-010): sin_fixed uses a 3-term Taylor series
-    // over the whole [-pi, pi] range, |err| up to 0.52; cos_fixed(1.0) = 0.675 vs 0.540.
-    // The same code is in nmc_programs/mymath.h (device).  The check below was always
-    // failing but compiled out by NDEBUG; it is kept as is (fix = DECISION NEEDED).
     TEST("sin_fixed / cos_fixed") {
         fixed32 x = float_to_fixed(1.0f);
         float sin_result = fixed_to_float(sin_fixed(x));
         float cos_result = fixed_to_float(cos_fixed(x));
         CHECK(close(sin_result, std::sin(1.0f), 0.05f));
         CHECK(close(cos_result, std::cos(1.0f), 0.05f));
+        for (int i = -1000; i <= 1000; ++i) {
+            const float a = 0.01f * static_cast<float>(i);
+            CHECK(close(fixed_to_float(sin_fixed(float_to_fixed(a))), std::sin(a), 0.006f));
+            CHECK(close(fixed_to_float(cos_fixed(float_to_fixed(a))), std::cos(a), 0.006f));
+        }
         PASS();
     } catch (...) { FAIL("exception"); }
 }
