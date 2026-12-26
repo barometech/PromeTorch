@@ -21,12 +21,22 @@
 namespace at {
 namespace native {
 
+namespace detail {
+// PyTorch multiplies matrices of one dtype only. Runs ahead of PT_HOST_FALLBACK, which widens
+// 16-bit operands to Float and would hide a Half x Float mix-up.
+inline void check_same_dtype(const char* op, const Tensor& a, const Tensor& b) {
+    PT_CHECK_MSG(a.dtype() == b.dtype(), op, ": expected both operands to have the same dtype, but got ",
+                 c10::toString(a.dtype()), " and ", c10::toString(b.dtype()));
+}
+}  // namespace detail
+
 // ============================================================================
 // Matrix-Matrix Multiplication (mm)
 // C = A @ B where A is [M, K] and B is [K, N]
 // ============================================================================
 
 inline Tensor mm(const Tensor& self, const Tensor& other) {
+    detail::check_same_dtype("mm", self, other);
     PT_HOST_FALLBACK(mm, self, other);
 #ifdef PT_USE_NMQUAD
     // NM QUAD dispatch: if either tensor is on nmquad device
@@ -62,12 +72,6 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
         "mm: mat1 and mat2 shapes cannot be multiplied (",
         self.size(0), "x", self.size(1), " and ",
         other.size(0), "x", other.size(1), ")");
-    // A02 fix: the non-float fallback reads both operands as promoteTypes(self,other); a
-    // narrower operand (e.g. Float self, Double other) was then read through a wider pointer
-    // (OOB read). PyTorch requires matching dtypes for mm — enforce that.
-    PT_CHECK_MSG(self.dtype() == other.dtype(),
-        "mm: expected both operands to have the same dtype, got ",
-        c10::toString(self.dtype()), " and ", c10::toString(other.dtype()));
 
     int64_t M = self.size(0);
     int64_t K = self.size(1);
@@ -140,6 +144,7 @@ inline Tensor mm(const Tensor& self, const Tensor& other) {
 // ============================================================================
 
 inline Tensor mv(const Tensor& self, const Tensor& vec) {
+    detail::check_same_dtype("mv", self, vec);
     PT_HOST_FALLBACK(mv, self, vec);
     // FAST PATH: trusted tensors skip contiguous().
     // A02 fix: trusted does not promise shape. Validate matrix/vector rank and the inner
@@ -161,11 +166,6 @@ inline Tensor mv(const Tensor& self, const Tensor& vec) {
     PT_CHECK_MSG(vec.dim() == 1, "mv requires vector to be 1D");
     PT_CHECK_MSG(self.size(1) == vec.size(0),
         "mv: matrix and vector shapes cannot be multiplied");
-    // A02 fix: non-float fallback reads both operands as promoteTypes — reject dtype mismatch
-    // (PyTorch requires matching dtypes for mv) to avoid reading a narrow operand as wide.
-    PT_CHECK_MSG(self.dtype() == vec.dtype(),
-        "mv: expected matrix and vector to have the same dtype, got ",
-        c10::toString(self.dtype()), " and ", c10::toString(vec.dtype()));
 
     // Make tensors contiguous for correct memory access
     Tensor A = self.contiguous();
@@ -205,6 +205,7 @@ inline Tensor mv(const Tensor& self, const Tensor& vec) {
 // ============================================================================
 
 inline Tensor bmm(const Tensor& self, const Tensor& other) {
+    detail::check_same_dtype("bmm", self, other);
     PT_HOST_FALLBACK(bmm, self, other);
     PT_CHECK_MSG(self.dim() == 3, "bmm requires 3D tensors");
     PT_CHECK_MSG(other.dim() == 3, "bmm requires 3D tensors");
@@ -212,11 +213,6 @@ inline Tensor bmm(const Tensor& self, const Tensor& other) {
         "bmm: batch dimensions must match");
     PT_CHECK_MSG(self.size(2) == other.size(1),
         "bmm: matrix dimensions cannot be multiplied");
-    // A02: both operands are read as promoteTypes(...) below; a narrower operand was read
-    // through the wider pointer (OOB read). PyTorch requires equal dtypes for bmm.
-    PT_CHECK_MSG(self.dtype() == other.dtype(),
-        "bmm: expected scalar type ", c10::toString(self.dtype()), " but found ",
-        c10::toString(other.dtype()));
 
     // Make tensors contiguous for correct memory access
     Tensor A = self.contiguous();
@@ -248,15 +244,12 @@ inline Tensor bmm(const Tensor& self, const Tensor& other) {
 // ============================================================================
 
 inline Tensor dot(const Tensor& self, const Tensor& other) {
+    detail::check_same_dtype("dot", self, other);
     PT_HOST_FALLBACK(dot, self, other);
     PT_CHECK_MSG(self.dim() == 1, "dot requires 1D tensors");
     PT_CHECK_MSG(other.dim() == 1, "dot requires 1D tensors");
     PT_CHECK_MSG(self.size(0) == other.size(0),
         "dot: vectors must have same size");
-    // A02: see bmm — PyTorch requires equal dtypes for dot.
-    PT_CHECK_MSG(self.dtype() == other.dtype(),
-        "dot : expected both vectors to have same dtype, but found ",
-        c10::toString(self.dtype()), " and ", c10::toString(other.dtype()));
 
     // Make tensors contiguous for correct memory access
     Tensor a = self.contiguous();
@@ -447,6 +440,10 @@ inline Tensor addmm(
     Scalar beta = 1,
     Scalar alpha = 1
 ) {
+    PT_CHECK_MSG(self.dtype() == mat1.dtype() && self.dtype() == mat2.dtype(),
+        "addmm: self and mat2 must have the same dtype, but got ",
+        c10::toString(self.dtype()), ", ", c10::toString(mat1.dtype()), " and ",
+        c10::toString(mat2.dtype()));
     PT_HOST_FALLBACK(addmm, self, mat1, mat2, beta, alpha);
     PT_CHECK_MSG(self.dim() <= 2, "addmm: self must be at most 2D");
     PT_CHECK_MSG(mat1.dim() == 2, "addmm: mat1 must be 2D");
@@ -457,13 +454,6 @@ inline Tensor addmm(
     int64_t N = mat2.size(1);
 
     PT_CHECK_MSG(K == mat2.size(0), "addmm: mat1 and mat2 shapes cannot be multiplied");
-    // A02: the kernel path is chosen by self's dtype and both mats are then read through that
-    // scalar_t (Double self + Float mats read the mats as double: OOB read). PyTorch requires
-    // one dtype for self, mat1 and mat2.
-    PT_CHECK_MSG(self.dtype() == mat1.dtype() && self.dtype() == mat2.dtype(),
-        "addmm: self and mat2 must have the same dtype, but got ",
-        c10::toString(self.dtype()), ", ", c10::toString(mat1.dtype()), " and ",
-        c10::toString(mat2.dtype()));
 
     // Broadcast self to result shape
     Tensor result = self.expand({M, N}).clone();

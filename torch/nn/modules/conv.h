@@ -76,8 +76,19 @@ inline Tensor conv_cpu(const char* op, const Tensor& input, const Tensor& weight
                        const std::array<int64_t, D>& pad, const std::array<int64_t, D>& dil) {
     PT_CHECK_MSG(input.dim() == static_cast<int64_t>(D) + 2 && input.size(1) == in_channels, op, ": expected input [N, ",
                  in_channels, ", ...] with ", D, " spatial dimensions");
-    PT_CHECK_MSG(input.dtype() == c10::ScalarType::Float && weight.dtype() == c10::ScalarType::Float,
-                 op, " (CPU): float32 input and weight expected");
+    PT_CHECK_MSG(input.dtype() == weight.dtype() && (!bias.defined() || bias.dtype() == weight.dtype()),
+                 op, ": input type (", c10::toString(input.dtype()), ") and weight type (",
+                 c10::toString(weight.dtype()), ") should be the same");
+    if (at::detail::ReducedScan::is_reduced(weight)) {   // computed in Float, rounded once
+        auto wide = [](const Tensor& t) {
+            return t.defined() ? torch::autograd::to_autograd(t, c10::ScalarType::Float) : t;
+        };
+        return torch::autograd::to_autograd(
+            conv_cpu<D>(op, wide(input), wide(weight), wide(bias), in_channels, out_channels, groups, k, st, pad, dil),
+            weight.dtype());
+    }
+    PT_CHECK_MSG(weight.dtype() == c10::ScalarType::Float, op, " (CPU): floating-point weight up to float32 expected, got ",
+                 c10::toString(weight.dtype()));
     Tensor inp = input.is_contiguous() ? input : input.contiguous();
     Tensor w = weight.is_contiguous() ? weight : weight.contiguous();
     at::native::detail::ConvShape shape;
