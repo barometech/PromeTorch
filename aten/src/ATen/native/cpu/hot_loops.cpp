@@ -472,10 +472,7 @@ void sgemm(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int64_t
         return;
     }
   #endif
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                (int)M, (int)N, (int)K,
-                alpha, A, (int)lda, B, (int)ldb,
-                beta, C, (int)ldc);
+    tuda::blas::cblas_product(false, false, M, K, N, alpha, A, lda, B, ldb, beta, C, ldc);
 #elif defined(PT_USE_SYSTEM_BLAS)
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                 (int)M, (int)N, (int)K,
@@ -493,10 +490,7 @@ void sgemm_nt(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int6
         return;
     }
   #endif
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                (int)M, (int)N, (int)K,
-                alpha, A, (int)lda, B, (int)ldb,
-                beta, C, (int)ldc);
+    tuda::blas::cblas_product(false, true, M, K, N, alpha, A, lda, B, ldb, beta, C, ldc);
 #elif defined(PT_USE_SYSTEM_BLAS)
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                 (int)M, (int)N, (int)K,
@@ -507,7 +501,13 @@ void sgemm_nt(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int6
 #endif
 }
 void sgemv(int64_t M, int64_t N, float alpha, const float* A, int64_t lda, const float* x, float beta, float* y) {
-#if defined(PT_USE_EML_BLAS)
+#if defined(PT_BLAS_SERIAL)
+    auto rows = [&](int64_t b, int64_t e) {
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)(e - b), (int)N, alpha, A + b * lda, (int)lda, x, 1, beta, y + b, 1);
+    };
+    if (M * N < 65536) rows(0, M);
+    else c10::get_thread_pool().parallel_for(0, M, rows, 1);
+#elif defined(PT_USE_EML_BLAS)
     cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)M, (int)N,
                 alpha, A, (int)lda, x, 1, beta, y, 1);
 #elif defined(PT_USE_SYSTEM_BLAS)
@@ -521,7 +521,9 @@ void sgemv(int64_t M, int64_t N, float alpha, const float* A, int64_t lda, const
 #endif
 }
 bool blas_runs_on_pool() {
-#if defined(PT_USE_EML_BLAS) || defined(PT_USE_SYSTEM_BLAS)
+#if defined(PT_BLAS_SERIAL)
+    return true;
+#elif defined(PT_USE_EML_BLAS) || defined(PT_USE_SYSTEM_BLAS)
     return false;
 #else
     return true;
@@ -529,7 +531,11 @@ bool blas_runs_on_pool() {
 }
 
 GemmTile gemm_tile() {
-    return blas_runs_on_pool() ? GemmTile{tuda::blas::MR, tuda::blas::NR} : GemmTile{0, 0};
+#if defined(PT_USE_EML_BLAS) || defined(PT_USE_SYSTEM_BLAS)
+    return {0, 0};   // the library packs by itself
+#else
+    return {tuda::blas::MR, tuda::blas::NR};
+#endif
 }
 
 void pack_tile_rows(int64_t M, int64_t K, const float* A, int64_t lda, float* packed) {
@@ -1002,10 +1008,7 @@ void sgemm_tn(int64_t M, int64_t K, int64_t N, float alpha, const float* A, int6
         return;
     }
   #endif
-    cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
-                (int)K, (int)N, (int)M,
-                alpha, A, (int)lda, B, (int)ldb,
-                beta, C, (int)ldc);
+    tuda::blas::cblas_product(true, false, K, M, N, alpha, A, lda, B, ldb, beta, C, ldc);
 #elif defined(PT_USE_SYSTEM_BLAS)
     // Direct system BLAS with CblasTrans — no transpose buffer needed
     cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,

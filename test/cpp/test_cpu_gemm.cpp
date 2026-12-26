@@ -93,6 +93,25 @@ TEST(CpuGemmTest, SgemmTnHonorsAlphaBetaLargeK) {
     EXPECT_LT(max_abs_err(K, N, M, 0.5f, A.data(), K, true, B.data(), N, false, 2.0f, C0.data(), C.data()), kTol);
 }
 
+// Every way a product is shared out among threads: few rows, few columns, a remainder in both.
+TEST(CpuGemmTest, AllShapesMatchTheDefinition) {
+    const int shapes[][3] = {{1, 700, 300}, {3, 300, 130}, {300, 300, 2}, {17, 65, 129}, {64, 784, 65},
+                             {131, 9, 257}, {50, 50, 50}, {513, 31, 33}, {200, 1, 700}};
+    for (const auto& s : shapes) {
+        const int M = s[0], K = s[1], N = s[2];
+        const auto A = pseudo_random(size_t(M) * K, 5), B = pseudo_random(size_t(K) * N, 6), C0 = pseudo_random(size_t(M) * N, 7);
+        auto C = C0;
+        at::native::hot::sgemm(M, K, N, 0.5f, A.data(), K, B.data(), N, 2.0f, C.data(), N);
+        EXPECT_LT(max_abs_err(M, N, K, 0.5f, A.data(), K, false, B.data(), N, false, 2.0f, C0.data(), C.data()), kTol) << M << "x" << K << "x" << N;
+        C = C0;
+        at::native::hot::sgemm_nt(M, K, N, 0.5f, A.data(), K, B.data(), K, 2.0f, C.data(), N);
+        EXPECT_LT(max_abs_err(M, N, K, 0.5f, A.data(), K, false, B.data(), K, true, 2.0f, C0.data(), C.data()), kTol) << M << "x" << K << "x" << N;
+        C = C0;
+        at::native::hot::sgemm_tn(K, M, N, 0.5f, A.data(), M, B.data(), N, 2.0f, C.data(), N);
+        EXPECT_LT(max_abs_err(M, N, K, 0.5f, A.data(), M, true, B.data(), N, false, 2.0f, C0.data(), C.data()), kTol) << M << "x" << K << "x" << N;
+    }
+}
+
 TEST(CpuGemmTest, AddmmKeepsSelfLargeM) {
     const int M = 512, K = 33, N = 21;
     auto vb = pseudo_random(M * N, 11), v1 = pseudo_random(M * K, 12), v2 = pseudo_random(K * N, 13);

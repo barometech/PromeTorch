@@ -261,7 +261,29 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
         find_path(_PT_EML_HDR eml/cblas.h
             HINTS /opt/mcst/eml/include /usr/include /usr/local/include
             PATH_SUFFIXES include)
-        find_library(_PT_EML_LIB NAMES eml_mt eml
+        # Кто делит умножение матриц на потоки. pool — наш пул поверх однопоточной
+        # libeml: на E2S в 2-30 раз быстрее libeml_mt (замер 26.12.2026, 16 ядер).
+        # library — libeml_mt: на E8C2 при numactl 245 GFLOPS на узел (замер 04.2026).
+        set(PT_EML_THREADS "auto" CACHE STRING "EML: auto | pool (libeml) | library (libeml_mt)")
+        set(_PT_EML_THREADS "${PT_EML_THREADS}")
+        if(_PT_EML_THREADS STREQUAL "auto")
+            separate_arguments(_PT_E2K_FLAGS NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")
+            file(WRITE ${CMAKE_BINARY_DIR}/CMakeFiles/pt_iset.cpp "")
+            execute_process(COMMAND ${CMAKE_CXX_COMPILER} ${_PT_E2K_FLAGS} -dM -E ${CMAKE_BINARY_DIR}/CMakeFiles/pt_iset.cpp
+                OUTPUT_VARIABLE _PT_E2K_MACROS ERROR_QUIET)
+            if(_PT_E2K_MACROS MATCHES "__iset__ [1-4][^0-9]")
+                set(_PT_EML_THREADS "pool")
+            else()
+                set(_PT_EML_THREADS "library")
+            endif()
+        endif()
+        if(_PT_EML_THREADS STREQUAL "pool")
+            set(_PT_EML_NAMES eml eml_mt)
+        else()
+            set(_PT_EML_NAMES eml_mt eml)
+        endif()
+        unset(_PT_EML_LIB CACHE)
+        find_library(_PT_EML_LIB NAMES ${_PT_EML_NAMES} NAMES_PER_DIR
             HINTS /opt/mcst/eml/lib /opt/mcst/lib64 /usr/lib64 /usr/lib)
         if(_PT_EML_HDR AND _PT_EML_LIB)
             # Runtime ELF compatibility check: libeml*.so может быть помечен
@@ -311,6 +333,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
         else()
             message(STATUS "BLAS: EML headers/lib не найдены, trying OpenBLAS")
             set(PT_USE_EML_BLAS OFF)
+        endif()
+        if(_PT_BLAS_PROVIDER STREQUAL "eml" AND NOT _PT_EML_LIB MATCHES "eml_mt")
+            add_compile_definitions(PT_BLAS_SERIAL)
+            message(STATUS "BLAS: EML однопоточная, умножение делит наш пул потоков")
         endif()
     endif()
 
@@ -933,7 +959,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
                         "~10-25× медленнее EML на GEMM! Почему EML/OpenBLAS не "
                         "выбраны — строки «BLAS:» выше. Если EML точно рабочий: "
                         "-DPT_EML_RUNTIME_OK=ON. "
-                        "После сборки проверь: ldd <бинарник> | grep eml_mt. "
+                        "После сборки проверь: ldd <бинарник> | grep eml. "
                         "Подробно: docs/BUILD_ELBRUS.md.")
     endif()
 

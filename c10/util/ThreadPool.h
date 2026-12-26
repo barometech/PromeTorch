@@ -294,7 +294,8 @@ public:
         if (t_in_parallel) { fn(begin, end); return; }
 
         // Маленькая работа — serial без bouncing на воркеров.
-        if (total < min_grain * num_workers_ || num_workers_ <= 1) {
+        // min_grain == 1 — единицы крупные: делим, даже если их меньше, чем потоков.
+        if (total < (min_grain <= 1 ? 2 : min_grain * num_workers_) || num_workers_ <= 1) {
             fn(begin, end);
             return;
         }

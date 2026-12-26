@@ -6,6 +6,7 @@
 # E2K. EML-заголовки при этом всегда на пути поиска — как на E16C, где EML
 # установлен, а выбран OpenBLAS:
 #   eml             PT_USE_EML_BLAS
+#   eml_pool        PT_USE_EML_BLAS PT_BLAS_SERIAL (однопоточная libeml)
 #   openblas_hdr    PT_USE_EML_BLAS PT_USE_OPENBLAS_BLAS PT_OPENBLAS_CBLAS_H
 #                   (+ cblas.h OpenBLAS на пути поиска)
 #   openblas_nohdr  PT_USE_EML_BLAS PT_USE_OPENBLAS_BLAS (libopenblas без -devel)
@@ -35,7 +36,7 @@ foreach(_f aten/src/ATen/native/cpu/hot_loops.cpp cmake/cblas_link_probe.cpp)
     endif()
 endforeach()
 list(LENGTH _tus _ntus)
-math(EXPR _total "3 * ${_ntus}")
+math(EXPR _total "4 * ${_ntus}")
 set(_base -std=c++17 -fsyntax-only "-I${SRC}" "-I${_stubs}")
 
 set(_omp_src "${CMAKE_CURRENT_BINARY_DIR}/e2k_blas_headers_selftest_omp.cpp")
@@ -49,11 +50,14 @@ if(NOT _rc EQUAL 0)
 endif()
 
 set(_fail 0)
-foreach(_cfg eml openblas_hdr openblas_nohdr)
+foreach(_cfg eml eml_pool openblas_hdr openblas_nohdr)
     set(_defs -DPT_USE_EML_BLAS)
     set(_inc "")
     if(_cfg MATCHES "^openblas")
         list(APPEND _defs -DPT_USE_OPENBLAS_BLAS)
+    endif()
+    if(_cfg STREQUAL "eml_pool")
+        list(APPEND _defs -DPT_BLAS_SERIAL)
     endif()
     if(_cfg STREQUAL "openblas_hdr")
         list(APPEND _defs -DPT_OPENBLAS_CBLAS_H)

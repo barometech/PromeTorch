@@ -399,6 +399,44 @@ static void sgemm_unpacked(int64_t M, int64_t K, int64_t N, float alpha, const f
     }
 }
 
+#if defined(PT_USE_EML_BLAS)
+// C[M,N] = alpha * op(A) @ op(B) + beta * C through CBLAS. PT_BLAS_SERIAL: the linked library works on
+// the calling thread, and tiles of C are shared out over our pool. On E2S (4 chips x 4 cores) this gives
+// 30..150 GFLOPS where libeml_mt gives 3..35: it starts and stops its own threads for every product.
+[[maybe_unused]] static void cblas_product(bool ta, bool tb, int64_t M, int64_t K, int64_t N, float alpha,
+                                           const float* A, int64_t lda, const float* B, int64_t ldb,
+                                           float beta, float* C, int64_t ldc) {
+    auto tile = [&](int64_t i0, int64_t i1, int64_t j0, int64_t j1) {
+        cblas_sgemm(CblasRowMajor, ta ? CblasTrans : CblasNoTrans, tb ? CblasTrans : CblasNoTrans,
+                    (int)(i1 - i0), (int)(j1 - j0), (int)K, alpha, A + i0 * (ta ? 1 : lda), (int)lda,
+                    B + j0 * (tb ? ldb : 1), (int)ldb, beta, C + i0 * ldc + j0, (int)ldc);
+    };
+#if defined(PT_BLAS_SERIAL)
+    auto& pool = c10::get_thread_pool();
+    const int64_t threads = pool.num_threads();
+    if (threads > 1 && M * K * N >= 100000) {
+        // The grid whose largest tile costs least; packing makes a tile cost its perimeter as well.
+        auto share = [](int64_t n, int64_t parts) { return std::min(n, (((n + parts - 1) / parts) + 7) / 8 * 8); };
+        int64_t h = M, w = N, best = INT64_MAX;
+        for (int64_t rows = 1; rows <= threads; ++rows) {
+            const int64_t th = share(M, rows), tw = share(N, threads / rows), cost = th * tw + 16 * (th + tw);
+            if (cost < best) { best = cost; h = th; w = tw; }
+        }
+        const int64_t cols = (N + w - 1) / w, tiles = (M + h - 1) / h * cols;
+        pool.parallel_for(0, tiles, [&](int64_t b, int64_t e) {
+            if (e - b == tiles) { tile(0, M, 0, N); return; }   // inside another parallel region
+            for (int64_t t = b; t < e; ++t) {
+                const int64_t i = t / cols * h, j = t % cols * w;
+                tile(i, std::min(M, i + h), j, std::min(N, j + w));
+            }
+        }, /*min_grain=*/1);
+        return;
+    }
+#endif
+    tile(0, M, 0, N);
+}
+#endif
+
 [[maybe_unused]] static void sgemm(
     int64_t M, int64_t K, int64_t N,
     float alpha,
@@ -409,10 +447,7 @@ static void sgemm_unpacked(int64_t M, int64_t K, int64_t N, float alpha, const f
 ) {
 #if defined(PT_USE_EML_BLAS)
     if (!eml_disabled()) {
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                    (int)M, (int)N, (int)K,
-                    alpha, A, (int)lda, B, (int)ldb,
-                    beta, C, (int)ldc);
+        cblas_product(false, false, M, K, N, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
 #elif defined(PT_USE_SYSTEM_BLAS)
@@ -458,10 +493,7 @@ static void sgemm_unpacked(int64_t M, int64_t K, int64_t N, float alpha, const f
 ) {
 #if defined(PT_USE_EML_BLAS)
     if (!eml_disabled()) {
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                    (int)M, (int)N, (int)K,
-                    alpha, A, (int)lda, B, (int)ldb,
-                    beta, C, (int)ldc);
+        cblas_product(false, true, M, K, N, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
 #elif defined(PT_USE_SYSTEM_BLAS)

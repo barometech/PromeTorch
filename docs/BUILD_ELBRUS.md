@@ -117,7 +117,7 @@ build-каталоге молча собирают с сериальным TudaB
 
 ```bash
 ldd build_elbrus/examples/pir/train_pir_elbrus | grep eml
-# libeml_mt.so → OK.  Пусто → фолбэк!
+# libeml_mt.so или libeml.so → OK.  Пусто → фолбэк!
 ```
 
 **Фикс** (сброс кэша пробы + принудительное включение):
@@ -202,7 +202,14 @@ python3 -c 'import prometorch as p; print(p.randn([2, 3]).mm(p.randn([3, 4])).sh
 
 Для `--python` нужен `Python.h` (пакет `python3-dev`). Если поставить пакет нельзя,
 укажите папку с заголовками: `PT_PYTHON_INCLUDE_DIR=/путь/include/python3.9`.
-Обычный `pip install .` тоже работает.
+
+Обычный `pip install .` тоже работает: на E2S (16 ядер) сборка пакета занимает около
+25 минут. Если `Python.h` лежит не в системе:
+
+```bash
+export CMAKE_ARGS="-DPython3_INCLUDE_DIR=/путь/include/python3.9 -DPython3_LIBRARY=/путь/libpython3.9.so"
+pip install .
+```
 
 Что делает скрипт:
 
@@ -223,14 +230,20 @@ CMake при `CMAKE_SYSTEM_PROCESSOR=e2k` (выставляется toolchain'о
 
 - `-DTUDA_E2K` — активация TUDA E2K-микроядра 6×6 (36 FMA-аккумуляторов)
 - `-DPT_USE_EML_BLAS` — диспатч `cblas_sgemm` в EML
+- `PT_EML_THREADS` — кто делит умножение матриц на потоки. `pool`: однопоточная `libeml`
+  поверх нашего пула, выбирается сама для v1–v4 (на E2S в 2–30 раз быстрее `libeml_mt`).
+  `library`: `libeml_mt`, выбирается сама для v5 и новее. Сменить: `-DPT_EML_THREADS=pool`
 - `-DPT_USE_NUMA` — NUMA-aware tiled GEMM (5.7× ускорение от 324 до 1840 GFLOPS)
-- `-O3 -ffast -faligned -fprefetch -fcache-opt -fswp-maxopers=800`
+- `-O3 -ffast -fno-finite-math-only -faligned -fprefetch -fcache-opt -fswp-maxopers=800`
 - `-march=elbrus-vN` (детектится по host CPU, override через `PT_E2K_MARCH`)
 - `-fopenmp` (многоядерный параллелизм критичен)
 
 `-frestrict-all` и `-frestrict-params` добавлять нельзя: они обещают компилятору,
 что указатели никогда не пересекаются. LCC 1.26 с ними ломает обычный C++: запуск
 потоков завершался ошибкой «Invalid argument».
+
+`-fno-finite-math-only` убирать нельзя: с одним `-ffast` LCC считает, что NaN и
+бесконечностей не бывает, и `isfinite(inf)` возвращает «да».
 
 Флаги `-ffast` и `-faligned` обязательны для активации APB hardware prefetch на
 ISA V1-V5 — даёт ×1.5 на streaming Q4_K reads.
@@ -242,10 +255,10 @@ build_elbrus/
   examples/gguf/test_gguf_inference     # основной inference binary
   examples/mnist/train_mnist_mlp        # MNIST training (15.2с/epoch на 32c)
   examples/pir/train_pir_elbrus         # PIR 342M training
-  test/cpp/                              # 505/507 тестов проходят
+  test/cpp/                              # тесты: ctest
 ```
 
-Время сборки на 32 ядрах: ~15-25 мин (Release с -O3 + LCC software pipelining).
+Время полной сборки с тестами: 32 ядра E8C2 — 15–25 мин, 16 ядер E2S — около 40 мин.
 
 ### Ручная сборка (без скрипта)
 
