@@ -302,7 +302,7 @@ __global__ void fused_qknorm_rope_kvwrite_kernel(
     float* __restrict__ K_cache,    // [max_seq, n_kv_heads * head_dim]
     float* __restrict__ V_cache,    // [max_seq, n_kv_heads * head_dim]
     int n_heads, int n_kv_heads, int head_dim,
-    int position, float rope_freq_base, float eps, bool add_one,
+    int position, float rope_freq_base, float eps, bool add_one, float inv_scale,
     int64_t cache_offset_row, bool neox)
 {
     // Grid: (max(n_heads, n_kv_heads),)
@@ -343,7 +343,7 @@ __global__ void fused_qknorm_rope_kvwrite_kernel(
         int half_dim = head_dim / 2;
         for (int d = tid; d < half_dim; d += blockDim.x) {
             float freq = 1.0f / powf(rope_freq_base, 2.0f * d / head_dim);
-            float theta = position * freq;
+            float theta = position * inv_scale * freq;
             float cos_t = cosf(theta);
             float sin_t = sinf(theta);
             int i0 = neox ? d : (2 * d);
@@ -388,7 +388,7 @@ __global__ void fused_qknorm_rope_kvwrite_kernel(
         int half_dim = head_dim / 2;
         for (int d = tid; d < half_dim; d += blockDim.x) {
             float freq = 1.0f / powf(rope_freq_base, 2.0f * d / head_dim);
-            float theta = position * freq;
+            float theta = position * inv_scale * freq;
             float cos_t = cosf(theta);
             float sin_t = sinf(theta);
             int i0 = neox ? d : (2 * d);
@@ -420,7 +420,7 @@ ATEN_CUDA_API void launch_fused_qknorm_rope_kvwrite(
     int n_heads, int n_kv_heads, int head_dim,
     int position, float rope_freq_base, float eps, bool add_one,
     int64_t cache_offset_row, bool neox,
-    cudaStream_t stream)
+    cudaStream_t stream, float rope_scale)
 {
     int num_blocks = n_heads > n_kv_heads ? n_heads : n_kv_heads;
     int block_size = 128;
@@ -435,7 +435,7 @@ ATEN_CUDA_API void launch_fused_qknorm_rope_kvwrite(
     fused_qknorm_rope_kvwrite_kernel<<<num_blocks, block_size, shared_mem, stream>>>(
         Q, K, V, q_norm_w, k_norm_w, K_cache, V_cache,
         n_heads, n_kv_heads, head_dim,
-        position, rope_freq_base, eps, add_one, cache_offset_row, neox);
+        position, rope_freq_base, eps, add_one, 1.0f / rope_scale, cache_offset_row, neox);
 }
 
 // ============================================================================
@@ -688,7 +688,7 @@ __global__ void fused_qknorm_rope_kvwrite_graph_kernel(
     float* __restrict__ K_cache, float* __restrict__ V_cache,
     int n_heads, int n_kv_heads, int head_dim,
     const int64_t* __restrict__ d_past_len,
-    float rope_freq_base, float eps, bool add_one, bool neox)
+    float rope_freq_base, float eps, bool add_one, bool neox, float inv_scale)
 {
     int64_t past_len = *d_past_len;
     int position = (int)past_len;
@@ -721,7 +721,7 @@ __global__ void fused_qknorm_rope_kvwrite_graph_kernel(
         int half_dim = head_dim / 2;
         for (int d = tid; d < half_dim; d += blockDim.x) {
             float freq = 1.0f / powf(rope_freq_base, 2.0f * d / head_dim);
-            float theta = position * freq;
+            float theta = position * inv_scale * freq;
             float cos_t = cosf(theta), sin_t = sinf(theta);
             int i0 = neox ? d : (2*d);
             int i1 = neox ? (d + half_dim) : (2*d + 1);
@@ -756,7 +756,7 @@ __global__ void fused_qknorm_rope_kvwrite_graph_kernel(
         int half_dim = head_dim / 2;
         for (int d = tid; d < half_dim; d += blockDim.x) {
             float freq = 1.0f / powf(rope_freq_base, 2.0f * d / head_dim);
-            float theta = position * freq;
+            float theta = position * inv_scale * freq;
             float cos_t = cosf(theta), sin_t = sinf(theta);
             int i0 = neox ? d : (2*d);
             int i1 = neox ? (d + half_dim) : (2*d + 1);
@@ -781,14 +781,14 @@ ATEN_CUDA_API void launch_fused_qknorm_rope_kvwrite_graph(
     float* K_cache, float* V_cache,
     int n_heads, int n_kv_heads, int head_dim,
     const int64_t* d_past_len, float rope_freq_base, float eps, bool add_one,
-    bool neox, cudaStream_t stream)
+    bool neox, cudaStream_t stream, float rope_scale)
 {
     int num_blocks = n_heads > n_kv_heads ? n_heads : n_kv_heads;
     int block_size = head_dim > 128 ? 256 : 128;
     int shared_mem = block_size * sizeof(float);
     fused_qknorm_rope_kvwrite_graph_kernel<<<num_blocks, block_size, shared_mem, stream>>>(
         Q, K, V, q_norm_w, k_norm_w, K_cache, V_cache,
-        n_heads, n_kv_heads, head_dim, d_past_len, rope_freq_base, eps, add_one, neox);
+        n_heads, n_kv_heads, head_dim, d_past_len, rope_freq_base, eps, add_one, neox, 1.0f / rope_scale);
 }
 
 // Flash decode with device pointer past_len (CUDA Graph compatible)

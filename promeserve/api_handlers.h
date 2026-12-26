@@ -1083,7 +1083,9 @@ private:
         // loaded by the PREVIOUS request → after a model switch the prompt was
         // built with the other model's template (cross-request state leak).
         std::string formatted_prompt =
-            format_chat_messages(body["messages"], model_name, model->config.architecture);
+            format_chat_messages(body["messages"], model_name, model->config.architecture,
+                                 chat_dialect_(model.get()),
+                                 body.has("think") && !body["think"].as_bool(true));
 
 #ifdef PT_DEBUG_HTTP
         std::cerr << "[Chat] Model ready: " << model_name
@@ -1697,59 +1699,84 @@ private:
     }
 
     // `arch` — architecture of the model that will actually run the prompt.
+    // Chat dialect of a loaded model. The GGUF architecture alone is not enough:
+    // Mistral and Llama 3 are both "llama", DeepSeek-R1-Distill-Qwen is "qwen2"
+    // but has its own turn markers. The tokenizer's special tokens decide.
+    static std::string chat_dialect_(const torch::io::GGUFModel* model) {
+        const auto& a = model->config.architecture;
+        const auto& t = model->tokenizer.token_to_id;
+        auto has = [&](const char* tok) { return t.count(tok) != 0; };
+        if (has("<\xef\xbd\x9c" "User\xef\xbd\x9c>")) return "deepseek";
+        if (a == "qwen2" || a == "qwen3" || has("<|im_start|>")) return "chatml";
+        if (a == "gemma3" || a == "gemma2") return "gemma";
+        if (a == "phi3" || a == "phi2") return "phi3";
+        if (has("<|start_header_id|>")) return "llama3";
+        if (has("[INST]") || a == "llama") return "mistral";
+        return "plain";
+    }
+
+    // Ollama /api/chat prompt. no_think = request field "think": false; for Qwen3 it
+    // is the official enable_thinking=False form (an empty think block).
     std::string format_chat_messages(const json::JsonValue& messages, const std::string& model_name,
-                                     std::string arch = std::string()) {
-        if (arch.empty()) {
-            // Guess from model name
-            if (model_name.find("qwen") != std::string::npos) arch = "qwen3";
-            else if (model_name.find("gemma") != std::string::npos) arch = "gemma3";
-            else if (model_name.find("llama") != std::string::npos) arch = "llama";
+                                     std::string arch = std::string(),
+                                     std::string dialect = std::string(), bool no_think = false) {
+        if (dialect.empty()) {
+            if (arch.empty()) {
+                if (model_name.find("qwen") != std::string::npos) arch = "qwen3";
+                else if (model_name.find("gemma") != std::string::npos) arch = "gemma3";
+                else if (model_name.find("llama") != std::string::npos) arch = "llama";
+            }
+            dialect = (arch == "qwen2" || arch == "qwen3") ? "chatml"
+                    : (arch == "gemma3" || arch == "gemma2") ? "gemma"
+                    : (arch == "phi3") ? "phi3" : (arch == "llama") ? "llama3" : "plain";
         }
 
-        std::string result;
-
+        std::string result, pending_system;
+        if (dialect == "llama3") result = "<|begin_of_text|>";
         for (auto& msg : messages.arr) {
             std::string role = msg["role"].as_string();
             std::string content = msg["content"].as_string();
-
-            if (arch == "qwen3") {
+            if (dialect == "chatml") {
                 result += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
-            } else if (arch == "gemma3" || arch == "gemma2") {
-                if (role == "user") {
-                    result += "<start_of_turn>user\n" + content + "<end_of_turn>\n";
-                } else if (role == "assistant") {
-                    result += "<start_of_turn>model\n" + content + "<end_of_turn>\n";
-                } else if (role == "system") {
-                    result += "<start_of_turn>user\n[System: " + content + "]\n<end_of_turn>\n";
-                }
-            } else if (arch == "llama") {
-                if (role == "system") {
-                    result += "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
-                              + content + "<|eot_id|>";
-                } else if (role == "user") {
-                    result += "<|start_header_id|>user<|end_header_id|>\n\n"
-                              + content + "<|eot_id|>";
-                } else if (role == "assistant") {
-                    result += "<|start_header_id|>assistant<|end_header_id|>\n\n"
-                              + content + "<|eot_id|>";
-                }
+            } else if (dialect == "gemma") {
+                if (role == "system") pending_system += content + "\n\n";
+                else if (role == "assistant") result += "<start_of_turn>model\n" + content + "<end_of_turn>\n";
+                else { result += "<start_of_turn>user\n" + pending_system + content + "<end_of_turn>\n"; pending_system.clear(); }
+            } else if (dialect == "llama3") {
+                result += "<|start_header_id|>" + role + "<|end_header_id|>\n\n" + content + "<|eot_id|>";
+            } else if (dialect == "phi3") {
+                result += "<|" + role + "|>\n" + content + "<|end|>\n";
+            } else if (dialect == "mistral") {
+                if (role == "system") pending_system += content + "\n\n";
+                else if (role == "assistant") result += " " + content + "</s>";
+                else { result += "[INST] " + pending_system + content + " [/INST]"; pending_system.clear(); }
+            } else if (dialect == "deepseek") {
+                if (role == "system") result += content;
+                else if (role == "assistant") result += "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>" + content + "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>";
+                else result += "<\xef\xbd\x9c" "User\xef\xbd\x9c>" + content;
             } else {
-                // Generic fallback
                 result += role + ": " + content + "\n";
             }
         }
 
-        // Add assistant prompt suffix
-        if (arch == "qwen3") {
+        if (dialect == "chatml") {
             result += "<|im_start|>assistant\n";
-        } else if (arch == "gemma3" || arch == "gemma2") {
+            if (no_think) result += "<think>\n\n</think>\n\n";
+        } else if (dialect == "gemma") {
             result += "<start_of_turn>model\n";
-        } else if (arch == "llama") {
+        } else if (dialect == "llama3") {
             result += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        } else if (dialect == "phi3") {
+            result += "<|assistant|>\n";
+        } else if (dialect == "mistral") {
+            if (!pending_system.empty()) result += "[INST] " + pending_system + "[/INST]";
+            result = "<s>" + result;
+        } else if (dialect == "deepseek") {
+            result += "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>";
+            if (no_think) result += "<think>\n\n</think>\n\n";
         } else {
             result += "assistant: ";
         }
-
         return result;
     }
 

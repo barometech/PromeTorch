@@ -714,6 +714,10 @@ private:
             result.replace(pos, sp_marker.size(), " ");
             pos += 1;
         }
+        // SentencePiece pieces are plain UTF-8: the GPT-2 byte mapping below must not touch
+        // them. It used to, and turned «, », ±, é ... (code points U+00A1..U+00FF) into
+        // single invalid bytes for Gemma, Phi-3, Mistral, Llama 2.
+        if (model_type == "llama") return result;
 
         // GPT-2: Ġ (U+0120, UTF-8: 0xC4 0xA0) → space
         const std::string gpt2_space = "\xc4\xa0";

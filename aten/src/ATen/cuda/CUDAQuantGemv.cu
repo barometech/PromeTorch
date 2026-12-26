@@ -1151,6 +1151,51 @@ ATEN_CUDA_API void launch_q4_0_gemv(
 }
 
 // ============================================================================
+// Q8_0 GEMV — one warp per output row. Q8_0 block (34 bytes = 32 values):
+//   d (fp16) + qs[32] (int8);  value = d * qs[i]. Lane i takes element i.
+// ============================================================================
+__global__ void q8_0_gemv_kernel(
+    const uint8_t* __restrict__ weights,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int K, int N,
+    int64_t row_stride_bytes)
+{
+    extern __shared__ float x_shared[];
+    const int tid = threadIdx.x;
+    const int warps_per_block = blockDim.x / 32;
+    const int lane = tid & 31;
+    const int n = blockIdx.x * warps_per_block + tid / 32;
+    for (int k = tid; k < K; k += blockDim.x) x_shared[k] = x[k];
+    __syncthreads();
+    if (n >= N) return;
+    const uint8_t* row_data = weights + (int64_t)n * row_stride_bytes;
+    float sum = 0.0f;
+    for (int blk = 0; blk < K / 32; ++blk) {
+        const uint8_t* block_ptr = row_data + (int64_t)blk * 34;
+        uint16_t d_bits;
+        memcpy(&d_bits, block_ptr, 2);
+        const float d = fp16_to_fp32_device(d_bits);
+        const int q = (int)reinterpret_cast<const int8_t*>(block_ptr + 2)[lane];
+        sum += d * (float)q * x_shared[blk * 32 + lane];
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_down_sync(WARP_MASK, sum, offset);
+    if (lane == 0) y[n] = sum;
+}
+
+ATEN_CUDA_API void launch_q8_0_gemv(
+    const void* weights, const float* x, float* y,
+    int K, int N, int64_t row_stride_bytes, cudaStream_t stream)
+{
+    const int WARPS = 8;
+    const int BLOCK_SIZE = WARPS * 32;
+    int grid = (N + WARPS - 1) / WARPS;
+    q8_0_gemv_kernel<<<grid, BLOCK_SIZE, K * sizeof(float), stream>>>(
+        static_cast<const uint8_t*>(weights), x, y, K, N, row_stride_bytes);
+}
+
+// ============================================================================
 // Q5_K GEMV — Warp-cooperative with coalesced access
 // ============================================================================
 // Q5_K block (176 bytes = 256 values):
@@ -2229,6 +2274,8 @@ ATEN_CUDA_API void init_cuda_kernel_smem_attributes(int max_hidden, int max_inte
     set_max((const void*)q4km_fused_gate_up_kernel, std::max(smem_h_fp32, smem_i_fp32));
     set_max((const void*)q6k_gemv_kernel, smem_h_fp32);
     set_max((const void*)q5k_gemv_kernel, smem_h_fp32);
+    set_max((const void*)q4_0_gemv_kernel, smem_h_fp32);
+    set_max((const void*)q8_0_gemv_kernel, smem_h_fp32);
     set_max((const void*)q4km_persistent_gemv_accumulate_kernel, smem_h_fp32);
     set_max((const void*)q4km_fused_rmsnorm_qkv_gemv_kernel, smem_h_fp32);
     set_max((const void*)q4km_fused_rmsnorm_gate_up_kernel, smem_h_fp32);

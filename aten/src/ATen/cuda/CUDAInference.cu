@@ -149,7 +149,7 @@ ATEN_CUDA_API void launch_per_head_rms_norm(
 __global__ void rope_kernel(
     float* __restrict__ data,   // [seq_len, n_heads * head_dim]
     int seq_len, int n_heads, int head_dim,
-    int position_offset, float freq_base, bool neox)
+    int position_offset, float freq_base, bool neox, float inv_scale)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total_pairs = seq_len * n_heads * (head_dim / 2);
@@ -163,7 +163,7 @@ __global__ void rope_kernel(
 
     int pos = position_offset + s;
     float freq = 1.0f / powf(freq_base, 2.0f * d / head_dim);
-    float theta = pos * freq;
+    float theta = pos * inv_scale * freq;
     float cos_t = cosf(theta);
     float sin_t = sinf(theta);
 
@@ -182,13 +182,13 @@ __global__ void rope_kernel(
 ATEN_CUDA_API void launch_rope(
     float* data, int seq_len, int n_heads, int head_dim,
     int position_offset, float freq_base, bool neox,
-    cudaStream_t stream)
+    cudaStream_t stream, float rope_scale)
 {
     int total_pairs = seq_len * n_heads * (head_dim / 2);
     int block_size = 256;
     int num_blocks = (total_pairs + block_size - 1) / block_size;
     rope_kernel<<<num_blocks, block_size, 0, stream>>>(
-        data, seq_len, n_heads, head_dim, position_offset, freq_base, neox);
+        data, seq_len, n_heads, head_dim, position_offset, freq_base, neox, 1.0f / rope_scale);
 }
 
 // ============================================================================

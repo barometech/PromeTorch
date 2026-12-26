@@ -1063,6 +1063,38 @@ public:
     int64_t* d_past_len_ = nullptr;  // Device memory for past_len (graph-compatible RoPE/KV)
     cudaStream_t decode_stream_ = nullptr;
 
+    // Frees every cudaMalloc/cudaHostAlloc buffer the model owns. Without it each model
+    // switch in PromeServe leaked the whole model (4-5 GB per 4-8B model): the 6th
+    // switch ran out of VRAM, cuBLAS failed to start and answers came out garbled.
+    // Tensor buffers (KV cache, scratch tensors) go back to the caching allocator.
+    void release_cuda_resources_() {
+        auto fq = [](QuantizedWeight& w) {
+            if (w.gpu_data) { cudaFree(w.gpu_data); w.gpu_data = nullptr; }
+            if (w.fp16_data) { cudaFree(w.fp16_data); w.fp16_data = nullptr; }
+            w.valid = false;
+        };
+        for (auto& L : layers) {
+            for (QuantizedWeight* w : {&L.q_attn_q, &L.q_attn_k, &L.q_attn_v, &L.q_attn_output,
+                                       &L.q_ffn_gate, &L.q_ffn_up, &L.q_ffn_down, &L.q_attn_qkv,
+                                       &L.q_ffn_gate_up, &L.q_attn_kv_a_mqa, &L.q_attn_k_b, &L.q_attn_v_b,
+                                       &L.q_ffn_gate_inp, &L.q_ffn_gate_exps, &L.q_ffn_up_exps,
+                                       &L.q_ffn_down_exps, &L.q_ffn_gate_shexp, &L.q_ffn_up_shexp,
+                                       &L.q_ffn_down_shexp})
+                fq(*w);
+        }
+        fq(q_output_weight);
+        auto f = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        f(scratch_.q8_buf); f(scratch_.x_fp16_buf); f(scratch_.y_fp16_buf);
+        f(scratch_.fd_partial_O); f(scratch_.fd_partial_lse); f(scratch_.fd_partial_max);
+        f(lm_head_fp16_); f(prefill_w_fp16_); f(prefill_x_fp16_);
+        prefill_w_fp16_cap_ = 0; prefill_x_fp16_cap_ = 0;
+        f(d_token_id_); f(d_past_len_);
+        if (h_past_len_pinned_) { cudaFreeHost(h_past_len_pinned_); h_past_len_pinned_ = nullptr; }
+        if (h_token_id_pinned_) { cudaFreeHost(h_token_id_pinned_); h_token_id_pinned_ = nullptr; }
+        invalidate_graph();
+        if (decode_stream_) { cudaStreamDestroy(decode_stream_); decode_stream_ = nullptr; }
+    }
+
     void invalidate_graph() {
         if (decode_graph_exec_) {
             cudaGraphExecDestroy(decode_graph_exec_);
@@ -1092,6 +1124,15 @@ public:
     // Tensor-parallel (multi-process DDP) state for CPU inference.
     // When enabled, forward_decode_cpu_tp() is used instead of forward_decode_cpu().
     GGUFTPConfig tp_;
+    GGUFModel() = default;
+    GGUFModel(const GGUFModel&) = delete;
+    GGUFModel& operator=(const GGUFModel&) = delete;
+    ~GGUFModel() {
+#ifdef PT_USE_CUDA
+        release_cuda_resources_();
+#endif
+    }
+
     bool tp_enabled() const { return tp_.enabled; }
 
     // === Algorithmic acceleration ===
@@ -1274,6 +1315,27 @@ public:
     // Call AFTER to_cuda(). Re-reads GGUF file to get raw quant blocks.
     // ========================================================================
 
+    // GEMV kernels keep the input vector in shared memory: K > 12288 floats needs the
+    // per-kernel limit raised above 48 KB. It must happen before the FIRST GPU forward —
+    // it used to run only at the first decode step, so prompt processing (prefill) of every
+    // model with a FFN wider than 12288 (Qwen2.5-7B, DeepSeek-R1-Distill-7B, Mistral-7B)
+    // launched kernels that silently failed, and the answer was garbage.
+    // Process-wide maximum, so a later, larger model in the same process raises it again.
+    void ensure_cuda_smem_attributes_() {
+#ifdef PT_USE_CUDA
+        static int done_K = 0;
+        const int64_t H = config.hidden_size, inter = config.intermediate_size;
+        const int64_t q_dim = config.num_heads * config.head_dim;
+        const int64_t kv_dim = kv_cache_row_width();
+        int64_t m1 = (H > q_dim) ? H : q_dim;
+        int64_t m2 = (kv_dim > inter) ? kv_dim : inter;
+        int max_K = static_cast<int>(m1 > m2 ? m1 : m2);
+        if (max_K <= done_K) return;
+        at::cuda::init_cuda_kernel_smem_attributes(max_K, static_cast<int>(inter));
+        done_K = max_K;
+#endif
+    }
+
     void load_quantized_to_cuda() {
 #ifdef PT_USE_CUDA
         if (gguf_file_path_.empty()) {
@@ -1306,6 +1368,21 @@ public:
                 qw.total_bytes = static_cast<int64_t>(raw.data.size());
                 qw.quant_type = type;
 
+                cudaError_t err = cudaMalloc(&qw.gpu_data, qw.total_bytes);
+                if (err == cudaSuccess) {
+                    cudaMemcpy(qw.gpu_data, raw.data.data(), qw.total_bytes, cudaMemcpyHostToDevice);
+                    qw.valid = true;
+                }
+                return;
+            }
+            else if (type == gguf::GGML_TYPE_Q8_0) {
+                // Q8_0: 32-element blocks of 34 bytes (fp16 d + int8 qs[32]).
+                auto raw = reader.load_raw_tensor(name);
+                qw.rows = raw.shape[0];
+                qw.cols = raw.shape[1];
+                qw.row_stride_bytes = (qw.cols / 32) * 34;
+                qw.total_bytes = static_cast<int64_t>(raw.data.size());
+                qw.quant_type = type;
                 cudaError_t err = cudaMalloc(&qw.gpu_data, qw.total_bytes);
                 if (err == cudaSuccess) {
                     cudaMemcpy(qw.gpu_data, raw.data.data(), qw.total_bytes, cudaMemcpyHostToDevice);
@@ -1528,6 +1605,7 @@ public:
                 lm_head_fp16_ = nullptr;
             }
         }
+        ensure_cuda_smem_attributes_();
 #else
         std::cerr << "[Quant] CUDA not available" << std::endl;
 #endif
@@ -3012,16 +3090,8 @@ public:
         // Per-thread default stream (nullptr) was 30% slower in testing.
         if (!decode_stream_) {
             cudaStreamCreate(&decode_stream_);
-            static bool smem_inited = false;
-            if (!smem_inited) {
-                // MSVC + windows.h max macro collision: use extra parens to bypass macro expansion.
-                int64_t m1 = (H > q_dim) ? (int64_t)H : (int64_t)q_dim;
-                int64_t m2 = (kv_dim > inter) ? (int64_t)kv_dim : (int64_t)inter;
-                int max_K = static_cast<int>(m1 > m2 ? m1 : m2);
-                at::cuda::init_cuda_kernel_smem_attributes(max_K, static_cast<int>(inter));
-                smem_inited = true;
-            }
         }
+        ensure_cuda_smem_attributes_();
         cudaStream_t s = decode_stream_;
 
         // CUDA Graph: replay or capture
@@ -3194,8 +3264,8 @@ public:
                     kv_cache.value_cache[i].mutable_data_ptr<float>(),
                     static_cast<int>(n_heads), static_cast<int>(n_kv_heads),
                     static_cast<int>(head_dim),
-                    d_past_len_, config.rope_freq_base,
-                    eps, add_one, config.rope_neox, s);
+                    d_past_len_, config.layer_rope_freq_base(i),
+                    eps, add_one, config.rope_neox, s, config.layer_rope_scale(i));
             } else {
                 at::cuda::launch_fused_qknorm_rope_kvwrite(
                     sp.buf_q.mutable_data_ptr<float>(),
@@ -3207,8 +3277,8 @@ public:
                     kv_cache.value_cache[i].mutable_data_ptr<float>(),
                     static_cast<int>(n_heads), static_cast<int>(n_kv_heads),
                     static_cast<int>(head_dim),
-                    static_cast<int>(past_len), config.rope_freq_base,
-                    eps, add_one, past_len, config.rope_neox, s);
+                    static_cast<int>(past_len), config.layer_rope_freq_base(i),
+                    eps, add_one, past_len, config.rope_neox, s, config.layer_rope_scale(i));
             }
             PROF_END(profiler, "fused_qknorm_rope_kv");
 
@@ -3573,6 +3643,9 @@ public:
                 handled = true;
             } else if (qw.is_q4_0() && qw.gpu_data) {
                 at::cuda::launch_q4_0_gemv(qw.gpu_data, x, y, K, Nr, qw.row_stride_bytes, stream);
+                handled = true;
+            } else if (qw.is_q8_0() && qw.gpu_data) {
+                at::cuda::launch_q8_0_gemv(qw.gpu_data, x, y, K, Nr, qw.row_stride_bytes, stream);
                 handled = true;
             } else if (qw.is_f16() && qw.gpu_data) {
                 // FP16 weight: use simple FP16→FP32 dequant GEMV
@@ -4381,6 +4454,11 @@ public:
             ? std::string(sys_env)
             : std::string("You are a helpful assistant.");
 
+        // DeepSeek-R1-Distill-* are "qwen2"/"llama" by architecture but have their own
+        // turn markers; ChatML made them answer nonsense.
+        if (tokenizer.token_to_id.count("<\xef\xbd\x9c" "User\xef\xbd\x9c>")) {
+            return sys + "<\xef\xbd\x9c" "User\xef\xbd\x9c>" + prompt + "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>";
+        }
         // BUG-12 part: qwen2 / qwen2.5 используют ChatML (тот же что qwen3).
         // Раньше qwen2 fallthrough на raw prompt → модель срывалась после
         // первого предложения.
@@ -7427,6 +7505,9 @@ public:
                 } else if (qw.is_q4_0()) {
                     at::cuda::launch_q4_0_gemv(qw.gpu_data, x_ptr, y_ptr,
                         K, N, qw.row_stride_bytes, nullptr);
+                } else if (qw.is_q8_0()) {
+                    at::cuda::launch_q8_0_gemv(qw.gpu_data, x_ptr, y_ptr,
+                        K, N, qw.row_stride_bytes, nullptr);
                 } else if (qw.is_f16()) {
                     at::cuda::launch_fp16_gemv(qw.gpu_data, x_ptr, y_ptr, K, N, nullptr);
                 }
@@ -7924,7 +8005,7 @@ public:
                 static_cast<int>(seq_len), static_cast<int>(n_heads),
                 static_cast<int>(head_dim),
                 static_cast<int>(position_offset), freq_base,
-                config.rope_neox, nullptr);
+                config.rope_neox, nullptr, rope_scale);
             return;
         }
 #endif
@@ -8434,15 +8515,16 @@ inline Tensor GGUFModel::forward_decode_cpu_deepseek2(int64_t token_id) {
 // Convenience functions
 // ============================================================================
 
-inline GGUFModel load_gguf_model(const std::string& gguf_path) {
-    GGUFModel model;
-    model.load(gguf_path);
+// A model owns GPU buffers and is not copyable: the loaders hand it out by pointer.
+inline std::unique_ptr<GGUFModel> load_gguf_model(const std::string& gguf_path) {
+    auto model = std::make_unique<GGUFModel>();
+    model->load(gguf_path);
     return model;
 }
 
-inline GGUFModel load_ollama_model(const std::string& model_name) {
-    GGUFModel model;
-    model.load_ollama(model_name);
+inline std::unique_ptr<GGUFModel> load_ollama_model(const std::string& model_name) {
+    auto model = std::make_unique<GGUFModel>();
+    model->load_ollama(model_name);
     return model;
 }
 
