@@ -271,6 +271,9 @@ inline Tensor softmax_raw(const Tensor& input, int64_t dim) {
     if (dim < 0) dim = input.dim() + dim;
 
 #ifdef PT_USE_CUDA
+#ifdef PT_CUDA_INDEXING
+    if (Tensor out; at::cuda_ops::try_softmax(input, dim, /*log=*/false, out)) return out;
+#endif
     if (at::cuda_ops::usable</*Half=*/true>(input)) {
         return at::cuda_ops::softmax(input, static_cast<int>(dim));
     }
@@ -294,8 +297,11 @@ inline Tensor log_softmax_raw(const Tensor& input, int64_t dim) {
     if (dim < 0) dim = input.dim() + dim;
 
 #ifdef PT_USE_CUDA
+#ifdef PT_CUDA_INDEXING
+    if (Tensor out; at::cuda_ops::try_softmax(input, dim, /*log=*/true, out)) return out;
+#endif
     if (input.is_cuda()) {
-        // No native CUDA log_softmax kernel: compute on the host (plain copies;
+        // No kernel for this dtype: compute on the host (plain copies;
         // the caller attaches the backward to the CUDA input).
         Tensor h = torch::nn::detail::copy_to_device(input, c10::Device(c10::DeviceType::CPU));
         return torch::nn::detail::copy_to_device(log_softmax_raw(h, dim), input.device());
@@ -326,10 +332,18 @@ inline Tensor dropout(const Tensor& input, double p = 0.5, bool training = true,
         return input;
     }
 
-    // default generator: controlled by at::manual_seed / get_rng_state
-    auto& gen = at::Generator::getDefault();
-    std::lock_guard<std::mutex> rng_lock(gen.mutex());
-    Tensor output = nn::detail::dropout_autograd(input, p, gen.engine());
+    Tensor output;
+#ifdef PT_CUDA_INDEXING
+    if (p < 1.0 && at::cuda_ops::usable(input)) {
+        output = torch::autograd::mul_autograd(input, at::cuda_ops::dropout_mask(input.sizes(), p, input));
+    }
+#endif
+    if (!output.defined()) {
+        // default generator: controlled by at::manual_seed / get_rng_state
+        auto& gen = at::Generator::getDefault();
+        std::lock_guard<std::mutex> rng_lock(gen.mutex());
+        output = nn::detail::dropout_autograd(input, p, gen.engine());
+    }
 
     // In-place write only when no graph is recorded: overwriting a tracked input
     // would corrupt the values saved for backward.

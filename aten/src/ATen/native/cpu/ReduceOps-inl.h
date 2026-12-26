@@ -648,6 +648,9 @@ PT_OPS_API bool any(const Tensor& self) {
 
 // Sort along dimension
 PT_OPS_API std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim, bool descending) {
+#ifdef PT_CUDA_INDEXING
+    if (Tensor v, i; cuda_ops::try_sort(self, dim, descending, v, i)) return std::make_tuple(v, i);
+#endif
     PT_HOST_FALLBACK(sort, self, dim, descending);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -674,6 +677,14 @@ PT_OPS_API Tensor argsort(const Tensor& self, int64_t dim, bool descending) {
 
 // Topk
 PT_OPS_API std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_t dim, bool largest, bool sorted) {
+#ifdef PT_CUDA_INDEXING
+    if (self.is_cuda() && self.dim() > 0) {
+        const int64_t along = dim < 0 ? dim + self.dim() : dim;
+        if (Tensor v, i; along >= 0 && along < self.dim() && k >= 0 && k <= self.size(along) &&
+                         cuda_ops::try_sort(self, along, largest, v, i))
+            return std::make_tuple(v.narrow(along, 0, k).contiguous(), i.narrow(along, 0, k).contiguous());
+    }
+#endif
     PT_HOST_FALLBACK(topk, self, k, dim, largest, sorted);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -699,6 +710,7 @@ PT_OPS_API std::tuple<Tensor, Tensor> topk(const Tensor& self, int64_t k, int64_
 
 // Cumulative sum along dimension
 PT_OPS_API Tensor cumsum(const Tensor& self, int64_t dim) {
+    PT_TRY_CUDA(try_cumsum, self, dim);
     PT_HOST_FALLBACK(cumsum, self, dim);
     if (self.dtype() == c10::ScalarType::Bool) return cumsum(self.to(c10::ScalarType::Byte), dim);
     int64_t ndim = self.dim();

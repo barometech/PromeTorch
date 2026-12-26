@@ -158,6 +158,7 @@ PT_OPS_API Tensor index(const Tensor& self, int64_t index) {
 }
 
 PT_OPS_API Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index) {
+    PT_TRY_CUDA(try_index_select, self, dim, index);
     PT_HOST_FALLBACK(index_select, self, dim, index);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -263,6 +264,9 @@ PT_OPS_API Tensor masked_select(const Tensor& self, const Tensor& mask) {
 // ============================================================================
 
 PT_OPS_API Tensor& masked_fill_(Tensor& self, const Tensor& mask, Scalar value) {
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_masked_fill_(self, mask, value)) return self;
+#endif
     PT_HOST_FALLBACK_INPLACE(masked_fill_, self, mask, value);
     PT_CHECK_MSG(mask.dtype() == c10::ScalarType::Bool,
         "masked_fill_: mask must be BoolTensor");
@@ -289,6 +293,7 @@ PT_OPS_API Tensor masked_fill(const Tensor& self, const Tensor& mask, Scalar val
 // ============================================================================
 
 PT_OPS_API Tensor where(const Tensor& condition, const Tensor& self, const Tensor& other) {
+    PT_TRY_CUDA(try_where, condition, self, other);
     PT_HOST_FALLBACK(where, condition, self, other);
     PT_CHECK_MSG(condition.dtype() == c10::ScalarType::Bool,
         "where: condition must be BoolTensor");
@@ -371,6 +376,7 @@ PT_OPS_API Tensor nonzero(const Tensor& self) {
 // ============================================================================
 
 PT_OPS_API Tensor gather(const Tensor& self, int64_t dim, const Tensor& index) {
+    PT_TRY_CUDA(try_gather, self, dim, index);
     PT_HOST_FALLBACK(gather, self, dim, index);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;
@@ -478,6 +484,9 @@ PT_OPS_API Tensor scatter(const Tensor& self, int64_t dim, const Tensor& index, 
 // ============================================================================
 
 PT_OPS_API Tensor& scatter_add_(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+#ifdef PT_CUDA_INDEXING
+    if (cuda_ops::try_scatter_add_(self, dim, index, src)) return self;
+#endif
     PT_HOST_FALLBACK_INPLACE(scatter_add_, self, dim, index, src);
     int64_t ndim = self.dim();
     if (dim < 0) dim += ndim;

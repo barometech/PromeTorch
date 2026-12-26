@@ -680,6 +680,7 @@ PT_OPS_API std::vector<Tensor> chunk(const Tensor& self, int64_t chunks, int64_t
 // ============================================================================
 
 PT_OPS_API Tensor cat(const std::vector<Tensor>& tensors, int64_t dim) {
+    PT_TRY_CUDA(try_cat, tensors, dim);
     PT_HOST_FALLBACK(cat, tensors, dim);
     PT_CHECK_MSG(!tensors.empty(), "cat: empty tensor list");
 

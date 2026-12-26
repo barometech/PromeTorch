@@ -338,6 +338,9 @@ PT_OPS_API Tensor& fill_(Tensor& self, Scalar value) {
 
 // clamp(self, min_val, max_val) — element-wise clamp
 PT_OPS_API Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
+#ifdef PT_USE_CUDA
+    if (cuda_ops::usable(self)) return cuda_ops::clamp(self, min_val.to<float>(), max_val.to<float>());
+#endif
     PT_HOST_FALLBACK(clamp, self, min_val, max_val);
     // A02: an integral tensor clamped with a floating-point bound computes in Float
     // (PyTorch: Long.clamp(0.5, 2.5) -> Float [1, 2, 2.5]); previously the bounds were
@@ -361,6 +364,10 @@ PT_OPS_API Tensor clamp(const Tensor& self, Scalar min_val, Scalar max_val) {
 
 // clamp with optional min/max
 PT_OPS_API Tensor clamp(const Tensor& self, std::optional<Scalar> min_opt, std::optional<Scalar> max_opt) {
+#ifdef PT_USE_CUDA
+    if (min_opt && max_opt && cuda_ops::usable(self))
+        return cuda_ops::clamp(self, min_opt->to<float>(), max_opt->to<float>());
+#endif
     PT_HOST_FALLBACK(clamp, self, min_opt, max_opt);
     if (c10::isIntegralType(self.dtype(), true) &&
         ((min_opt && min_opt->isFloatingPoint()) || (max_opt && max_opt->isFloatingPoint()))) {

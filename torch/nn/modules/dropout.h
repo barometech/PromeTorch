@@ -42,6 +42,11 @@ public:
             return torch::autograd::mul_scalar_autograd(input, at::Scalar(0.0));   // keeps the graph
         }
 
+#ifdef PT_CUDA_INDEXING
+        if (at::cuda_ops::usable(input)) {
+            return torch::autograd::mul_autograd(input, at::cuda_ops::dropout_mask(input.sizes(), p_, input));
+        }
+#endif
         // Generate mask on CPU (random number generation)
         Tensor mask = at::empty(input.sizes());
         {

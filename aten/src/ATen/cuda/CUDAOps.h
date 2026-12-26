@@ -806,5 +806,35 @@ ATEN_CUDA_API void launch_check_inf_nan_fp16(
     const __half* data, int64_t n, int* found_device,
     cudaStream_t stream = nullptr);
 
+// ============================================================================
+// Structural operators (CUDAIndexing.cu; dispatch in CUDAIndexing.h). Not part of the HIP build.
+// ============================================================================
+
+// Row-major loop over size[0..ndim) with one row of element strides per operand.
+struct StridedLoop {
+    static constexpr int kMaxDims = 8;
+    int ndim = 0;
+    int64_t numel = 0;
+    int64_t size[kMaxDims] = {};
+    int64_t stride[4][kMaxDims] = {};
+};
+
+// `bytes` is the element size; false when it is not 1, 2, 4, 8 or 16.
+ATEN_CUDA_API bool launch_strided_copy(const StridedLoop& l, void* dst, const void* src, int bytes, cudaStream_t stream = nullptr);
+ATEN_CUDA_API bool launch_where(const StridedLoop& l, void* dst, const bool* cond, const void* a, const void* b, int bytes, cudaStream_t stream = nullptr);
+ATEN_CUDA_API bool launch_masked_fill(const StridedLoop& l, void* dst, const bool* mask, const void* src, const void* value, int bytes, cudaStream_t stream = nullptr);
+ATEN_CUDA_API bool launch_gather(const StridedLoop& l, void* dst, const int64_t* index, const void* src, int64_t dim_size, int64_t dim_stride, int bytes, cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_scatter_add(const StridedLoop& l, float* dst, const int64_t* index, const float* src, int64_t dim_size, int64_t dim_stride, cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_index_range_check(const int64_t* index, int64_t n, int64_t low, int64_t high, int* bad, cudaStream_t stream = nullptr);
+
+// Along the middle dimension of an (outer, len, inner) array.
+ATEN_CUDA_API void launch_softmax_lines(const float* in, float* out, int64_t outer, int64_t len, int64_t inner, bool log, cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_cumsum(const float* in, float* out, int64_t outer, int64_t len, int64_t inner, cudaStream_t stream = nullptr);
+ATEN_CUDA_API size_t sort_workspace_bytes(int64_t outer, int64_t len, int64_t inner);
+ATEN_CUDA_API int launch_sort(const float* in, float* values, int64_t* indices, int64_t outer, int64_t len, int64_t inner,
+                              bool descending, void* workspace, size_t workspace_bytes, cudaStream_t stream = nullptr);
+
+ATEN_CUDA_API void launch_dropout_mask(float* out, int64_t n, double p, uint64_t seed, cudaStream_t stream = nullptr);
+
 } // namespace cuda
 } // namespace at

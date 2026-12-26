@@ -687,6 +687,7 @@ set(ATEN_HEADERS
 if(PT_USE_CUDA)
     set(ATEN_CUDA_SOURCES
         aten/src/ATen/cuda/CUDAKernels.cu
+        aten/src/ATen/cuda/CUDAIndexing.cu
         aten/src/ATen/cuda/FP16Kernels.cu
         aten/src/ATen/cuda/CUDAReduce.cu
         aten/src/ATen/cuda/CUDABlas.cu

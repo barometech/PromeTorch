@@ -225,3 +225,11 @@ Tensor& run_on_host_(Op&& op, Tensor& self, const Args&... args) {
 #define PT_HOST_FALLBACK_INPLACE(op, ...) PT_WIDEN_REDUCED_INPLACE(op, __VA_ARGS__)
 
 #endif
+
+// PT_TRY_CUDA(try_op, args...): return the result of a GPU kernel when one fits these arguments.
+#ifdef PT_CUDA_INDEXING
+#define PT_TRY_CUDA(op, ...)                                                                     \
+    if (Tensor pt_out_; ::at::cuda_ops::op(__VA_ARGS__, pt_out_)) return pt_out_
+#else
+#define PT_TRY_CUDA(op, ...) static_cast<void>(0)
+#endif

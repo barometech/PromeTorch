@@ -1,0 +1,342 @@
+// ============================================================================
+// CUDAIndexing.cu — strided copy, selection, scan, sort and dropout on the GPU
+// ============================================================================
+// Structural kernels move elements of any dtype by size (1, 2, 4, 8, 16 bytes) and take strides, so
+// transposed, narrowed and expanded views are handled without a detour through host memory.
+// ============================================================================
+
+#include <cuda_runtime.h>
+#include <cfloat>
+#include <cstdint>
+
+#include <cub/device/device_radix_sort.cuh>
+
+#include "aten/src/ATen/cuda/CUDAOps.h"
+
+namespace at {
+namespace cuda {
+namespace indexing_kernels {
+
+constexpr int kBlock = 256;
+
+inline int blocks_for(int64_t n) {
+    const int64_t b = (n + kBlock - 1) / kBlock;
+    return static_cast<int>(b < 65535 ? b : 65535);
+}
+
+struct Bytes16 { uint64_t lo, hi; };
+
+// Element offsets of operand `K` arrays at linear position i (row-major over the loop sizes).
+template <int K>
+__device__ __forceinline__ void offsets_at(const StridedLoop& l, int64_t i, int64_t (&off)[K]) {
+    for (int k = 0; k < K; ++k) off[k] = 0;
+    if (l.numel <= 0xFFFFFFFFLL) {   // 32-bit division is several times cheaper
+        uint32_t r = static_cast<uint32_t>(i);
+        for (int d = l.ndim - 1; d >= 0; --d) {
+            const uint32_t s = static_cast<uint32_t>(l.size[d]), q = r / s, c = r - q * s;
+            for (int k = 0; k < K; ++k) off[k] += c * l.stride[k][d];
+            r = q;
+        }
+    } else {
+        for (int d = l.ndim - 1; d >= 0; --d) {
+            const int64_t q = i / l.size[d], c = i - q * l.size[d];
+            for (int k = 0; k < K; ++k) off[k] += c * l.stride[k][d];
+            i = q;
+        }
+    }
+}
+
+template <typename T>
+__global__ void strided_copy_kernel(StridedLoop l, T* dst, const T* src) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < l.numel; i += step) {
+        int64_t o[2]; offsets_at<2>(l, i, o);
+        dst[o[0]] = src[o[1]];
+    }
+}
+
+template <typename T>
+__global__ void where_kernel(StridedLoop l, T* dst, const uint8_t* cond, const T* a, const T* b) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < l.numel; i += step) {
+        int64_t o[4]; offsets_at<4>(l, i, o);
+        dst[o[0]] = cond[o[1]] ? a[o[2]] : b[o[3]];
+    }
+}
+
+template <typename T>
+__global__ void masked_fill_kernel(StridedLoop l, T* dst, const uint8_t* mask, const T* src, T value) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < l.numel; i += step) {
+        int64_t o[3]; offsets_at<3>(l, i, o);
+        dst[o[0]] = mask[o[1]] ? value : src[o[2]];
+    }
+}
+
+// Operands: 0 = dst, 1 = index, 2 = src (its stride along the gathered dimension is 0 in the loop).
+template <typename T>
+__global__ void gather_kernel(StridedLoop l, T* dst, const int64_t* index, const T* src, int64_t dim_size, int64_t dim_stride) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < l.numel; i += step) {
+        int64_t o[3]; offsets_at<3>(l, i, o);
+        int64_t j = index[o[1]];
+        if (j < 0) j += dim_size;
+        dst[o[0]] = src[o[2] + j * dim_stride];
+    }
+}
+
+// Operands: 0 = dst (stride 0 along the scattered dimension), 1 = index, 2 = src.
+__global__ void scatter_add_kernel(StridedLoop l, float* dst, const int64_t* index, const float* src, int64_t dim_size, int64_t dim_stride) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < l.numel; i += step) {
+        int64_t o[3]; offsets_at<3>(l, i, o);
+        int64_t j = index[o[1]];
+        if (j < 0) j += dim_size;
+        atomicAdd(dst + o[0] + j * dim_stride, src[o[2]]);
+    }
+}
+
+__global__ void index_range_kernel(const int64_t* index, int64_t n, int64_t low, int64_t high, int* bad) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step)
+        if (index[i] < low || index[i] >= high) *bad = 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// One block per line (outer, inner); the line is walked by all threads of the block.
+// ---------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ float nan_max(float a, float b) { return isnan(a) ? a : (isnan(b) ? b : fmaxf(a, b)); }
+
+template <typename Op>
+__device__ __forceinline__ float block_fold(float v, float* shared, Op op) {
+    for (int o = 16; o > 0; o >>= 1) v = op(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) shared[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < (kBlock >> 5) ? shared[lane] : 0.0f;
+        // 8 warps: fold lanes 0..7
+        for (int o = 4; o > 0; o >>= 1) v = op(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+        if (lane == 0) shared[0] = v;
+    }
+    __syncthreads();
+    v = shared[0];
+    __syncthreads();
+    return v;
+}
+
+template <bool Log>
+__global__ void softmax_lines_kernel(const float* in, float* out, int64_t outer, int64_t len, int64_t inner) {
+    __shared__ float shared[kBlock >> 5];
+    const int64_t lines = outer * inner;
+    for (int64_t line = blockIdx.x; line < lines; line += gridDim.x) {
+        const int64_t base = (line / inner) * len * inner + line % inner;
+        const float* x = in + base;
+        float* y = out + base;
+        float mx = -INFINITY;
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) mx = nan_max(mx, x[j * inner]);
+        mx = block_fold(mx, shared, [](float a, float b) { return nan_max(a, b); });
+        float sum = 0.0f;
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) sum += expf(x[j * inner] - mx);
+        sum = block_fold(sum, shared, [](float a, float b) { return a + b; });
+        const float shift = Log ? logf(sum) : 1.0f / sum;
+        for (int64_t j = threadIdx.x; j < len; j += kBlock) {
+            const float v = x[j * inner] - mx;
+            y[j * inner] = Log ? v - shift : expf(v) * shift;
+        }
+        __syncthreads();
+    }
+}
+
+// Exclusive carry per chunk of kBlock elements is folded serially by the block, chunk by chunk.
+__global__ void cumsum_lines_kernel(const float* in, float* out, int64_t outer, int64_t len, int64_t inner) {
+    __shared__ float shared[kBlock >> 5];
+    __shared__ double carry;
+    const int64_t lines = outer * inner;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int64_t line = blockIdx.x; line < lines; line += gridDim.x) {
+        const int64_t base = (line / inner) * len * inner + line % inner;
+        if (threadIdx.x == 0) carry = 0.0;
+        __syncthreads();
+        for (int64_t start = 0; start < len; start += kBlock) {
+            const int64_t j = start + threadIdx.x;
+            float v = j < len ? in[base + j * inner] : 0.0f;
+            for (int o = 1; o < 32; o <<= 1) {   // inclusive scan inside the warp
+                const float left = __shfl_up_sync(0xFFFFFFFFu, v, o);
+                if (lane >= o) v += left;
+            }
+            if (lane == 31) shared[warp] = v;
+            __syncthreads();
+            float before = 0.0f;
+            for (int w = 0; w < warp; ++w) before += shared[w];
+            const double total = carry + static_cast<double>(before + v);
+            if (j < len) out[base + j * inner] = static_cast<float>(total);
+            __syncthreads();
+            if (threadIdx.x == kBlock - 1) carry = total;
+            __syncthreads();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sorting: one radix sort over (line, value) keys
+// ---------------------------------------------------------------------------------------------
+
+// Unsigned order of the keys = ascending order of the floats, -0 == +0, NaN last.
+__device__ __forceinline__ uint32_t ordered_bits(float v) {
+    if (isnan(v)) return 0xFFFFFFFFu;
+    const uint32_t b = __float_as_uint(v == 0.0f ? 0.0f : v);
+    return b & 0x80000000u ? ~b : b | 0x80000000u;
+}
+
+__global__ void sort_keys_kernel(const float* in, uint64_t* keys, uint32_t* position, int64_t outer, int64_t len, int64_t inner, bool descending) {
+    const int64_t n = outer * len * inner, step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+        const int64_t line = i / len, j = i % len;
+        const uint32_t k = ordered_bits(in[(line / inner) * len * inner + line % inner + j * inner]);
+        keys[i] = (static_cast<uint64_t>(line) << 32) | (descending ? ~k : k);
+        position[i] = static_cast<uint32_t>(j);
+    }
+}
+
+__global__ void sort_result_kernel(const float* in, const uint32_t* position, float* values, int64_t* indices, int64_t outer, int64_t len, int64_t inner) {
+    const int64_t n = outer * len * inner, step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+        const int64_t line = i / len, j = i % len, base = (line / inner) * len * inner + line % inner;
+        const int64_t from = position[i];
+        values[base + j * inner] = in[base + from * inner];
+        indices[base + j * inner] = from;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dropout: Philox4x32-10 (Salmon et al., SC'11), four numbers per counter value
+// ---------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t philox(uint64_t counter, uint32_t lane, uint64_t seed) {
+    uint32_t c0 = static_cast<uint32_t>(counter), c1 = static_cast<uint32_t>(counter >> 32), c2 = 0, c3 = 0;
+    uint32_t k0 = static_cast<uint32_t>(seed), k1 = static_cast<uint32_t>(seed >> 32);
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0, p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+        c0 = static_cast<uint32_t>(p1 >> 32) ^ c1 ^ k0; c1 = static_cast<uint32_t>(p1);
+        c2 = static_cast<uint32_t>(p0 >> 32) ^ c3 ^ k1; c3 = static_cast<uint32_t>(p0);
+        k0 += 0x9E3779B9u; k1 += 0xBB67AE85u;
+    }
+    return lane == 0 ? c0 : lane == 1 ? c1 : lane == 2 ? c2 : c3;
+}
+
+__global__ void dropout_mask_kernel(float* out, int64_t n, uint32_t drop_below, float keep_value, uint64_t seed) {
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step)
+        out[i] = philox(static_cast<uint64_t>(i) >> 2, static_cast<uint32_t>(i & 3), seed) < drop_below ? 0.0f : keep_value;
+}
+
+template <typename F>
+bool by_element_size(int bytes, F&& f) {
+    switch (bytes) {
+        case 1: f(uint8_t()); return true;
+        case 2: f(uint16_t()); return true;
+        case 4: f(uint32_t()); return true;
+        case 8: f(uint64_t()); return true;
+        case 16: f(Bytes16()); return true;
+        default: return false;
+    }
+}
+
+}  // namespace indexing_kernels
+using namespace indexing_kernels;
+
+bool launch_strided_copy(const StridedLoop& l, void* dst, const void* src, int bytes, cudaStream_t stream) {
+    return by_element_size(bytes, [&](auto t) {
+        using T = decltype(t);
+        strided_copy_kernel<T><<<blocks_for(l.numel), kBlock, 0, stream>>>(l, static_cast<T*>(dst), static_cast<const T*>(src));
+    });
+}
+
+bool launch_where(const StridedLoop& l, void* dst, const bool* cond, const void* a, const void* b, int bytes, cudaStream_t stream) {
+    return by_element_size(bytes, [&](auto t) {
+        using T = decltype(t);
+        where_kernel<T><<<blocks_for(l.numel), kBlock, 0, stream>>>(l, static_cast<T*>(dst),
+            reinterpret_cast<const uint8_t*>(cond), static_cast<const T*>(a), static_cast<const T*>(b));
+    });
+}
+
+bool launch_masked_fill(const StridedLoop& l, void* dst, const bool* mask, const void* src, const void* value, int bytes, cudaStream_t stream) {
+    return by_element_size(bytes, [&](auto t) {
+        using T = decltype(t);
+        masked_fill_kernel<T><<<blocks_for(l.numel), kBlock, 0, stream>>>(l, static_cast<T*>(dst),
+            reinterpret_cast<const uint8_t*>(mask), static_cast<const T*>(src), *static_cast<const T*>(value));
+    });
+}
+
+bool launch_gather(const StridedLoop& l, void* dst, const int64_t* index, const void* src, int64_t dim_size, int64_t dim_stride, int bytes, cudaStream_t stream) {
+    return by_element_size(bytes, [&](auto t) {
+        using T = decltype(t);
+        gather_kernel<T><<<blocks_for(l.numel), kBlock, 0, stream>>>(l, static_cast<T*>(dst), index, static_cast<const T*>(src), dim_size, dim_stride);
+    });
+}
+
+void launch_scatter_add(const StridedLoop& l, float* dst, const int64_t* index, const float* src, int64_t dim_size, int64_t dim_stride, cudaStream_t stream) {
+    scatter_add_kernel<<<blocks_for(l.numel), kBlock, 0, stream>>>(l, dst, index, src, dim_size, dim_stride);
+}
+
+void launch_index_range_check(const int64_t* index, int64_t n, int64_t low, int64_t high, int* bad, cudaStream_t stream) {
+    index_range_kernel<<<blocks_for(n), kBlock, 0, stream>>>(index, n, low, high, bad);
+}
+
+void launch_softmax_lines(const float* in, float* out, int64_t outer, int64_t len, int64_t inner, bool log, cudaStream_t stream) {
+    const int64_t lines = outer * inner;
+    const int grid = static_cast<int>(lines < 65535 ? lines : 65535);
+    if (log) softmax_lines_kernel<true><<<grid, kBlock, 0, stream>>>(in, out, outer, len, inner);
+    else softmax_lines_kernel<false><<<grid, kBlock, 0, stream>>>(in, out, outer, len, inner);
+}
+
+void launch_cumsum(const float* in, float* out, int64_t outer, int64_t len, int64_t inner, cudaStream_t stream) {
+    const int64_t lines = outer * inner;
+    cumsum_lines_kernel<<<static_cast<int>(lines < 65535 ? lines : 65535), kBlock, 0, stream>>>(in, out, outer, len, inner);
+}
+
+namespace indexing_kernels {
+int sort_end_bit(int64_t lines) {
+    int bits = 32;
+    while ((lines - 1) >> (bits - 32)) ++bits;
+    return bits;
+}
+}  // namespace indexing_kernels
+using namespace indexing_kernels;
+
+size_t sort_workspace_bytes(int64_t outer, int64_t len, int64_t inner) {
+    const int64_t n = outer * len * inner;
+    cub::DoubleBuffer<uint64_t> keys(nullptr, nullptr);
+    cub::DoubleBuffer<uint32_t> position(nullptr, nullptr);
+    size_t temp = 0;
+    cub::DeviceRadixSort::SortPairs(nullptr, temp, keys, position, static_cast<int>(n), 0, sort_end_bit(outer * inner));
+    return static_cast<size_t>(n) * (2 * sizeof(uint64_t) + 2 * sizeof(uint32_t)) + 256 + temp;
+}
+
+int launch_sort(const float* in, float* values, int64_t* indices, int64_t outer, int64_t len, int64_t inner,
+                bool descending, void* workspace, size_t workspace_bytes, cudaStream_t stream) {
+    const int64_t n = outer * len * inner;
+    uint64_t* k = static_cast<uint64_t*>(workspace);
+    uint32_t* p = reinterpret_cast<uint32_t*>(k + 2 * n);
+    const uintptr_t t = (reinterpret_cast<uintptr_t>(p + 2 * n) + 255) & ~static_cast<uintptr_t>(255);
+    size_t temp = workspace_bytes - (t - reinterpret_cast<uintptr_t>(workspace));
+    sort_keys_kernel<<<blocks_for(n), kBlock, 0, stream>>>(in, k, p, outer, len, inner, descending);
+    cub::DoubleBuffer<uint64_t> keys(k, k + n);
+    cub::DoubleBuffer<uint32_t> position(p, p + n);
+    const cudaError_t e = cub::DeviceRadixSort::SortPairs(reinterpret_cast<void*>(t), temp, keys, position,
+                                                         static_cast<int>(n), 0, sort_end_bit(outer * inner), stream);
+    if (e != cudaSuccess) return static_cast<int>(e);
+    sort_result_kernel<<<blocks_for(n), kBlock, 0, stream>>>(in, position.Current(), values, indices, outer, len, inner);
+    return 0;
+}
+
+void launch_dropout_mask(float* out, int64_t n, double p, uint64_t seed, cudaStream_t stream) {
+    const double scaled = p * 4294967296.0;
+    const uint32_t drop_below = scaled >= 4294967295.0 ? 0xFFFFFFFFu : static_cast<uint32_t>(scaled);
+    dropout_mask_kernel<<<blocks_for(n), kBlock, 0, stream>>>(out, n, drop_below, static_cast<float>(1.0 / (1.0 - p)), seed);
+}
+
+}  // namespace cuda
+}  // namespace at

@@ -6,6 +6,10 @@
 // This file provides device dispatch - operations automatically route to
 // CPU or CUDA implementations based on tensor device
 
+#if defined(PT_USE_CUDA) && !defined(PT_USE_ROCM)
+#define PT_CUDA_INDEXING 1   // CUDAIndexing.cu is part of this build
+#endif
+
 #include "aten/src/ATen/core/Tensor.h"
 #include "c10/core/Device.h"
 
@@ -74,10 +78,20 @@ inline void upload_span(Tensor& t, const Tensor& host) {
 
 } // namespace detail
 
+#ifdef PT_CUDA_INDEXING
+namespace cuda_ops { inline bool try_strided_copy(const Tensor& dst, const Tensor& src); }
+#endif
+
 // Copy tensor to CPU: the elements in logical order, whatever the strides of `src`.
 inline Tensor to_cpu(const Tensor& src) {
     if (!src.is_cuda()) return src;
-    if (!src.is_contiguous()) return detail::download_span(src).contiguous();
+    if (!src.is_contiguous()) {
+#ifdef PT_CUDA_INDEXING
+        Tensor dense = empty_cuda(src.sizes(), src.dtype(), std::max<int>(src.device().index(), 0));
+        if (cuda_ops::try_strided_copy(dense, src)) return to_cpu(dense);
+#endif
+        return detail::download_span(src).contiguous();
+    }
     Tensor dst = empty(src.sizes(), TensorOptions().dtype(src.dtype()));
     if (src.nbytes() > 0) c10::cuda::cuda_memcpy_d2h(dst.data_ptr(), src.data_ptr(), src.nbytes());
     return dst;
@@ -131,6 +145,9 @@ inline void cuda_copy_(Tensor& dst, const Tensor& src_) {
             return;
         }
     }
+#ifdef PT_CUDA_INDEXING
+    if (dst.is_cuda() && cuda_ops::try_strided_copy(dst, src)) return;
+#endif
     const Tensor host = to_cpu(src);
     if (!dst.is_cuda()) {
         dst.copy_(host);
@@ -138,6 +155,9 @@ inline void cuda_copy_(Tensor& dst, const Tensor& src_) {
         const Tensor dense = host.contiguous();
         c10::cuda::cuda_memcpy_h2d(dst.data_ptr(), dense.data_ptr(), dst.nbytes());
     } else {
+#ifdef PT_CUDA_INDEXING
+        if (cuda_ops::try_strided_copy(dst, to_cuda(host, std::max<int>(dst.device().index(), 0)))) return;
+#endif
         Tensor image = detail::download_span(dst);
         image.copy_(host);
         detail::upload_span(dst, image);
@@ -1414,3 +1434,7 @@ inline Tensor addcdiv(const Tensor&, const Tensor&, const Tensor&, float) { PT_C
 } // namespace cuda_ops
 
 } // namespace at
+
+#ifdef PT_CUDA_INDEXING
+#include "aten/src/ATen/cuda/CUDAIndexing.h"
+#endif
