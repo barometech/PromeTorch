@@ -355,12 +355,7 @@ PT_OPS_API Tensor nonzero(const Tensor& self) {
         std::vector<int64_t> at(static_cast<size_t>(std::max<int64_t>(ndim, 1)), 0);
         int64_t found = 0;
         for (int64_t base = 0; found < count; base += len) {
-            for (int64_t j = 0; j < len && found < count; ++j) {
-                int64_t* row = out + found * ndim;
-                for (int64_t d = 0; d < last; ++d) row[d] = at[static_cast<size_t>(d)];
-                if (ndim) row[last] = j;
-                found += data[base + j] != static_cast<scalar_t>(0);
-            }
+            found = detail::nonzero_run(data + base, len, at.data(), ndim, out, found, count);
             for (int64_t d = last - 1; d >= 0; --d) {
                 if (++at[static_cast<size_t>(d)] < self_c.size(d)) break;
                 at[static_cast<size_t>(d)] = 0;

@@ -66,6 +66,32 @@ PT_OPS_API Tensor masked_select(const Tensor& self, const Tensor& mask);
 PT_OPS_API Tensor& masked_fill_(Tensor& self, const Tensor& mask, Scalar value);
 PT_OPS_API Tensor masked_fill(const Tensor& self, const Tensor& mask, Scalar value);
 PT_OPS_API Tensor where(const Tensor& condition, const Tensor& self, const Tensor& other);
+namespace detail {
+// Appends the coordinates of the nonzero elements of one innermost run; returns the new row count.
+// `prefix` holds the outer coordinates. Everything is by value so that the stores into `out` do not
+// force reloads.
+template <typename T>
+inline int64_t nonzero_run(const T* data, int64_t len, const int64_t* prefix, int64_t ndim,
+                           int64_t* out, int64_t found, int64_t count) {
+    if (ndim == 2) {
+        const int64_t row = prefix[0];
+        for (int64_t j = 0; j < len && found < count; ++j) {
+            out[2 * found] = row;
+            out[2 * found + 1] = j;
+            found += data[j] != static_cast<T>(0);
+        }
+        return found;
+    }
+    const int64_t last = ndim - 1;
+    for (int64_t j = 0; j < len && found < count; ++j) {
+        int64_t* row = out + found * ndim;
+        for (int64_t d = 0; d < last; ++d) row[d] = prefix[d];
+        if (ndim) row[last] = j;
+        found += data[j] != static_cast<T>(0);
+    }
+    return found;
+}
+}  // namespace detail
 PT_OPS_API Tensor nonzero(const Tensor& self);
 PT_OPS_API Tensor gather(const Tensor& self, int64_t dim, const Tensor& index);
 PT_OPS_API void check_and_prepare_scatter(const char* op, const Tensor& self, int64_t dim,
