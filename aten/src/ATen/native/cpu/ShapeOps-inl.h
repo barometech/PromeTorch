@@ -506,8 +506,12 @@ PT_OPS_API Tensor contiguous(const Tensor& self) {
 #endif
 
 #ifdef PT_USE_CUDA
-    if (self.is_cuda()) {   // any other layout: to_cpu() gathers the elements in logical order
-        Tensor result = at::to_cuda(at::to_cpu(self), self.device().index());
+    if (self.is_cuda()) {   // any other layout
+        Tensor result = at::empty_cuda_like(self.sizes(), self);
+#ifdef PT_CUDA_INDEXING
+        if (self.dtype() != result.dtype() || !cuda_ops::try_strided_copy(result, self))
+#endif
+        result = at::to_cuda(at::to_cpu(self), self.device().index());
         if (self.requires_grad()) result.set_requires_grad(true);
         return result;
     }

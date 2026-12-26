@@ -1384,7 +1384,7 @@ __global__ void cross_entropy_forward_kernel(
         if (threadIdx.x == 0) {
             int64_t tgt = static_cast<int64_t>(targets[i]);
             if (tgt >= 0 && tgt < V) {
-                losses[i] = -logf(softmax_out[offset + tgt] + 1e-10f);
+                losses[i] = logf(sum_exp) - (logits[offset + tgt] - max_logit);   // exact for any probability
                 valid[i] = 1.0f;
             } else {
                 losses[i] = 0.0f;

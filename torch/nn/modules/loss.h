@@ -628,8 +628,16 @@ public:
             }
             if (all_valid) {
                 Tensor target_cuda = tf.is_cuda() ? tf : at::to_cuda(tf, input.device().index() >= 0 ? input.device().index() : 0);
-                Tensor softmax_cuda = at::cuda_ops::softmax(input, /*dim=*/1);
-                Tensor loss = at::cuda_ops::cross_entropy_loss(input, target_cuda, /*Mean*/1);
+                const c10::cuda::CUDAGuard guard(input.device().index());
+                const Tensor logits = input.contiguous();
+                const int64_t rows = input.size(0);
+                target_cuda = target_cuda.contiguous();
+                Tensor softmax_cuda = at::empty_cuda_like(input.sizes(), logits), losses = at::empty_cuda_like({rows}, logits);
+                Tensor valid = at::empty_cuda_like({rows}, logits);
+                at::cuda::launch_cross_entropy_forward(logits.data_ptr<float>(), target_cuda.data_ptr<float>(),
+                    softmax_cuda.mutable_data_ptr<float>(), losses.mutable_data_ptr<float>(), valid.mutable_data_ptr<float>(),
+                    rows, input.size(1), nullptr);
+                Tensor loss = losses.detach().mean();
                 if (torch::autograd::compute_requires_grad(input)) {
                     auto grad_fn = torch::autograd::NodePool<torch::autograd::CrossEntropyBackward>::make_shared(
                         softmax_cuda, target_cuda, ignore_index_, input.size(1), input.size(0), /*output_cuda=*/true);
