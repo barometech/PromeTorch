@@ -110,7 +110,7 @@ __global__ void sigmoid_kernel(const T* input, T* output, int64_t n) {
 template<typename T>
 __global__ void relu_kernel(const T* input, T* output, int64_t n) {
     for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += (int64_t)blockDim.x * gridDim.x) {
-        output[idx] = input[idx] > 0 ? input[idx] : 0;
+        output[idx] = input[idx] < 0 ? T(0) : input[idx];  // NaN passes through
     }
 }
 

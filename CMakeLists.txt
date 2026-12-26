@@ -483,6 +483,12 @@ endif()
 # ============================================================================
 
 if(PT_USE_CUDA)
+    # 75 = Turing (RTX 20xx, T4), 80 = Ampere (A100), 86 = Ampere (RTX 30xx), 89 = Ada (RTX 40xx).
+    # Newer cards run the PTX of the last entry. Must precede enable_language(), which fills in the
+    # compiler default; -DCMAKE_CUDA_ARCHITECTURES=75 (or "native") builds for one card, 4x faster.
+    if(NOT CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89)
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     message(STATUS "CUDA found: ${CUDAToolkit_VERSION}")
@@ -490,14 +496,10 @@ if(PT_USE_CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-    # CUDA architectures (>= 75 to avoid deprecated warnings)
-    # 75 = Turing (RTX 20xx), 80 = Ampere (A100), 86 = Ampere (RTX 30xx), 89 = Ada (RTX 40xx)
-    set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89)
-
     # CUDA compiler flags — aggressive optimization for inference
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Wno-deprecated-gpu-targets")
-    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --use_fast_math -Xptxas -O3,-v")
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --use_fast_math -Xptxas -O3")
 
     # NOTE: --default-stream per-thread tested but was 30% slower (35 vs 50 tok/s).
     # Keeping explicit blocking stream + CUDA Graph capture instead.

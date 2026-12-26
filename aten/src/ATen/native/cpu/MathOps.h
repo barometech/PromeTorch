@@ -552,44 +552,36 @@ inline Tensor clamp_max(const Tensor& self, Scalar max_val) {
 // Matrix Triangle and Diagonal Operations
 // ============================================================================
 
-// Upper triangular
-inline Tensor triu(const Tensor& self, int64_t diagonal = 0) {
-    PT_HOST_FALLBACK(triu, self, diagonal);
-    PT_CHECK(self.dim() == 2);
-    Tensor input = self.is_contiguous() ? self : self.contiguous();
+namespace detail {
+// Last two dims are the matrix, the rest is the batch. Keeps j - i >= diagonal (upper) or <= diagonal.
+inline Tensor triangle(const Tensor& self, int64_t diagonal, bool upper, const char* name) {
+    PT_CHECK_MSG(self.dim() >= 2, name, ": input tensor must have at least 2 dimensions");
+    const Tensor input = self.contiguous();
     Tensor result = zeros_like(input);
-    int64_t rows = input.size(0);
-    int64_t cols = input.size(1);
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "triu", [&] {
+    if (input.numel() == 0) return result;
+    const int64_t rows = input.size(-2), cols = input.size(-1), total = input.numel() / cols;
+    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), name, [&] {
         const scalar_t* in = input.data_ptr<scalar_t>();
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        for (int64_t i = 0; i < rows; ++i) {
-            for (int64_t j = std::max((int64_t)0, i + diagonal); j < cols; ++j) {
-                out[i * cols + j] = in[i * cols + j];
-            }
+        for (int64_t r = 0; r < total; ++r, in += cols, out += cols) {
+            const int64_t edge = r % rows + diagonal;
+            const int64_t from = upper ? std::clamp<int64_t>(edge, 0, cols) : 0;
+            const int64_t to = upper ? cols : std::clamp<int64_t>(edge + 1, 0, cols);
+            std::copy(in + from, in + to, out + from);
         }
     });
     return result;
 }
+}  // namespace detail
 
-// Lower triangular
+inline Tensor triu(const Tensor& self, int64_t diagonal = 0) {
+    PT_HOST_FALLBACK(triu, self, diagonal);
+    return detail::triangle(self, diagonal, true, "triu");
+}
+
 inline Tensor tril(const Tensor& self, int64_t diagonal = 0) {
     PT_HOST_FALLBACK(tril, self, diagonal);
-    PT_CHECK(self.dim() == 2);
-    Tensor input = self.is_contiguous() ? self : self.contiguous();
-    Tensor result = zeros_like(input);
-    int64_t rows = input.size(0);
-    int64_t cols = input.size(1);
-    PT_DISPATCH_ALL_TYPES_AND_BOOL(input.dtype(), "tril", [&] {
-        const scalar_t* in = input.data_ptr<scalar_t>();
-        scalar_t* out = result.mutable_data_ptr<scalar_t>();
-        for (int64_t i = 0; i < rows; ++i) {
-            for (int64_t j = 0; j <= std::min(i + diagonal, cols - 1); ++j) {
-                if (j >= 0) out[i * cols + j] = in[i * cols + j];
-            }
-        }
-    });
-    return result;
+    return detail::triangle(self, diagonal, false, "tril");
 }
 
 // Diagonal extraction (2D->1D) or diagonal matrix creation (1D->2D)

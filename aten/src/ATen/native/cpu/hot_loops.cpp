@@ -518,7 +518,7 @@ void pack_tile_rows(int64_t M, int64_t K, const float* A, int64_t lda, float* pa
 }
 
 void gemm_tile_panel(int64_t M, int64_t K, int64_t n, const float* rows, const float* panel, float beta, float* C, int64_t ldc) {
-    constexpr int64_t MR = tuda::blas::MR, NR = tuda::blas::NR;
+    constexpr int64_t MR = tuda::blas::MR;
     for (int64_t i = 0; i < M; i += MR, rows += K * MR) {
         const int64_t m = std::min(MR, M - i);
         tuda::blas::tile(m, n, K, rows, panel, C + i * ldc, ldc, 1.0f, beta);

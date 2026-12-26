@@ -130,7 +130,7 @@ __global__ void relu_fp16_kernel(const __half* input, __half* output, int64_t n)
          idx < n;
          idx += (int64_t)blockDim.x * gridDim.x) {
         float v = __half2float(input[idx]);
-        output[idx] = __float2half(v > 0.0f ? v : 0.0f);
+        output[idx] = __float2half(v < 0.0f ? 0.0f : v);
     }
 }
 
