@@ -1855,8 +1855,9 @@ endif()
 option(PT_BUILD_PYTHON "Build Python bindings" OFF)
 
 if(PT_BUILD_PYTHON)
-    # Find Python
-    find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+    # Development.Module: an extension needs Python.h only. Plain Development also demands
+    # libpython, which distributions ship separately or not at all.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 
     # Add pybind11. Закреплено на коммите: 8a099e44… = тег v2.11.1. Офлайн:
     # -DFETCHCONTENT_SOURCE_DIR_PYBIND11=<исходники pybind11 v2.11.1>.

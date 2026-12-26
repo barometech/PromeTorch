@@ -5,10 +5,11 @@
 // Provides exp, log, sin, cos, tanh, sigmoid, etc. using the VecF abstraction.
 // AVX2: uses existing Cephes implementations from VectorizedOps.h
 // NEON: Cephes polynomial with NEON intrinsics
-// E2K/NMC4/Scalar: std::math (LCC optimizes to packed FMA on Elbrus)
+// E2K/NMC4/Scalar (and NEON apart from exp): FastMath.h, lane by lane
 // ============================================================================
 
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
+#include "aten/src/ATen/native/cpu/tuda/FastMath.h"
 
 #if defined(TUDA_AVX2)
 #include "aten/src/ATen/native/cpu/VectorizedOps.h"
@@ -20,6 +21,14 @@
 namespace at {
 namespace native {
 namespace tuda {
+
+template <typename F>
+static inline VecF map_lanes(VecF x, F f) {
+    float v[VecF::width];
+    x.store(v);
+    for (float& e : v) e = f(e);
+    return VecF::load(v);
+}
 
 // ============================================================================
 // exp
@@ -69,15 +78,7 @@ static inline VecF exp_vec(VecF x) {
     y = vmulq_f32(y, vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(n1, bias), 23)));
     return VecF(vmulq_f32(y, vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(n2, bias), 23))));
 #else
-    // E2K / Scalar: element-wise std::exp
-    VecF result;
-#if defined(TUDA_E2K) || defined(TUDA_NMC4)
-    result.v[0] = std::exp(x.v[0]); result.v[1] = std::exp(x.v[1]);
-    result.v[2] = std::exp(x.v[2]); result.v[3] = std::exp(x.v[3]);
-#else
-    result = VecF(std::exp(x.val));
-#endif
-    return result;
+    return map_lanes(x, fast::exp);
 #endif
 }
 
@@ -88,20 +89,8 @@ static inline VecF exp_vec(VecF x) {
 static inline VecF log_vec(VecF x) {
 #if defined(TUDA_AVX2)
     return VecF(vec::log256_ps(x.val));
-#elif defined(TUDA_E2K) || defined(TUDA_NMC4)
-    VecF r;
-    r.v[0] = std::log(x.v[0]); r.v[1] = std::log(x.v[1]);
-    r.v[2] = std::log(x.v[2]); r.v[3] = std::log(x.v[3]);
-    return r;
-#elif defined(TUDA_NEON)
-    // Simplified: use element-wise for NEON (can optimize later)
-    float tmp[4];
-    vst1q_f32(tmp, x.val);
-    tmp[0] = std::log(tmp[0]); tmp[1] = std::log(tmp[1]);
-    tmp[2] = std::log(tmp[2]); tmp[3] = std::log(tmp[3]);
-    return VecF(vld1q_f32(tmp));
 #else
-    return VecF(std::log(x.val));
+    return map_lanes(x, fast::log);
 #endif
 }
 
@@ -112,38 +101,16 @@ static inline VecF log_vec(VecF x) {
 static inline VecF sin_vec(VecF x) {
 #if defined(TUDA_AVX2)
     return VecF(vec::sin256_ps(x.val));
-#elif defined(TUDA_E2K) || defined(TUDA_NMC4)
-    VecF r;
-    r.v[0] = std::sin(x.v[0]); r.v[1] = std::sin(x.v[1]);
-    r.v[2] = std::sin(x.v[2]); r.v[3] = std::sin(x.v[3]);
-    return r;
-#elif defined(TUDA_NEON)
-    float tmp[4];
-    vst1q_f32(tmp, x.val);
-    tmp[0] = std::sin(tmp[0]); tmp[1] = std::sin(tmp[1]);
-    tmp[2] = std::sin(tmp[2]); tmp[3] = std::sin(tmp[3]);
-    return VecF(vld1q_f32(tmp));
 #else
-    return VecF(std::sin(x.val));
+    return map_lanes(x, fast::sin);
 #endif
 }
 
 static inline VecF cos_vec(VecF x) {
 #if defined(TUDA_AVX2)
     return VecF(vec::cos256_ps(x.val));
-#elif defined(TUDA_E2K) || defined(TUDA_NMC4)
-    VecF r;
-    r.v[0] = std::cos(x.v[0]); r.v[1] = std::cos(x.v[1]);
-    r.v[2] = std::cos(x.v[2]); r.v[3] = std::cos(x.v[3]);
-    return r;
-#elif defined(TUDA_NEON)
-    float tmp[4];
-    vst1q_f32(tmp, x.val);
-    tmp[0] = std::cos(tmp[0]); tmp[1] = std::cos(tmp[1]);
-    tmp[2] = std::cos(tmp[2]); tmp[3] = std::cos(tmp[3]);
-    return VecF(vld1q_f32(tmp));
 #else
-    return VecF(std::cos(x.val));
+    return map_lanes(x, fast::cos);
 #endif
 }
 
@@ -155,10 +122,7 @@ static inline VecF tanh_vec(VecF x) {
 #if defined(TUDA_AVX2)
     return VecF(vec::tanh256_ps(x.val));
 #else
-    float v[VecF::width];
-    x.store(v);
-    for (float& e : v) e = std::tanh(e);
-    return VecF::load(v);
+    return map_lanes(x, fast::tanh);
 #endif
 }
 

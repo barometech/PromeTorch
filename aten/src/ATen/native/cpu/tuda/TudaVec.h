@@ -22,6 +22,8 @@
 
 #include <cmath>
 
+#include "aten/src/ATen/native/cpu/tuda/PlainLoops.h"
+
 namespace at {
 namespace native {
 namespace tuda {
@@ -350,6 +352,9 @@ static inline void vec_fill(float* out, float val, int64_t n) {
 }
 
 static inline float vec_sum(const float* data, int64_t n) {
+#if !defined(TUDA_AVX2) && !defined(TUDA_NEON)
+    return plain::sum(data, n);
+#endif
     constexpr int W = VecF::width;
     VecF acc0 = VecF::zero(), acc1 = VecF::zero();
     VecF acc2 = VecF::zero(), acc3 = VecF::zero();
@@ -367,6 +372,9 @@ static inline float vec_sum(const float* data, int64_t n) {
 }
 
 static inline float vec_dot(int64_t n, const float* x, const float* y) {
+#if !defined(TUDA_AVX2) && !defined(TUDA_NEON)
+    return plain::dot(x, y, n);
+#endif
     constexpr int W = VecF::width;
     VecF acc0 = VecF::zero(), acc1 = VecF::zero();
     VecF acc2 = VecF::zero(), acc3 = VecF::zero();

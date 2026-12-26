@@ -5,7 +5,7 @@
 # Запускается прямо на Эльбрус-машине из любой директории внутри репо.
 # НЕ требует PyTorch (наш namespace torch:: — это PromeTorch собственный,
 # не имеет отношения к pytorch.org).
-# НЕ требует Python (Python bindings отключены через PT_BUILD_PYTHON=OFF).
+# Python нужен только с ключом --python (модуль prometorch для Python 3.9+).
 #
 # Поддерживаемые ОС:
 #   - Альт Линукс под Эльбрус
@@ -13,7 +13,7 @@
 #   - Astra Linux SE for Elbrus
 #
 # Поддерживаемые компиляторы (auto-detect):
-#   1. LCC 1.29+ (MCST, default на Эльбрус Linux)
+#   1. LCC 1.26+ (MCST, default на Эльбрус Linux; проверено на 1.26.25, E2S)
 #   2. gcc-elbrus (новые ядра, Альт)
 #   3. system gcc если e2k-aware
 # ============================================================================
@@ -31,19 +31,25 @@ TOOLCHAIN="$PROJECT_DIR/cmake/toolchains/e2k-elbrus.cmake"
 
 # Parse CLI flags.
 USE_EML="${PT_USE_EML_BLAS:-ON}"  # default ON; --no-eml выключает.
+USE_PYTHON="${PT_BUILD_PYTHON:-OFF}"  # --python включает.
 for arg in "$@"; do
     case "$arg" in
         --no-eml|--without-eml)
             USE_EML=OFF
             ;;
+        --python)
+            USE_PYTHON=ON
+            ;;
         --help|-h)
             cat <<'HELP'
-Usage: ./scripts/build-elbrus.sh [--no-eml]
+Usage: ./scripts/build-elbrus.sh [--no-eml] [--python]
 
 Опции:
   --no-eml      собрать без libeml_mt (fallback на TUDA 6×6 микроядро).
                 Нужно когда системный EML несовместим с CPU
                 (например МЦСТ bugzilla #10075 на E16C).
+  --python      собрать и модуль Python (python/prometorch/_C*.so).
+                Нужны заголовки Python: пакет python3-dev.
 
 Env:
   PT_E2K_MARCH=elbrus-vN       override -march (default — auto-detect)
@@ -53,6 +59,8 @@ Env:
   PT_JOBS=N                    параллельность сборки
   PT_RECONFIGURE=1             принудительный re-configure
   PT_USE_EML_BLAS=OFF          то же что --no-eml
+  PT_BUILD_PYTHON=ON           то же что --python
+  PT_PYTHON_INCLUDE_DIR=path   папка с Python.h, если python3-dev не установлен
 HELP
             exit 0
             ;;
@@ -62,6 +70,7 @@ done
 # Targets по умолчанию — минимальный рабочий набор без Python bindings
 # и без всех examples/. Полный набор тянет gguf, promeserve, etc — overhead.
 DEFAULT_TARGETS="aten_cpu torch_autograd tuda_tests_standalone tuda_tests test_gguf_inference"
+[ "$USE_PYTHON" = "ON" ] && DEFAULT_TARGETS="$DEFAULT_TARGETS _C"
 TARGETS="${PT_TARGETS:-$DEFAULT_TARGETS}"
 
 echo "================================================================"
@@ -156,7 +165,12 @@ echo "[deps] Проверка зависимостей..."
 
 # Бинарники
 check_bin cmake cmake
-check_bin make "make или ninja-build"
+command -v ninja >/dev/null 2>&1 || check_bin make "make или ninja-build"
+if [ "$USE_PYTHON" = "ON" ]; then
+    check_bin python3 python3
+    PY_INC="${PT_PYTHON_INCLUDE_DIR:-$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))' 2>/dev/null || true)}"
+    [ -f "$PY_INC/Python.h" ] || MISSING+=("python3-dev ($PY_INC/Python.h)")
+fi
 
 # Компилятор
 if ! detect_compiler; then
@@ -318,6 +332,10 @@ fi
 NEED_RECONFIGURE=0
 [ ! -f CMakeCache.txt ] && NEED_RECONFIGURE=1
 [ "${PT_RECONFIGURE:-0}" = "1" ] && NEED_RECONFIGURE=1
+# --python поверх готовой сборки без него: цели _C в ней ещё нет.
+if [ -f CMakeCache.txt ] && [ "$USE_PYTHON" = "ON" ] && ! grep -q '^PT_BUILD_PYTHON:BOOL=ON' CMakeCache.txt; then
+    NEED_RECONFIGURE=1
+fi
 
 if [ "$NEED_RECONFIGURE" = "1" ]; then
     # Ninja компилирует файлы всех целей сразу; make ждёт линковки библиотек,
@@ -339,7 +357,8 @@ if [ "$NEED_RECONFIGURE" = "1" ]; then
         -DPT_USE_NMCARD=OFF \
         -DPT_USE_EML_BLAS="$USE_EML" \
         -DPT_BUILD_TESTS=ON \
-        -DPT_BUILD_PYTHON=OFF \
+        -DPT_BUILD_PYTHON="$USE_PYTHON" \
+        ${PT_PYTHON_INCLUDE_DIR:+-DPython3_INCLUDE_DIR="$PT_PYTHON_INCLUDE_DIR"} \
         -DPT_BUILD_SHARED_LIBS=ON 2>&1 | tee $BUILD_DIR/pt_cmake.log
 
     echo
@@ -389,6 +408,16 @@ if [ -x "$BUILD_DIR/tuda_tests_standalone" ]; then
     else
         echo "[sanity] ✗ TUDA primitives — FAIL"
         exit 2
+    fi
+fi
+
+if [ "$USE_PYTHON" = "ON" ]; then
+    echo "[sanity] Импорт модуля Python и одно матричное умножение..."
+    if PYTHONPATH="$PROJECT_DIR/python" python3 -c 'import prometorch as p; print("[sanity] ✓ prometorch", tuple(p.randn([2, 3]).mm(p.randn([3, 4])).shape))'; then
+        echo "         Использовать: export PYTHONPATH=$PROJECT_DIR/python"
+    else
+        echo "[sanity] ✗ import prometorch — FAIL"
+        exit 3
     fi
 fi
 

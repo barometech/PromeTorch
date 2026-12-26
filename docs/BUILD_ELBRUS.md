@@ -1,8 +1,10 @@
-# Сборка и запуск PromeTorch на Эльбрусе E8C2
+# Сборка и запуск PromeTorch на Эльбрусе
 
 Полный практический гайд: от `git clone` на голом сервере до `tok/s`-цифр,
 матчащих `BENCH_ELBRUS.md`. Все команды реальные, скрипты существуют в репо,
-env-переменные проверены на 4-NUMA E8C2.
+env-переменные проверены на 4-NUMA E8C2. Библиотека, тесты и модуль Python
+проверяются и на Эльбрус-4С (E2S, v3, LCC 1.26): там нет libnuma и `qp`-команд,
+скрипт сборки учитывает это сам.
 
 ## Содержание
 
@@ -21,6 +23,17 @@ env-переменные проверены на 4-NUMA E8C2.
 
 ## 1. Целевое железо и ОС
 
+Набор команд скрипт определяет сам; собирается всё от v3 до v6:
+
+| Процессор | `-march` | Пакетные команды | Состояние |
+|---|---|---|---|
+| E2S (Эльбрус-4С) | `elbrus-v3` | 64 бита | сборка и тесты на живой машине |
+| E8C, E1C+ | `elbrus-v4` | 64 бита | проверяется только выбор набора команд |
+| E8C2 (Эльбрус-8СВ) | `elbrus-v5` | 128 бит | основная машина, цифры ниже |
+| E16C, E12C, E2C3 | `elbrus-v6` | 128 бит, FMA | EML для v6 может не загрузиться: `--no-eml` или OpenBLAS |
+
+Цифры этого гайда сняты на таком сервере:
+
 | Параметр | Значение |
 |----------|----------|
 | Процессор | Эльбрус-8СВ (E8C2), VLIW v5 |
@@ -37,22 +50,20 @@ env-переменные проверены на 4-NUMA E8C2.
 ОС и тулчейн:
 
 - **ОС:** Эльбрус Linux 6.1.0 (ALT) или Astra Linux SE for Elbrus
-- **Компилятор:** LCC 1.29+ ИЛИ `gcc-elbrus` (оба понимают `-march=elbrus-v4`).
-  Toolchain-файл по умолчанию выбирает `lcc`/`lcc++`; для `gcc-elbrus`
-  замени `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER` в
-  `cmake/toolchains/e2k-elbrus.cmake` на `gcc`/`g++`.
-- **CMake:** 3.15+ (на тестовом сервере 3.28)
-- **Python:** 3.11
-- **Зависимости:** EML (Elbrus Math Library, BLAS/LAPACK от МЦСТ), libnuma, OpenMP
-- **`-march`:** автоматически детектится `scripts/build-elbrus.sh` по
-  выводу `lcc --version` / `lscpu`. Дефолт `elbrus-v4` если детект не
-  сработал. Override через `PT_E2K_MARCH=elbrus-vN`. **`-mtune` не
+- **Компилятор:** LCC 1.26 или новее; под именем `lcc`/`lcc++`, `l++`, `gcc-elbrus`
+  или `gcc`/`g++` — скрипт сборки находит его сам.
+- **CMake:** 3.20+; с установленным Ninja сборка загружает все ядра
+- **Python:** 3.9+, нужен только для модуля `prometorch`
+- **Зависимости:** EML (Elbrus Math Library, BLAS/LAPACK от МЦСТ), OpenMP; libnuma по желанию
+- **`-march`:** `scripts/build-elbrus.sh` берёт набор команд компилятора, но не
+  выше набора команд процессора. Не определился — ключ не передаётся. Override:
+  `PT_E2K_MARCH=elbrus-vN`. **`-mtune` не
   передаётся вообще** — каждый LCC release принимает разный набор
   моделей, любой hardcode ломал сборку у кого-то. Если нужен явный
   `-mtune` — `PT_E2K_MTUNE=elbrus-8c2 ./scripts/build-elbrus.sh`.
 
-EML и libnuma — обязательны. CMake определяет их автоматически и активирует
-`PT_USE_EML_BLAS` + `PT_USE_NUMA`. Без EML PromeTorch свалится на TUDA 6×6
+EML ищется автоматически. libnuma нужна только многочиповым серверам: без неё
+матричное умножение не раскладывается по NUMA-узлам. Без EML PromeTorch свалится на TUDA 6×6
 микроядро (рабочее, но в ~30× медленнее на GEMM).
 
 ### Установка зависимостей
@@ -127,8 +138,8 @@ make -j8
 > ⚠️ **Никакого PyTorch не нужно.** Namespace `torch::` в нашем коде —
 > это `torch::autograd::GradMode` PromeTorch'а, своя реализация. Не
 > путать с pytorch.org. Под Альт Линукс/Эльбрус нет официального
-> порта PyTorch, и он нам не требуется. Скрипт `build-elbrus.sh`
-> явно отключает Python bindings (`PT_BUILD_PYTHON=OFF`).
+> порта PyTorch, и он нам не требуется. Модуль Python собирается ключом
+> `--python`.
 
 ## 2. Подключение к серверу (только если работаешь удалённо)
 
@@ -178,12 +189,24 @@ loginctl enable-linger $USER
 
 ```bash
 cd ~/prometorch
-bash scripts/build-elbrus.sh
+bash scripts/build-elbrus.sh            # библиотека и тесты
+bash scripts/build-elbrus.sh --python   # и модуль для Python
 ```
+
+После сборки с `--python`:
+
+```bash
+export PYTHONPATH=~/prometorch/python
+python3 -c 'import prometorch as p; print(p.randn([2, 3]).mm(p.randn([3, 4])).shape)'
+```
+
+Для `--python` нужен `Python.h` (пакет `python3-dev`). Если поставить пакет нельзя,
+укажите папку с заголовками: `PT_PYTHON_INCLUDE_DIR=/путь/include/python3.9`.
+Обычный `pip install .` тоже работает.
 
 Что делает скрипт:
 
-1. Проверяет наличие `lcc` и `cmake` в PATH.
+1. Проверяет компилятор, `cmake`, EML и другие зависимости; чего не хватает — называет пакет.
 2. Создаёт `build_elbrus/`.
 3. Конфигурит CMake с toolchain'ом `cmake/toolchains/e2k-elbrus.cmake`:
    - `CMAKE_TOOLCHAIN_FILE=cmake/toolchains/e2k-elbrus.cmake`
@@ -191,7 +214,8 @@ bash scripts/build-elbrus.sh
    - `PT_USE_TUDA=ON`
    - `PT_BUILD_TESTS=ON`
    - `PT_BUILD_SHARED_LIBS=ON`
-4. Запускает сборку через `cmake --build . -j$(nproc)`.
+4. Собирает на всех ядрах через Ninja (без него — make, заметно дольше).
+5. Запускает короткую проверку.
 
 ### Что включается автоматически в CMake (для E2K)
 
@@ -200,9 +224,13 @@ CMake при `CMAKE_SYSTEM_PROCESSOR=e2k` (выставляется toolchain'о
 - `-DTUDA_E2K` — активация TUDA E2K-микроядра 6×6 (36 FMA-аккумуляторов)
 - `-DPT_USE_EML_BLAS` — диспатч `cblas_sgemm` в EML
 - `-DPT_USE_NUMA` — NUMA-aware tiled GEMM (5.7× ускорение от 324 до 1840 GFLOPS)
-- `-O3 -ffast -faligned -fprefetch -fcache-opt -frestrict-all -fswp-maxopers=800`
+- `-O3 -ffast -faligned -fprefetch -fcache-opt -fswp-maxopers=800`
 - `-march=elbrus-vN` (детектится по host CPU, override через `PT_E2K_MARCH`)
 - `-fopenmp` (многоядерный параллелизм критичен)
+
+`-frestrict-all` и `-frestrict-params` добавлять нельзя: они обещают компилятору,
+что указатели никогда не пересекаются. LCC 1.26 с ними ломает обычный C++: запуск
+потоков завершался ошибкой «Invalid argument».
 
 Флаги `-ffast` и `-faligned` обязательны для активации APB hardware prefetch на
 ISA V1-V5 — даёт ×1.5 на streaming Q4_K reads.

@@ -11,6 +11,7 @@
 #include "aten/src/ATen/native/cpu/tuda/TudaGemm.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaVec.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaMath.h"
+#include "aten/src/ATen/native/cpu/tuda/PlainLoops.h"
 #include "aten/src/ATen/native/cpu/tuda/TudaBLAS.h"
 #include "c10/util/ThreadPool.h"
 
@@ -547,21 +548,31 @@ float sdot(int64_t n, const float* a, const float* b) {
 #endif
 }
 
+// No AVX2/NEON kernels here: use tuda/PlainLoops.h, which LCC pipelines far better than VecF.
+#if defined(TUDA_AVX2) || defined(TUDA_NEON)
+#define PT_PLAIN_LOOPS 0
+#else
+#define PT_PLAIN_LOOPS 1
+namespace plain = tuda::plain;
+template <typename Op>
+static inline void plain_map1(const float* in, float* out, int64_t n, Op op) {
+    c10::parallel_for_1d(n, [&](int64_t s, int64_t e) { plain::map1(in + s, out + s, e - s, op); });
+}
+template <typename Op>
+static inline void plain_map2(const float* a, const float* b, float* out, int64_t n, Op op) {
+    c10::parallel_for_1d(n, [&](int64_t s, int64_t e) { plain::map2(a + s, b + s, out + s, e - s, op); });
+}
+#endif
+
 // ============================================================================
 // Element-wise binary loops
 // ============================================================================
 
 void add_loop(const float* a, const float* b, float* out, int64_t n, float alpha) {
-#if defined(PT_BLAS_PROVIDER_EML)  // eml_Vector_Add_32F есть только в EML
-    if (alpha == 1.0f) {
-        eml_Vector_Add_32F(a, b, out, (int)n);
-        return;
-    } else {
-        // out = a + alpha*b: copy a to out, then saxpy
-        if (out != a) std::memcpy(out, a, n * sizeof(float));
-        cblas_saxpy((int)n, alpha, b, 1, out, 1);
-        return;
-    }
+#if PT_PLAIN_LOOPS
+    if (alpha == 1.0f) plain_map2(a, b, out, n, [](float x, float y) { return x + y; });
+    else plain_map2(a, b, out, n, [alpha](float x, float y) { return x + alpha * y; });
+    return;
 #endif
     constexpr int W = VecF::width;
     if (alpha == 1.0f) {
@@ -597,6 +608,10 @@ void add_loop(const float* a, const float* b, float* out, int64_t n, float alpha
 }
 
 void sub_loop(const float* a, const float* b, float* out, int64_t n) {
+#if PT_PLAIN_LOOPS
+    plain_map2(a, b, out, n, [](float x, float y) { return x - y; });
+    return;
+#endif
     constexpr int W = VecF::width;
     c10::parallel_for_1d(n, [&](int64_t start, int64_t end) {
         int64_t i = start;
@@ -614,6 +629,10 @@ void sub_loop(const float* a, const float* b, float* out, int64_t n) {
 }
 
 void mul_loop(const float* a, const float* b, float* out, int64_t n) {
+#if PT_PLAIN_LOOPS
+    plain_map2(a, b, out, n, [](float x, float y) { return x * y; });
+    return;
+#endif
     constexpr int W = VecF::width;
     c10::parallel_for_1d(n, [&](int64_t start, int64_t end) {
         int64_t i = start;
@@ -631,6 +650,10 @@ void mul_loop(const float* a, const float* b, float* out, int64_t n) {
 }
 
 void div_loop(const float* a, const float* b, float* out, int64_t n) {
+#if PT_PLAIN_LOOPS
+    plain_map2(a, b, out, n, [](float x, float y) { return x / y; });
+    return;
+#endif
     constexpr int W = VecF::width;
     c10::parallel_for_1d(n, [&](int64_t start, int64_t end) {
         int64_t i = start;
@@ -675,6 +698,32 @@ void add_broadcast_loop(const float* a, const float* b, float* out, int64_t oute
 // Unary loops
 // ============================================================================
 
+#if PT_PLAIN_LOOPS
+#define DEFINE_HOT_UNARY(name, vec_expr, scalar_expr) \
+void name##_loop(const float* in, float* out, int64_t n) { \
+    plain_map1(in, out, n, [](float x) { return static_cast<float>(scalar_expr); }); \
+}
+// The libm call for huge arguments must stay out of the pipelined loop.
+template <bool Cos>
+static void trig_loop(const float* in, float* out, int64_t n) {
+    c10::parallel_for_1d(n, [&](int64_t start, int64_t end) {
+        constexpr int64_t kBlock = 512;
+        for (int64_t s = start; s < end; s += kBlock) {
+            const int64_t e = std::min(s + kBlock, end);
+            int hard = 0;
+            for (int64_t i = s; i < e; ++i) hard |= !tuda::fast::trig_in_range(in[i]);
+            if (hard) {
+                for (int64_t i = s; i < e; ++i) out[i] = Cos ? tuda::fast::cos(in[i]) : tuda::fast::sin(in[i]);
+            } else {
+                plain::map1(in + s, out + s, e - s, [](float x) {
+                    const float y = tuda::fast::sincos_reduced<Cos>(x);
+                    return (!Cos && x == 0.0f) ? x : y;   // sin(-0) = -0
+                });
+            }
+        }
+    });
+}
+#else
 #define DEFINE_HOT_UNARY(name, vec_expr, scalar_expr) \
 void name##_loop(const float* in, float* out, int64_t n) { \
     constexpr int W = VecF::width; \
@@ -692,21 +741,30 @@ void name##_loop(const float* in, float* out, int64_t n) { \
         for (; i < end; ++i) { float x = in[i]; out[i] = (scalar_expr); } \
     }); \
 }
+#endif
 
 DEFINE_HOT_UNARY(neg,        tuda::neg_vec(v),        -x)
 DEFINE_HOT_UNARY(abs,        tuda::abs_vec(v),        std::abs(x))
 DEFINE_HOT_UNARY(sqrt,       tuda::sqrt_vec(v),       std::sqrt(x))
 DEFINE_HOT_UNARY(rsqrt,      tuda::rsqrt_vec(v),      1.0f / std::sqrt(x))
 DEFINE_HOT_UNARY(square,     tuda::square_vec(v),     x * x)
-DEFINE_HOT_UNARY(exp,        tuda::exp_vec(v),        std::exp(x))
-DEFINE_HOT_UNARY(log,        tuda::log_vec(v),        std::log(x))
-DEFINE_HOT_UNARY(log2,       tuda::log2_vec(v),       std::log2(x))
-DEFINE_HOT_UNARY(log10,      tuda::log10_vec(v),      std::log10(x))
+DEFINE_HOT_UNARY(exp,        tuda::exp_vec(v),        tuda::fast::exp(x))
+DEFINE_HOT_UNARY(log,        tuda::log_vec(v),        tuda::fast::log(x))
+DEFINE_HOT_UNARY(log2,       tuda::log2_vec(v),       tuda::fast::log(x) * 1.4426950408889634f)
+DEFINE_HOT_UNARY(log10,      tuda::log10_vec(v),      tuda::fast::log(x) * 0.4342944819032518f)
+#if PT_PLAIN_LOOPS
+void sin_loop(const float* in, float* out, int64_t n) { trig_loop<false>(in, out, n); }
+#else
 DEFINE_HOT_UNARY(sin,        tuda::sin_vec(v),        std::sin(x))
+#endif
+#if PT_PLAIN_LOOPS
+void cos_loop(const float* in, float* out, int64_t n) { trig_loop<true>(in, out, n); }
+#else
 DEFINE_HOT_UNARY(cos,        tuda::cos_vec(v),        std::cos(x))
+#endif
 DEFINE_HOT_UNARY(tan,        tuda::tan_vec(v),        std::tan(x))
-DEFINE_HOT_UNARY(tanh,       tuda::tanh_vec(v),       std::tanh(x))
-DEFINE_HOT_UNARY(sigmoid,    tuda::sigmoid_vec(v),    1.0f / (1.0f + std::exp(-x)))
+DEFINE_HOT_UNARY(tanh,       tuda::tanh_vec(v),       tuda::fast::tanh(x))
+DEFINE_HOT_UNARY(sigmoid,    tuda::sigmoid_vec(v),    tuda::fast::sigmoid(x))
 DEFINE_HOT_UNARY(relu,       tuda::relu_vec(v),       (x < 0.0f ? 0.0f : x))
 DEFINE_HOT_UNARY(reciprocal, tuda::reciprocal_vec(v), 1.0f / x)
 DEFINE_HOT_UNARY(ceil,       tuda::ceil_vec(v),       std::ceil(x))
@@ -742,6 +800,10 @@ void sum_dim_loop(const float* in, float* out, int64_t outer_size, int64_t reduc
 // ============================================================================
 
 void mul_scalar_inplace(float* data, float scalar, int64_t n) {
+#if PT_PLAIN_LOOPS
+    c10::parallel_for_1d(n, [&](int64_t s, int64_t e) { plain::scale(data + s, scalar, e - s); });
+    return;
+#endif
     constexpr int W = VecF::width;
     VecF vs = VecF::broadcast(scalar);
     c10::parallel_for_1d(n, [&](int64_t start, int64_t end) {
@@ -760,6 +822,10 @@ void mul_scalar_inplace(float* data, float scalar, int64_t n) {
 }
 
 void axpy_inplace(float* data, float scalar, const float* other, int64_t n) {
+#if PT_PLAIN_LOOPS
+    c10::parallel_for_1d(n, [&](int64_t s, int64_t e) { plain::axpy(data + s, scalar, other + s, e - s); });
+    return;
+#endif
     constexpr int W = VecF::width;
     VecF vs = VecF::broadcast(scalar);
     c10::parallel_for_1d(n, [&](int64_t start, int64_t end) {
@@ -831,6 +897,15 @@ void adam_step_loop(float* param, const float* grad, float* exp_avg, float* exp_
 void sgd_step_loop(float* param, const float* grad, float* momentum_buf,
                    int64_t n, float lr, float momentum, float dampening,
                    float weight_decay, bool nesterov) {
+#if PT_PLAIN_LOOPS
+    if (momentum == 0.0f)
+        c10::parallel_for_1d(n, [&](int64_t s, int64_t e) { plain::sgd_step(param + s, grad + s, e - s, lr, weight_decay); });
+    else
+        c10::parallel_for_1d(n, [&](int64_t s, int64_t e) {
+            plain::sgd_momentum_step(param + s, grad + s, momentum_buf + s, e - s, lr, momentum, dampening, weight_decay, nesterov);
+        });
+    return;
+#endif
     constexpr int W = VecF::width;
     VecF vlr = VecF::broadcast(lr), vwd = VecF::broadcast(weight_decay);
     VecF vmom = VecF::broadcast(momentum), vdamp = VecF::broadcast(1.0f - dampening);
@@ -919,9 +994,8 @@ void relu_mask_mul(const float* grad, const float* mask, float* out, int64_t n) 
     }
     for (; i < n; ++i) out[i] = mask[i] > 0.0f ? grad[i] : 0.0f;
 #else
-    c10::parallel_for_1d(n, [&](int64_t start, int64_t end) {
-        for (int64_t i = start; i < end; ++i)
-            out[i] = mask[i] > 0.0f ? grad[i] : 0.0f;
+    c10::parallel_for_1d(n, [&](int64_t s, int64_t e) {
+        tuda::plain::map2(grad + s, mask + s, out + s, e - s, [](float g, float m) { return m > 0.0f ? g : 0.0f; });
     });
 #endif
 }
@@ -933,6 +1007,10 @@ void col_sum(const float* data, float* out, int64_t rows, int64_t cols) {
     int64_t j = 0;
     for (; j + W <= cols; j += W) VecF::zero().store(out + j);
     for (; j < cols; ++j) out[j] = 0;
+#if PT_PLAIN_LOOPS
+    for (int64_t i = 0; i < rows; ++i) plain::add_to(out, data + i * cols, cols);
+    return;
+#endif
     // Accumulate rows
     for (int64_t i = 0; i < rows; ++i) {
         const float* row = data + i * cols;
@@ -950,6 +1028,10 @@ void col_sum(const float* data, float* out, int64_t rows, int64_t cols) {
 }
 
 void add_inplace(float* dst, const float* src, int64_t n) {
+#if PT_PLAIN_LOOPS
+    plain::add_to(dst, src, n);
+    return;
+#endif
     constexpr int W = VecF::width;
     int64_t i = 0;
     for (; i + 4*W <= n; i += 4*W) {
@@ -1067,10 +1149,7 @@ void bias_relu_fused(float* out, const float* bias, int64_t M, int64_t N) {
 #else
     for (int64_t i = 0; i < M; ++i) {
         float* row = out + i * N;
-        for (int64_t j = 0; j < N; ++j) {
-            float v = row[j] + bias[j];
-            row[j] = v < 0.0f ? 0.0f : v;
-        }
+        tuda::plain::update(row, bias, N, [](float x, float b) { const float v = x + b; return v < 0.0f ? 0.0f : v; });
     }
 #endif
 }
@@ -1083,7 +1162,7 @@ static inline float gelu_scalar(float x) {
     const float k = 0.044715f;
     float x3 = x * x * x;
     float inner = c * (x + k * x3);
-    return 0.5f * x * (1.0f + std::tanh(inner));
+    return 0.5f * x * (1.0f + tuda::fast::tanh(inner));
 }
 
 void bias_gelu_fused(float* out, const float* bias, int64_t M, int64_t N) {
@@ -1112,9 +1191,7 @@ void bias_gelu_fused(float* out, const float* bias, int64_t M, int64_t N) {
 #else
     for (int64_t i = 0; i < M; ++i) {
         float* row = out + i * N;
-        for (int64_t j = 0; j < N; ++j) {
-            row[j] = gelu_scalar(row[j] + bias[j]);
-        }
+        tuda::plain::update(row, bias, N, [](float x, float b) { return gelu_scalar(x + b); });
     }
 #endif
 }
@@ -1164,10 +1241,8 @@ void fused_bias_relu_scale(const float* x, const float* bias, float scale,
     for (int64_t i = 0; i < batch; ++i) {
         const float* xrow = x + i * features;
         float* orow = out + i * features;
-        for (int64_t j = 0; j < features; ++j) {
-            float v = xrow[j] + bias[j];
-            orow[j] = scale * (v < 0.0f ? 0.0f : v);
-        }
+        tuda::plain::map2(xrow, bias, orow, features,
+                          [scale](float a, float b) { const float v = a + b; return scale * (v < 0.0f ? 0.0f : v); });
     }
 #endif
 }
@@ -1183,7 +1258,7 @@ void fused_silu_scale(const float* x, float alpha, float* out, int64_t n) {
         int64_t i = start;
         for (; i < end && (i % W != 0); ++i) {
             float xi = x[i];
-            float s = 1.0f / (1.0f + std::exp(-xi));
+            float s = tuda::fast::sigmoid(xi);
             out[i] = alpha * s * xi;
         }
         int64_t se = end - ((end - i) % (4*W));
@@ -1204,16 +1279,12 @@ void fused_silu_scale(const float* x, float alpha, float* out, int64_t n) {
         }
         for (; i < end; ++i) {
             float xi = x[i];
-            float s = 1.0f / (1.0f + std::exp(-xi));
+            float s = tuda::fast::sigmoid(xi);
             out[i] = alpha * s * xi;
         }
     });
 #else
-    for (int64_t i = 0; i < n; ++i) {
-        float xi = x[i];
-        float s = 1.0f / (1.0f + std::exp(-xi));
-        out[i] = alpha * s * xi;
-    }
+    tuda::plain::map1(x, out, n, [alpha](float v) { return alpha * tuda::fast::sigmoid(v) * v; });
 #endif
 }
 
@@ -1255,6 +1326,7 @@ void fused_dropout_scale(float* x, const uint8_t* mask, float scale, int64_t n) 
         }
     });
 #else
+    PT_IVDEP
     for (int64_t i = 0; i < n; ++i) {
         x[i] = mask[i] ? 0.0f : x[i] * scale;
     }
@@ -1295,9 +1367,7 @@ void fused_relu_backward_scale(const float* grad, const float* input,
         }
     });
 #else
-    for (int64_t i = 0; i < n; ++i) {
-        out[i] = (input[i] > 0.0f ? grad[i] : 0.0f) * scale;
-    }
+    tuda::plain::map2(grad, input, out, n, [scale](float g, float x) { return (x > 0.0f ? g : 0.0f) * scale; });
 #endif
 }
 
@@ -1350,10 +1420,7 @@ void fused_sgd_momentum_avx2(float* param, const float* grad, float* buf,
         }
     });
 #else
-    for (int64_t i = 0; i < n; ++i) {
-        buf[i] = momentum * buf[i] + (1.0f - dampening) * grad[i];
-        param[i] -= lr * buf[i];
-    }
+    tuda::plain::sgd_momentum_step(param, grad, buf, n, lr, momentum, dampening, 0.0f, false);
 #endif
 }
 
@@ -1445,14 +1512,7 @@ void fused_adam_avx2(float* param, const float* grad,
         }
     });
 #else
-    for (int64_t i = 0; i < n; ++i) {
-        float g = grad[i];
-        if (has_wd) g += weight_decay * param[i];
-        m[i] = beta1 * m[i] + (1.0f - beta1) * g;
-        v[i] = beta2 * v[i] + (1.0f - beta2) * g * g;
-        float denom = std::sqrt(v[i]) * inv_bc2_sqrt + eps;
-        param[i] -= step_size * m[i] / denom;
-    }
+    tuda::plain::adam_step(param, grad, m, v, n, step_size, beta1, beta2, eps, inv_bc2_sqrt, has_wd ? weight_decay : 0.0f, 1.0f);
 #endif
 }
 
@@ -1494,9 +1554,7 @@ void fused_gelu(const float* x, float* out, int64_t n) {
         }
     });
 #else
-    for (int64_t i = 0; i < n; ++i) {
-        out[i] = gelu_scalar(x[i]);
-    }
+    tuda::plain::map1(x, out, n, [](float v) { return gelu_scalar(v); });
 #endif
 }
 
@@ -1538,8 +1596,7 @@ void gemv_residual_add(const float* W, int64_t N, int64_t K,
             float dot = _mm_cvtss_f32(lo);
             for (; k < K; ++k) dot += src[k] * w_row[k];
 #else
-            float dot = 0.0f;
-            for (int64_t k = 0; k < K; ++k) dot += src[k] * w_row[k];
+            const float dot = tuda::plain::dot(src, w_row, K);
 #endif
             x_out[n] = x_residual[n] + dot;
         }
@@ -1600,6 +1657,7 @@ int32_t fused_rmsnorm_gemv_argmax(const float* x, const float* norm_w,
     float sum_sq = 0.0f;
     for (int64_t j = 0; j < H; ++j) sum_sq += x[j] * x[j];
     float rms = 1.0f / std::sqrt(sum_sq / H + eps);
+    PT_IVDEP
     for (int64_t j = 0; j < H; ++j) {
         float w = add_one ? (1.0f + norm_w[j]) : norm_w[j];
         x_normed[j] = x[j] * rms * w;
@@ -1645,8 +1703,7 @@ int32_t fused_rmsnorm_gemv_argmax(const float* x, const float* norm_w,
             float dot = _mm_cvtss_f32(lo2);
             for (; k < H; ++k) dot += x_normed[k] * w_row[k];
 #else
-            float dot = 0.0f;
-            for (int64_t k = 0; k < H; ++k) dot += x_normed[k] * w_row[k];
+            const float dot = tuda::plain::dot(x_normed, w_row, H);
 #endif
             // Write logits if requested
             if (logits_out) logits_out[n] = dot;
@@ -1698,15 +1755,12 @@ void softmax_fused(const float* in, float* out, int64_t rows, int64_t cols) {
             for (int k = 1; k < 4; ++k) if (tmp4[k] > mx) mx = tmp4[k];
             for (; j < cols; ++j) if (row_in[j] > mx) mx = row_in[j];
 #else
-            for (int64_t j = 1; j < cols; ++j) if (row_in[j] > mx) mx = row_in[j];
+            mx = tuda::plain::max(row_in, cols);
 #endif
 
             // Exp + sum
-            float sum_exp = 0.0f;
-            for (int64_t j = 0; j < cols; ++j) {
-                row_out[j] = std::exp(row_in[j] - mx);
-                sum_exp += row_out[j];
-            }
+            tuda::plain::map1(row_in, row_out, cols, [mx](float x) { return tuda::fast::exp(x - mx); });
+            const float sum_exp = tuda::vec_sum(row_out, cols);
 
             // Normalize
             float inv = 1.0f / sum_exp;
@@ -1719,7 +1773,7 @@ void softmax_fused(const float* in, float* out, int64_t rows, int64_t cols) {
             }
             for (; j < cols; ++j) row_out[j] *= inv;
 #else
-            for (int64_t j = 0; j < cols; ++j) row_out[j] *= inv;
+            tuda::plain::scale(row_out, inv, cols);
 #endif
         }
     }, 16);
@@ -1736,26 +1790,16 @@ void residual_layernorm_fused(const float* x, const float* residual,
             float* out_row = out + r * cols;
 
             // Combined residual add + compute mean
-            float sum = 0.0f;
-            for (int64_t j = 0; j < cols; ++j) {
-                out_row[j] = x_row[j] + res_row[j];  // residual add
-                sum += out_row[j];
-            }
-            float mean = sum / cols;
+            tuda::plain::map2(x_row, res_row, out_row, cols, [](float a, float b) { return a + b; });
+            const float mean = tuda::vec_sum(out_row, cols) / cols;
 
             // Compute variance
-            float var = 0.0f;
-            for (int64_t j = 0; j < cols; ++j) {
-                float d = out_row[j] - mean;
-                var += d * d;
-            }
+            const float var = tuda::plain::sum_sq_dev(out_row, mean, cols);
             float inv_std = 1.0f / std::sqrt(var / cols + eps);
 
             // Normalize + scale + shift
-            for (int64_t j = 0; j < cols; ++j) {
-                float normed = (out_row[j] - mean) * inv_std;
-                out_row[j] = normed * gamma[j] + (beta_param ? beta_param[j] : 0.0f);
-            }
+            tuda::plain::update(out_row, gamma, cols, [mean, inv_std](float v, float g) { return (v - mean) * inv_std * g; });
+            if (beta_param) tuda::plain::add_to(out_row, beta_param, cols);
         }
     }, 16);
 }
@@ -1831,14 +1875,7 @@ void fused_adamw_step(float* param, const float* grad,
         }
     });
 #else
-    for (int64_t i = 0; i < n; ++i) {
-        float p = param[i] * decay_factor;
-        float g = grad[i];
-        exp_avg[i] = beta1 * exp_avg[i] + (1.0f - beta1) * g;
-        exp_avg_sq[i] = beta2 * exp_avg_sq[i] + (1.0f - beta2) * g * g;
-        float denom = std::sqrt(exp_avg_sq[i]) * inv_bc2_sqrt + eps;
-        param[i] = p - step_size * exp_avg[i] / denom;
-    }
+    tuda::plain::adam_step(param, grad, exp_avg, exp_avg_sq, n, step_size, beta1, beta2, eps, inv_bc2_sqrt, 0.0f, decay_factor);
 #endif
 }
 
@@ -2021,6 +2058,7 @@ void rope_apply_fused(float* q, float* k,
 #else
     for (int64_t h = 0; h < n_heads; ++h) {
         float* hd = q + h * head_dim;
+        PT_IVDEP
         for (int64_t d = 0; d < half_dim; ++d) {
             float c = cos_table[d];
             float s = sin_table[d];
@@ -2032,6 +2070,7 @@ void rope_apply_fused(float* q, float* k,
     }
     for (int64_t h = 0; h < n_kv_heads; ++h) {
         float* hd = k + h * head_dim;
+        PT_IVDEP
         for (int64_t d = 0; d < half_dim; ++d) {
             float c = cos_table[d];
             float s = sin_table[d];

@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "aten/src/ATen/native/cpu/tuda/FastMath.h"
+
 namespace at {
 namespace native {
 namespace vmath {
@@ -26,6 +28,10 @@ inline float select(int32_t mask, float a, float b) { return to((of(a) & mask) |
 // operations that only one side needs, and one branch keeps the whole loop scalar.
 inline double exp(double x) { return std::exp(x); }
 
+#if defined(__e2k__)
+// LCC -ffast may reassociate the two-constant reduction below; FastMath.h reduces in double.
+inline float exp(float x) { return tuda::fast::exp(x); }
+#else
 inline float exp(float x) {
     const int32_t u = bits::of(x), mag = u & 0x7fffffff;
     const float c = bits::to((u - mag) | (mag < 0x42d00000 ? mag : 0x42d00000));   // |x| <= 104
@@ -40,6 +46,7 @@ inline float exp(float x) {
     const float y = p * bits::to((half + 127) << 23) * bits::to((n - half + 127) << 23);
     return bits::select(-static_cast<int32_t>(mag > 0x7f800000), x, y);   // NaN stays NaN
 }
+#endif
 
 template <typename T>
 inline T sigmoid(T x) { return T(1) / (T(1) + vmath::exp(-x)); }
