@@ -1,5 +1,5 @@
 {
-  "head": "c49ad2c",
+  "head": "5128ac5",
   "backward_functions": 121,
   "cuda_kernels": 193,
   "optimizers": 16,
@@ -9,5 +9,5 @@
   "lines_cpp_h": 179375,
   "lines_cpp_h_core": 119879,
   "lines_cuda": 9430,
-  "lines_python": 20957
+  "lines_python": 20958
 }

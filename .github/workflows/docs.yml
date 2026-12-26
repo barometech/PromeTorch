@@ -38,6 +38,8 @@ jobs:
           path: site
 
   deploy:
+    # GitHub Pages включает владелец в настройках репозитория; пока выключены, публиковать некуда.
+    if: github.event.repository.has_pages
     needs: build
     runs-on: ubuntu-latest
     # Деплой best-effort: пока GitHub Pages не включён в Settings репозитория

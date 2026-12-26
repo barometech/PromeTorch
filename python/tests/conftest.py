@@ -45,8 +45,8 @@ if not getattr(_pt, "_C_AVAILABLE", False):
     )
 
 if os.environ.get("PT_TEST_REQUIRE_INSTALLED") == "1":
-    _pkg = os.path.dirname(os.path.abspath(_pt.__file__))
-    _site = {os.path.abspath(p) for p in (sysconfig.get_paths().get("purelib"),
+    _pkg = os.path.normcase(os.path.realpath(os.path.dirname(_pt.__file__)))
+    _site = {os.path.normcase(os.path.realpath(p)) for p in (sysconfig.get_paths().get("purelib"),
                                            sysconfig.get_paths().get("platlib")) if p}
     if not any(os.path.commonpath([_pkg, s]) == s for s in _site):
         pytest.exit(f"prometorch импортирован не из site-packages: {_pkg}", returncode=1)

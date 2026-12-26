@@ -9,7 +9,7 @@ CI-гейт: `python scripts/gen_stats.py --check`.
 определение `__global__` — рабочее ядро, макрос `TEST` — выполненный тест.
 Число реально выполненных тестов даёт только `ctest` (CI: `.github/workflows/ci.yml`).
 
-HEAD: `c49ad2c`
+HEAD: `5128ac5`
 
 | Метрика | Значение | Что считается |
 |---------|---------:|---------------|
@@ -22,4 +22,4 @@ HEAD: `c49ad2c`
 | Строк C++/headers (всё) | 179,375 | все tracked `.cpp/.h/.hpp`, включая тесты и примеры |
 | Строк C++/headers (ядро) | 119,879 | только `c10/`, `aten/`, `torch/` |
 | Строк CUDA | 9,430 | все tracked `.cu/.cuh` |
-| Строк Python | 20,957 | все tracked `.py` |
+| Строк Python | 20,958 | все tracked `.py` |

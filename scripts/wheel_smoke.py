@@ -60,8 +60,9 @@ def main():
     c_file = getattr(C, "__file__", None) or ""
     if not c_file.endswith((".so", ".pyd", ".dylib")):
         fail(f"prometorch._C не является скомпилированным расширением: {C!r}")
-    pkg_dir = os.path.dirname(os.path.abspath(pt.__file__))
-    site_dirs = {os.path.abspath(p) for p in (sysconfig.get_paths().get("purelib"),
+    # normcase: Windows, Python 3.9/3.10 — sysconfig отдаёт "Lib", а __file__ содержит "lib".
+    pkg_dir = os.path.normcase(os.path.realpath(os.path.dirname(pt.__file__)))
+    site_dirs = {os.path.normcase(os.path.realpath(p)) for p in (sysconfig.get_paths().get("purelib"),
                                                sysconfig.get_paths().get("platlib")) if p}
     installed = any(os.path.commonpath([pkg_dir, s]) == s for s in site_dirs)
     if not installed and os.environ.get("PT_SMOKE_ALLOW_SOURCE_TREE") != "1":
