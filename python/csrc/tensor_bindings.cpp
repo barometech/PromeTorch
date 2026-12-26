@@ -758,6 +758,10 @@ void init_tensor_bindings(py::module& m) {
         if (dtype.is_none() && !was_numpy && t.dtype() == c10::ScalarType::Double) {
             t = t.to(c10::ScalarType::Float);
         }
+#ifdef _WIN32
+        // NumPy 1.x on Windows reads Python ints as int32.
+        if (dtype.is_none() && !was_numpy && t.dtype() == c10::ScalarType::Int) t = t.to(c10::ScalarType::Long);
+#endif
         if (!dtype.is_none()) {
             t = t.to(dtype.cast<c10::ScalarType>());
         }

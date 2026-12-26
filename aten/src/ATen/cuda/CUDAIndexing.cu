@@ -480,8 +480,9 @@ __global__ void activation_grad_kernel(const float* in, const float* grad, float
                 break;
             }
             case ActivationGrad::Mish: {
-                const float t = tanhf(log1pf(expf(x))), s = 1.0f / (1.0f + expf(-x));
-                r = g * (t + x * s * (1.0f - t * t));
+                // With e = exp(x), q = e (e + 2): tanh(softplus(x)) = q / (q + 2) and 1 - tanh^2 = 4 (q + 1) / (q + 2)^2.
+                const float e = expf(x < 20.0f ? x : 20.0f), q = e * (e + 2.0f), h = q + 2.0f;
+                r = g * (q / h + x * (e / (1.0f + e)) * (4.0f * ((q + 1.0f) / h) / h));
                 break;
             }
             case ActivationGrad::Hardtanh: r = x >= p0 && x <= p1 ? g : 0.0f; break;

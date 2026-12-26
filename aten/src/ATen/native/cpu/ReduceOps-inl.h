@@ -351,6 +351,59 @@ PT_OPS_API Tensor argmin(const Tensor& self, int64_t dim, bool keepdim) {
     return result;
 }
 
+namespace detail {
+// One short run of the sum of (x - mean)^2.
+inline float sum_sq_dev_run(const float* x, float mean, int64_t n) {
+#if defined(TUDA_AVX2) || defined(TUDA_NEON)
+    constexpr int W = tuda::VecF::width;
+    const tuda::VecF vmean = tuda::VecF::broadcast(mean);
+    tuda::VecF acc0 = tuda::VecF::zero(), acc1 = tuda::VecF::zero();
+    int64_t i = 0;
+    for (; i + 2 * W <= n; i += 2 * W) {
+        const tuda::VecF d0 = tuda::VecF::load(x + i) - vmean, d1 = tuda::VecF::load(x + i + W) - vmean;
+        acc0 = tuda::VecF::fmadd(d0, d0, acc0);
+        acc1 = tuda::VecF::fmadd(d1, d1, acc1);
+    }
+    float total = (acc0 + acc1).hsum();
+    for (; i < n; ++i) total += (x[i] - mean) * (x[i] - mean);
+    return total;
+#else
+    return tuda::plain::sum_sq_dev(x, mean, n);
+#endif
+}
+
+// Sum of (x - mean)^2: runs in single precision, their totals in double.
+template <typename T>
+double sum_sq_dev(const T* data, T mean, int64_t n) {
+    return fold_blocks<double>(n, 0.0, [&](int64_t b, int64_t e) -> double {
+        const T* x = data + b;
+        const int64_t len = e - b;
+        if constexpr (std::is_same<T, float>::value) {
+            constexpr int64_t kRun = 512;
+            double total = 0.0;
+            for (int64_t i = 0; i < len; i += kRun) total += sum_sq_dev_run(x + i, mean, std::min(kRun, len - i));
+            return total;
+        } else {
+            return fold_map<double>(len, 0.0, [&](int64_t i) { const double d = static_cast<double>(x[i] - mean); return d * d; }, AddStep());
+        }
+    }, AddStep());
+}
+
+// The p-norm as map -> fold -> finish; apply(init, map, step, finish) runs it, all in double.
+template <typename T, typename F>
+void with_norm(double p, F apply) {
+    const double inf = std::numeric_limits<double>::infinity();
+    auto same = [](double v) { return v; };
+    auto abs = [](T v) { return std::abs(static_cast<double>(v)); };
+    if (p == 2.0) apply(0.0, [](T v) { return static_cast<double>(v) * static_cast<double>(v); }, AddStep(), [](double v) { return std::sqrt(v); });
+    else if (p == 1.0) apply(0.0, abs, AddStep(), same);
+    else if (p == 0.0) apply(0.0, [](T v) { return v != T(0) ? 1.0 : 0.0; }, AddStep(), same);   // the number of non-zeros
+    else if (p == -inf) apply(inf, abs, [](double a, double b) { return nan_min(a, b); }, same);
+    else if (p == inf) apply(0.0, abs, [](double a, double b) { return nan_max(a, b); }, same);
+    else apply(0.0, [p, abs](T v) { return std::pow(abs(v), p); }, AddStep(), [p](double v) { return std::pow(v, 1.0 / p); });
+}
+} // namespace detail
+
 // Variance
 PT_OPS_API Tensor var(const Tensor& self_in, bool unbiased) {
     PT_TRY_CUDA(try_var, self_in, nullptr, unbiased, false);
@@ -369,41 +422,10 @@ PT_OPS_API Tensor var(const Tensor& self_in, bool unbiased) {
         return m;
     }
 
-    if (self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
-        const float* data = self.data_ptr<float>();
-        float mean_val = m.data_ptr<float>()[0];
-        int64_t n = self.numel();
-        constexpr int W = tuda::VecF::width;
-        tuda::VecF vmean = tuda::VecF::broadcast(mean_val);
-        tuda::VecF acc0 = tuda::VecF::zero(), acc1 = tuda::VecF::zero();
-        int64_t i = 0;
-        for (; i + 2*W <= n; i += 2*W) {
-            tuda::VecF d0 = tuda::VecF::load(data + i) - vmean;
-            tuda::VecF d1 = tuda::VecF::load(data + i + W) - vmean;
-            acc0 = tuda::VecF::fmadd(d0, d0, acc0);
-            acc1 = tuda::VecF::fmadd(d1, d1, acc1);
-        }
-        float sum_sq = (acc0 + acc1).hsum();
-        for (; i < n; ++i) { float d = data[i] - mean_val; sum_sq += d * d; }
-        int64_t divisor = unbiased ? (n - 1) : n;
-        m.mutable_data_ptr<float>()[0] = sum_sq / static_cast<float>(divisor);
-        return m;
-    }
-
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "var", [&] {
-        const scalar_t* data = self.data_ptr<scalar_t>();
-        scalar_t mean_val = m.data_ptr<scalar_t>()[0];
-        scalar_t sum_sq = 0;
-        int64_t n = self.numel();
-
-        for (int64_t i = 0; i < n; ++i) {
-            scalar_t diff = data[i] - mean_val;
-            sum_sq += diff * diff;
-        }
-        int64_t divisor = unbiased ? (n - 1) : n;
-        m.mutable_data_ptr<scalar_t>()[0] = sum_sq / static_cast<scalar_t>(divisor);
+        const double sum_sq = detail::sum_sq_dev(self.data_ptr<scalar_t>(), m.data_ptr<scalar_t>()[0], self.numel());
+        m.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(sum_sq / static_cast<double>(dof));
     });
-
     return m;
 }
 
@@ -428,71 +450,20 @@ PT_OPS_API Tensor norm(const Tensor& self_in, Scalar p) {
     double p_val = p.toDouble();
     Tensor result = zeros({}, TensorOptions().dtype(self.dtype()).device(self.device()));
 
-    // TUDA VecF fast path for L2 norm on float
-    if (p_val == 2.0 && self.dtype() == c10::ScalarType::Float && self.is_contiguous()) {
-        const float* data = self.data_ptr<float>();
-        int64_t n = self.numel();
-        constexpr int W = tuda::VecF::width;
-        tuda::VecF acc0 = tuda::VecF::zero(), acc1 = tuda::VecF::zero();
-        int64_t i = 0;
-        for (; i + 2*W <= n; i += 2*W) {
-            tuda::VecF v0 = tuda::VecF::load(data + i);
-            tuda::VecF v1 = tuda::VecF::load(data + i + W);
-            acc0 = tuda::VecF::fmadd(v0, v0, acc0);
-            acc1 = tuda::VecF::fmadd(v1, v1, acc1);
-        }
-        float sum_sq = (acc0 + acc1).hsum();
-        for (; i < n; ++i) sum_sq += data[i] * data[i];
-        result.mutable_data_ptr<float>()[0] = std::sqrt(sum_sq);
-        return result;
-    }
-
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "norm", [&] {
         const scalar_t* data = self.data_ptr<scalar_t>();
-        double sum = 0;
-        int64_t n = self.numel();
-
-        if (p_val == 2.0) {
-
-            for (int64_t i = 0; i < n; ++i) {
-                double val = static_cast<double>(data[i]);
-                sum += val * val;
-            }
-            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(std::sqrt(sum));
-        } else if (p_val == 1.0) {
-            // L1 norm
-
-            for (int64_t i = 0; i < n; ++i) {
-                sum += std::abs(static_cast<double>(data[i]));
-            }
-            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(sum);
-        } else if (p_val == 0.0) {
-            // A02: the "L0 norm" is the number of non-zero elements (PyTorch); the general
-            // Lp branch computed pow(n, 1/0) = inf.
-            for (int64_t i = 0; i < n; ++i) sum += (static_cast<double>(data[i]) != 0.0) ? 1.0 : 0.0;
-            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(sum);
-        } else if (std::isinf(p_val) && p_val < 0) {
-            // A02: -inf norm is min |x| (was computed as max |x|).
-            double min_val = std::numeric_limits<double>::infinity();
-            for (int64_t i = 0; i < n; ++i) {
-                min_val = detail::nan_min(min_val, std::abs(static_cast<double>(data[i])));
-            }
-            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(min_val);
-        } else if (std::isinf(p_val)) {
-            // L-infinity norm
-            double max_val = 0;
-            for (int64_t i = 0; i < n; ++i) {
-                max_val = detail::nan_max(max_val, std::abs(static_cast<double>(data[i])));
-            }
-            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(max_val);
+        const int64_t n = self.numel();
+        double value = 0.0;
+        if (p_val == 2.0 && std::is_same<scalar_t, float>::value) {
+            value = std::sqrt(detail::sum_sq_dev(data, scalar_t(0), n));
         } else {
-            // General Lp norm
-
-            for (int64_t i = 0; i < n; ++i) {
-                sum += std::pow(std::abs(static_cast<double>(data[i])), p_val);
-            }
-            result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(std::pow(sum, 1.0 / p_val));
+            detail::with_norm<scalar_t>(p_val, [&](double init, auto map, auto step, auto finish) {
+                value = finish(detail::fold_blocks<double>(n, init, [&](int64_t b, int64_t e) {
+                    return detail::fold_map<double>(e - b, init, [&](int64_t i) { return map(data[b + i]); }, step);
+                }, step));
+            });
         }
+        result.mutable_data_ptr<scalar_t>()[0] = static_cast<scalar_t>(value);
     });
 
     return result;
@@ -519,34 +490,13 @@ PT_OPS_API Tensor norm(const Tensor& self, Scalar p, int64_t dim, bool keepdim) 
     Tensor result = zeros(out_shape, TensorOptions().dtype(self.dtype()).device(self.device()));
 
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "norm_dim", [&] {
-        const scalar_t* data = cont.data_ptr<scalar_t>();
+        const detail::DimBlock block(cont.sizes(), dim);
+        std::vector<double> acc(static_cast<size_t>(result.numel()));
         scalar_t* out = result.mutable_data_ptr<scalar_t>();
-
-        int64_t dim_size = cont.size(dim);
-        int64_t outer = 1, inner = 1;
-        for (int64_t i = 0; i < dim; ++i) outer *= cont.size(i);
-        for (int64_t i = dim + 1; i < ndim; ++i) inner *= cont.size(i);
-
-        // A02: p == 0 counts non-zeros and p == -inf takes min |x| (PyTorch); previously
-        // p == 0 produced inf and -inf was computed as the max.
-        const bool neg_inf = std::isinf(p_val) && p_val < 0;
-        for (int64_t o = 0; o < outer; ++o) {
-            for (int64_t in = 0; in < inner; ++in) {
-                double acc = neg_inf ? std::numeric_limits<double>::infinity() : 0.0;
-                for (int64_t d = 0; d < dim_size; ++d) {
-                    double val = std::abs(static_cast<double>(data[(o * dim_size + d) * inner + in]));
-                    if (p_val == 2.0) acc += val * val;
-                    else if (p_val == 1.0) acc += val;
-                    else if (p_val == 0.0) acc += (val != 0.0) ? 1.0 : 0.0;
-                    else if (neg_inf) acc = detail::nan_min(acc, val);
-                    else if (std::isinf(p_val)) acc = detail::nan_max(acc, val);
-                    else acc += std::pow(val, p_val);
-                }
-                if (p_val == 2.0) acc = std::sqrt(acc);
-                else if (p_val != 1.0 && p_val != 0.0 && !std::isinf(p_val)) acc = std::pow(acc, 1.0 / p_val);
-                out[o * inner + in] = static_cast<scalar_t>(acc);
-            }
-        }
+        detail::with_norm<scalar_t>(p_val, [&](double init, auto map, auto step, auto finish) {
+            detail::fold_dim_map(cont.data_ptr<scalar_t>(), acc.data(), block, init, map, step);
+            for (size_t i = 0; i < acc.size(); ++i) out[i] = static_cast<scalar_t>(finish(acc[i]));
+        });
     });
 
     return result;

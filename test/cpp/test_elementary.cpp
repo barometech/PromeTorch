@@ -86,6 +86,27 @@ TEST(SpecialValues, CrossEntropyIsNotClamped) {
     EXPECT_TRUE(std::isnan(loss({kNaN, 1.f})));
 }
 
+TEST(Reductions, LongSumsKeepTheirPrecision) {
+    // One single-precision running sum of 4e6 terms is off by 5e-5 here.
+    const int64_t n = 4000000;
+    at::manual_seed(3);
+    const Tensor t = at::rand({n});
+    const float* p = t.data_ptr<float>();
+    double sum = 0, squares = 0, dev = 0;
+    for (int64_t i = 0; i < n; ++i) { sum += p[i]; squares += static_cast<double>(p[i]) * p[i]; }
+    for (int64_t i = 0; i < n; ++i) dev += (p[i] - sum / n) * (p[i] - sum / n);
+    const double var = dev / (n - 1), norm = std::sqrt(squares);
+    auto close = [](const Tensor& a, double want) { EXPECT_NEAR(a.contiguous().data_ptr<float>()[0] / want, 1.0, 2e-6); };
+    close(t.sum(), sum);
+    close(t.sum(0), sum);
+    close(t.view({n / 2, 2}).sum(0).sum(0), sum);
+    close(t.var(true), var);
+    close(t.var(int64_t(0), true, false), var);
+    close(t.norm(), norm);
+    close(native::norm(t, Scalar(2.0), 0, false), norm);
+    close(native::norm(t, Scalar(1.0), 0, false), sum);
+}
+
 TEST(DTypes, BoolAndIntegerOps) {
     const Tensor f = floats({0, 1, 2, 0, 1, 2}, {2, 3});
     const Tensor b = f.to(ScalarType::Bool), k = f.to(ScalarType::Int);

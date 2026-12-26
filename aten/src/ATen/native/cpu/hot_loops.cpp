@@ -802,15 +802,44 @@ float sum_loop(const float* data, int64_t n) {
         [](float a, float b) { return a + b; });
 }
 
+// Long lines are summed in short runs whose totals are added in double: the rounding error of one
+// single-precision running sum grows with its length.
 void sum_dim_loop(const float* in, float* out, int64_t outer_size, int64_t reduce_size, int64_t inner_size) {
     const detail::DimBlock block({outer_size, reduce_size, inner_size}, 1);
     if (inner_size == 1) {
+        constexpr int64_t kRun = 4096;
+        if (outer_size == 1 && reduce_size > kRun) { out[0] = sum_loop(in, reduce_size); return; }
         detail::for_dim_blocks(block, [&](int64_t o, int64_t, int64_t) {
-            out[o] = tuda::vec_sum(in + o * reduce_size, reduce_size);
+            const float* x = in + o * reduce_size;
+            if (reduce_size <= kRun) { out[o] = tuda::vec_sum(x, reduce_size); return; }
+            double total = 0.0;
+            for (int64_t i = 0; i < reduce_size; i += kRun) total += tuda::vec_sum(x + i, std::min(kRun, reduce_size - i));
+            out[o] = static_cast<float>(total);
         });
-    } else {
-        detail::fold_dim<float>(in, out, block, 0.0f, [](float a, float b) { return a + b; });
+        return;
     }
+    constexpr int64_t kRows = 256;
+    auto add = [](float a, float b) { return a + b; };
+    if (reduce_size <= kRows) { detail::fold_dim<float>(in, out, block, 0.0f, add); return; }
+    detail::for_dim_blocks(block, [&](int64_t o, int64_t j0, int64_t j1) {
+        const int64_t w = j1 - j0;
+        double total[detail::kInnerBlock];
+        float part[detail::kInnerBlock];
+        std::fill(total, total + w, 0.0);
+        for (int64_t r0 = 0; r0 < reduce_size; r0 += kRows) {
+            std::fill(part, part + w, 0.0f);
+            for (int64_t r = r0; r < std::min(reduce_size, r0 + kRows); ++r) {
+                const float* x = in + (o * reduce_size + r) * inner_size + j0;
+                PT_IVDEP
+                for (int64_t j = 0; j < w; ++j) part[j] += x[j];
+            }
+            PT_IVDEP
+            for (int64_t j = 0; j < w; ++j) total[j] += part[j];
+        }
+        float* y = out + o * inner_size + j0;
+        PT_IVDEP
+        for (int64_t j = 0; j < w; ++j) y[j] = static_cast<float>(total[j]);
+    });
 }
 
 // ============================================================================

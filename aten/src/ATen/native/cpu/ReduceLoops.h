@@ -93,19 +93,24 @@ Acc fold_blocks(int64_t n, Acc init, Run run, Step step) {
     return step(init, part[0]);
 }
 
-template <typename Acc, typename T, typename Step>
-void fold_dim(const T* in, Acc* out, const DimBlock& b, Acc init, Step step) {
+// out[line] = the step-fold of map(x) over the line.
+template <typename Acc, typename T, typename Map, typename Step>
+void fold_dim_map(const T* in, Acc* out, const DimBlock& b, Acc init, Map map, Step step) {
     for_dim_blocks(b, [&](int64_t o, int64_t j0, int64_t j1) {
         const T* base = in + o * b.n * b.inner;
         Acc* row = out + o * b.inner;
-        if (b.inner == 1) { *row = fold_run(base, b.n, init, step); return; }
+        if (b.inner == 1) { *row = fold_map<Acc>(b.n, init, [&](int64_t i) { return static_cast<Acc>(map(base[i])); }, step); return; }
         for (int64_t j = j0; j < j1; ++j) row[j] = init;
         for (int64_t r = 0; r < b.n; ++r) {
             const T* x = base + r * b.inner;
             PT_IVDEP
-            for (int64_t j = j0; j < j1; ++j) row[j] = step(row[j], static_cast<Acc>(x[j]));
+            for (int64_t j = j0; j < j1; ++j) row[j] = step(row[j], static_cast<Acc>(map(x[j])));
         }
     });
+}
+template <typename Acc, typename T, typename Step>
+void fold_dim(const T* in, Acc* out, const DimBlock& b, Acc init, Step step) {
+    fold_dim_map(in, out, b, init, [](T v) { return v; }, step);
 }
 
 // Running fold (cumsum, cumprod). Float accumulates in double, as PyTorch does: the error of a
