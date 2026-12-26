@@ -90,6 +90,24 @@ namespace at {
 namespace native {
 namespace hot {
 
+#if !defined(TUDA_AVX2)
+// x[i] = mask[i] ? 0 : x[i] * scale
+static inline void zero_masked(float* __restrict x, const uint8_t* __restrict mask, float scale, int64_t n) {
+    PT_IVDEP
+    for (int64_t i = 0; i < n; ++i) x[i] = mask[i] ? 0.0f : x[i] * scale;
+}
+
+// Rotates the pairs (v[2d], v[2d+1]) by the angles whose cosines and sines are c[d], s[d].
+static inline void rotate_pairs(float* __restrict v, const float* __restrict c, const float* __restrict s, int64_t pairs) {
+    PT_IVDEP
+    for (int64_t d = 0; d < pairs; ++d) {
+        const float x0 = v[2 * d], x1 = v[2 * d + 1];
+        v[2 * d] = x0 * c[d] - x1 * s[d];
+        v[2 * d + 1] = x0 * s[d] + x1 * c[d];
+    }
+}
+#endif
+
 using tuda::VecF;
 
 // ============================================================================
@@ -1104,8 +1122,7 @@ void cross_entropy_fused(const float* logits, const int64_t* targets,
             const int64_t t = targets[b];
             const float mx = detail::fold_run<float>(row, classes, row[0],
                 [](float a, float v) { return detail::max_improves(v, a) ? v : a; });
-            PT_IVDEP
-            for (int64_t c = 0; c < classes; ++c) e[c] = vmath::exp(row[c] - mx);
+            tuda::plain::map1(row, e, classes, [mx](float v) { return vmath::exp(v - mx); });
             const float sum = detail::fold_run<float>(e, classes, 0.0f, [](float a, float v) { return a + v; });
             losses[static_cast<size_t>(b)] = static_cast<double>(mx - row[t] + std::log(sum));
             if (!grad_out) continue;
@@ -1326,10 +1343,7 @@ void fused_dropout_scale(float* x, const uint8_t* mask, float scale, int64_t n) 
         }
     });
 #else
-    PT_IVDEP
-    for (int64_t i = 0; i < n; ++i) {
-        x[i] = mask[i] ? 0.0f : x[i] * scale;
-    }
+    c10::parallel_for_1d(n, [&](int64_t start, int64_t end) { zero_masked(x + start, mask + start, scale, end - start); });
 #endif
 }
 
@@ -1657,11 +1671,8 @@ int32_t fused_rmsnorm_gemv_argmax(const float* x, const float* norm_w,
     float sum_sq = 0.0f;
     for (int64_t j = 0; j < H; ++j) sum_sq += x[j] * x[j];
     float rms = 1.0f / std::sqrt(sum_sq / H + eps);
-    PT_IVDEP
-    for (int64_t j = 0; j < H; ++j) {
-        float w = add_one ? (1.0f + norm_w[j]) : norm_w[j];
-        x_normed[j] = x[j] * rms * w;
-    }
+    const float shift = add_one ? 1.0f : 0.0f;
+    tuda::plain::map2(x, norm_w, x_normed, H, [rms, shift](float v, float w) { return v * rms * (shift + w); });
 #endif
 
     // Step 2: GEMV + argmax fused — find max during dot products
@@ -2058,27 +2069,11 @@ void rope_apply_fused(float* q, float* k,
 #else
     for (int64_t h = 0; h < n_heads; ++h) {
         float* hd = q + h * head_dim;
-        PT_IVDEP
-        for (int64_t d = 0; d < half_dim; ++d) {
-            float c = cos_table[d];
-            float s = sin_table[d];
-            float x0 = hd[2*d];
-            float x1 = hd[2*d+1];
-            hd[2*d]   = x0 * c - x1 * s;
-            hd[2*d+1] = x0 * s + x1 * c;
-        }
+        rotate_pairs(hd, cos_table, sin_table, half_dim);
     }
     for (int64_t h = 0; h < n_kv_heads; ++h) {
         float* hd = k + h * head_dim;
-        PT_IVDEP
-        for (int64_t d = 0; d < half_dim; ++d) {
-            float c = cos_table[d];
-            float s = sin_table[d];
-            float x0 = hd[2*d];
-            float x1 = hd[2*d+1];
-            hd[2*d]   = x0 * c - x1 * s;
-            hd[2*d+1] = x0 * s + x1 * c;
-        }
+        rotate_pairs(hd, cos_table, sin_table, half_dim);
     }
 #endif
 }

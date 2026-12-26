@@ -812,7 +812,40 @@ set(ATEN_CPU_SOURCES
     aten/src/ATen/native/cpu/hot_loops.cpp
 )
 
-add_library(aten_cpu STATIC ${ATEN_CPU_SOURCES})
+# Bodies of the tensor operations, compiled once instead of in every program (see
+# aten/src/ATen/OpsApi.h). Backend builds keep them inline: the operations call into the backend
+# library and the backend library calls the operations.
+if(PT_USE_CUDA OR PT_USE_ROCM OR PT_USE_NMCARD OR PT_USE_NMQUAD OR PT_USE_LINQ OR PT_USE_MPS)
+    set(_PT_PREBUILT_OPS_DEFAULT OFF)
+else()
+    set(_PT_PREBUILT_OPS_DEFAULT ON)
+endif()
+option(PT_PREBUILT_OPS "Compile tensor operations once, into aten_cpu" ${_PT_PREBUILT_OPS_DEFAULT})
+if(PT_PREBUILT_OPS)
+    list(APPEND ATEN_CPU_SOURCES
+        aten/src/ATen/ATen.cpp
+        aten/src/ATen/core/TensorFactory.cpp
+        aten/src/ATen/native/Attention.cpp
+        aten/src/ATen/native/cpu/MathOps.cpp
+        aten/src/ATen/native/cpu/ReduceOps.cpp
+        aten/src/ATen/native/cpu/ShapeOps.cpp
+        aten/src/ATen/native/cpu/IndexOps.cpp
+        aten/src/ATen/native/cpu/LinearAlgebra.cpp
+        aten/src/ATen/native/cpu/FFTOps.cpp
+        aten/src/ATen/native/cpu/Einsum.cpp
+        aten/src/ATen/native/cpu/OpsExpansion.cpp
+        aten/src/ATen/native/cpu/FastOps.cpp
+        torch/csrc/autograd/autograd.cpp
+        torch/csrc/autograd/engine.cpp
+        torch/csrc/autograd/functions/grad_ops.cpp
+    )
+endif()
+
+# grad_mode.cpp belongs here too: the operations above read GradMode.
+add_library(aten_cpu STATIC ${ATEN_CPU_SOURCES} torch/csrc/autograd/grad_mode.cpp)
+if(PT_PREBUILT_OPS)
+    target_compile_definitions(aten_cpu PUBLIC PT_PREBUILT_OPS=1)
+endif()
 
 target_include_directories(aten_cpu PUBLIC
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}>
@@ -828,7 +861,10 @@ target_link_libraries(aten_cpu PUBLIC c10)
 #   run 4 processes with numactl --cpunodebind=N --membind=N.
 # FALLBACK: PT_NO_NUMA_POOL unset → uses libeml ST pthread pool (180 GFLOPS).
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
-    target_compile_options(aten_cpu PRIVATE -O3 -ffast-math -D_GNU_SOURCE)
+    # Fast math only for the loops: the operations compare with NaN and infinity.
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/aten/src/ATen/native/cpu/hot_loops.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffast-math")
+    target_compile_options(aten_cpu PRIVATE -O3 -D_GNU_SOURCE)
     target_link_libraries(aten_cpu PUBLIC pthread)
 
     # E2K intrinsic auto-detect — выставляет PT_HAVE_* defines на target
@@ -1123,7 +1159,6 @@ set(AUTOGRAD_HEADERS
 # Also hosts torch::distributed (TCP-socket DDP) — header-only on Windows,
 # real POSIX implementation on Elbrus/Linux.
 add_library(torch_autograd STATIC
-    torch/csrc/autograd/grad_mode.cpp
     torch/distributed/ddp.cpp
 )
 

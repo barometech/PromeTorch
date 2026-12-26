@@ -20,6 +20,7 @@
 // every translation unit that instantiates backward nodes includes; they are
 // only declared here to break the header cycle.
 
+#include "aten/src/ATen/OpsApi.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "torch/csrc/autograd/grad_mode.h"
@@ -31,114 +32,82 @@ namespace autograd {
 using at::Tensor;
 using at::Scalar;
 
-inline Tensor neg_autograd(const Tensor& self);
-inline Tensor exp_autograd(const Tensor& self);
-inline Tensor log_autograd(const Tensor& self);
-inline Tensor sin_autograd(const Tensor& self);
-inline Tensor cos_autograd(const Tensor& self);
-inline Tensor sqrt_autograd(const Tensor& self);
-inline Tensor square_autograd(const Tensor& self);
-inline Tensor add_autograd(const Tensor& self, const Tensor& other, Scalar alpha);
-inline Tensor sub_autograd(const Tensor& self, const Tensor& other, Scalar alpha);
-inline Tensor mul_autograd(const Tensor& self, const Tensor& other);
-inline Tensor div_autograd(const Tensor& self, const Tensor& other);
-inline Tensor add_scalar_autograd(const Tensor& self, Scalar other);
-inline Tensor mul_scalar_autograd(const Tensor& self, Scalar other);
-inline Tensor div_scalar_autograd(const Tensor& self, Scalar other);
-inline Tensor pow_autograd(const Tensor& self, Scalar exponent);
-inline Tensor sum_autograd(const Tensor& self);
-inline Tensor sum_autograd(const Tensor& self, int64_t dim, bool keepdim);
-inline Tensor mm_autograd(const Tensor& self, const Tensor& other);
-inline Tensor mv_autograd(const Tensor& self, const Tensor& vec);
-inline Tensor t_autograd(const Tensor& self);
-inline Tensor transpose_autograd(const Tensor& self, int64_t dim0, int64_t dim1);
-inline Tensor view_autograd(const Tensor& self, c10::IntArrayRef sizes);
-inline Tensor reshape_autograd(const Tensor& self, c10::IntArrayRef sizes);
-inline Tensor unsqueeze_autograd(const Tensor& self, int64_t dim);
-inline Tensor squeeze_autograd(const Tensor& self, int64_t dim);
-inline Tensor bmm_autograd(const Tensor& self, const Tensor& other);
-inline Tensor triu_autograd(const Tensor& self, int64_t diagonal);
-inline Tensor tril_autograd(const Tensor& self, int64_t diagonal);
-inline Tensor diag_autograd(const Tensor& self, int64_t diagonal);
-inline Tensor flip_autograd(const Tensor& self, c10::IntArrayRef dims);
-inline Tensor roll_autograd(const Tensor& self, c10::IntArrayRef shifts, c10::IntArrayRef dims);
-inline Tensor narrow_autograd(const Tensor& self, int64_t dim, int64_t start, int64_t length);
-inline Tensor cat_autograd(const std::vector<Tensor>& tensors, int64_t dim);
-inline Tensor select_autograd(const Tensor& self, int64_t dim, int64_t index);
-inline Tensor where_autograd(const Tensor& condition, const Tensor& x, const Tensor& y);
-inline Tensor masked_fill_autograd(const Tensor& self, const Tensor& mask, Scalar value);
-inline Tensor scatter_add_autograd(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src);
+PT_OPS_API Tensor neg_autograd(const Tensor& self);
+PT_OPS_API Tensor exp_autograd(const Tensor& self);
+PT_OPS_API Tensor log_autograd(const Tensor& self);
+PT_OPS_API Tensor sin_autograd(const Tensor& self);
+PT_OPS_API Tensor cos_autograd(const Tensor& self);
+PT_OPS_API Tensor sqrt_autograd(const Tensor& self);
+PT_OPS_API Tensor square_autograd(const Tensor& self);
+PT_OPS_API Tensor add_autograd(const Tensor& self, const Tensor& other, Scalar alpha);
+PT_OPS_API Tensor sub_autograd(const Tensor& self, const Tensor& other, Scalar alpha);
+PT_OPS_API Tensor mul_autograd(const Tensor& self, const Tensor& other);
+PT_OPS_API Tensor div_autograd(const Tensor& self, const Tensor& other);
+PT_OPS_API Tensor add_scalar_autograd(const Tensor& self, Scalar other);
+PT_OPS_API Tensor mul_scalar_autograd(const Tensor& self, Scalar other);
+PT_OPS_API Tensor div_scalar_autograd(const Tensor& self, Scalar other);
+PT_OPS_API Tensor pow_autograd(const Tensor& self, Scalar exponent);
+PT_OPS_API Tensor sum_autograd(const Tensor& self);
+PT_OPS_API Tensor sum_autograd(const Tensor& self, int64_t dim, bool keepdim);
+PT_OPS_API Tensor mm_autograd(const Tensor& self, const Tensor& other);
+PT_OPS_API Tensor mv_autograd(const Tensor& self, const Tensor& vec);
+PT_OPS_API Tensor t_autograd(const Tensor& self);
+PT_OPS_API Tensor transpose_autograd(const Tensor& self, int64_t dim0, int64_t dim1);
+PT_OPS_API Tensor view_autograd(const Tensor& self, c10::IntArrayRef sizes);
+PT_OPS_API Tensor reshape_autograd(const Tensor& self, c10::IntArrayRef sizes);
+PT_OPS_API Tensor unsqueeze_autograd(const Tensor& self, int64_t dim);
+PT_OPS_API Tensor squeeze_autograd(const Tensor& self, int64_t dim);
+PT_OPS_API Tensor bmm_autograd(const Tensor& self, const Tensor& other);
+PT_OPS_API Tensor triu_autograd(const Tensor& self, int64_t diagonal);
+PT_OPS_API Tensor tril_autograd(const Tensor& self, int64_t diagonal);
+PT_OPS_API Tensor diag_autograd(const Tensor& self, int64_t diagonal);
+PT_OPS_API Tensor flip_autograd(const Tensor& self, c10::IntArrayRef dims);
+PT_OPS_API Tensor roll_autograd(const Tensor& self, c10::IntArrayRef shifts, c10::IntArrayRef dims);
+PT_OPS_API Tensor narrow_autograd(const Tensor& self, int64_t dim, int64_t start, int64_t length);
+PT_OPS_API Tensor cat_autograd(const std::vector<Tensor>& tensors, int64_t dim);
+PT_OPS_API Tensor select_autograd(const Tensor& self, int64_t dim, int64_t index);
+PT_OPS_API Tensor where_autograd(const Tensor& condition, const Tensor& x, const Tensor& y);
+PT_OPS_API Tensor masked_fill_autograd(const Tensor& self, const Tensor& mask, Scalar value);
+PT_OPS_API Tensor scatter_add_autograd(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src);
 
 namespace dbl {
 
 // true inside apply() of a create_graph=true backward
 inline bool on() { return GradMode::is_enabled(); }
-
-inline Tensor neg(const Tensor& a) { return on() ? neg_autograd(a) : a.neg(); }
-inline Tensor exp(const Tensor& a) { return on() ? exp_autograd(a) : a.exp(); }
-inline Tensor log(const Tensor& a) { return on() ? log_autograd(a) : a.log(); }
-inline Tensor sin(const Tensor& a) { return on() ? sin_autograd(a) : a.sin(); }
-inline Tensor cos(const Tensor& a) { return on() ? cos_autograd(a) : a.cos(); }
-inline Tensor sqrt(const Tensor& a) { return on() ? sqrt_autograd(a) : a.sqrt(); }
-inline Tensor square(const Tensor& a) { return on() ? square_autograd(a) : a.square(); }
-inline Tensor add(const Tensor& a, const Tensor& b) { return on() ? add_autograd(a, b, Scalar(1)) : a.add(b); }
-inline Tensor sub(const Tensor& a, const Tensor& b) { return on() ? sub_autograd(a, b, Scalar(1)) : a.sub(b); }
-inline Tensor mul(const Tensor& a, const Tensor& b) { return on() ? mul_autograd(a, b) : a.mul(b); }
-inline Tensor div(const Tensor& a, const Tensor& b) { return on() ? div_autograd(a, b) : a.div(b); }
-inline Tensor add(const Tensor& a, Scalar s) { return on() ? add_scalar_autograd(a, s) : a.add(s); }
-inline Tensor mul(const Tensor& a, Scalar s) { return on() ? mul_scalar_autograd(a, s) : a.mul(s); }
-inline Tensor div(const Tensor& a, Scalar s) { return on() ? div_scalar_autograd(a, s) : a.div(s); }
-inline Tensor pow(const Tensor& a, Scalar e) { return on() ? pow_autograd(a, e) : a.pow(e); }
-inline Tensor sum(const Tensor& a) { return on() ? sum_autograd(a) : a.sum(); }
-inline Tensor sum(const Tensor& a, int64_t dim, bool keepdim) {
-    return on() ? sum_autograd(a, dim, keepdim) : a.sum(dim, keepdim);
-}
-inline Tensor mm(const Tensor& a, const Tensor& b) { return on() ? mm_autograd(a, b) : a.mm(b); }
-inline Tensor mv(const Tensor& a, const Tensor& v) { return on() ? mv_autograd(a, v) : a.mv(v); }
-inline Tensor t(const Tensor& a) { return on() ? t_autograd(a) : a.t(); }
-inline Tensor transpose(const Tensor& a, int64_t d0, int64_t d1) {
-    return on() ? transpose_autograd(a, d0, d1) : a.transpose(d0, d1);
-}
-inline Tensor view(const Tensor& a, c10::IntArrayRef s) { return on() ? view_autograd(a, s) : a.view(s); }
-inline Tensor reshape(const Tensor& a, c10::IntArrayRef s) { return on() ? reshape_autograd(a, s) : a.reshape(s); }
-inline Tensor unsqueeze(const Tensor& a, int64_t d) { return on() ? unsqueeze_autograd(a, d) : a.unsqueeze(d); }
-inline Tensor squeeze(const Tensor& a, int64_t d) { return on() ? squeeze_autograd(a, d) : a.squeeze(d); }
-inline Tensor bmm(const Tensor& a, const Tensor& b) { return on() ? bmm_autograd(a, b) : a.bmm(b); }
-
-// Sum `grad` down to `shape` over broadcast dimensions (same algorithm as the
-// maybe_reduce() helpers of the binary backward nodes), graph-recording under
-// create_graph.
-inline Tensor reduce_to(const Tensor& grad, const std::vector<int64_t>& shape) {
-    if (grad.sizes().vec() == shape) return grad;
-    Tensor result = grad;
-    const int64_t orig_dim = static_cast<int64_t>(shape.size());
-    while (result.dim() > orig_dim) result = sum(result, 0, false);
-    for (int64_t i = 0; i < orig_dim; ++i) {
-        if (shape[i] == 1 && result.size(i) != 1) result = sum(result, i, true);
-    }
-    return result;
-}
-
-// Broadcast a (scalar or keepdim-shaped) gradient to `shape`, graph-recording:
-// ones(shape) * g. Used only under create_graph.
-inline Tensor expand_like(const Tensor& g, const std::vector<int64_t>& shape) {
-    Tensor ones = at::ones(shape, at::TensorOptions().dtype(g.dtype()));
-    return mul_autograd(ones, g);
-}
-
-// Embed g into zeros along `dim` ([before zeros | g | after zeros]),
-// graph-recording (cat of constant zeros and g). Used only under create_graph.
-inline Tensor pad_along(const Tensor& g, int64_t dim, int64_t before, int64_t after) {
-    if (before == 0 && after == 0) return g;
-    std::vector<Tensor> parts;
-    std::vector<int64_t> shape = g.sizes().vec();
-    auto opts = at::TensorOptions().dtype(g.dtype());
-    if (before > 0) { shape[dim] = before; parts.push_back(at::zeros(shape, opts)); }
-    parts.push_back(g);
-    if (after > 0) { shape[dim] = after; parts.push_back(at::zeros(shape, opts)); }
-    return cat_autograd(parts, dim);
-}
+PT_OPS_API Tensor neg(const Tensor& a);
+PT_OPS_API Tensor exp(const Tensor& a);
+PT_OPS_API Tensor log(const Tensor& a);
+PT_OPS_API Tensor sin(const Tensor& a);
+PT_OPS_API Tensor cos(const Tensor& a);
+PT_OPS_API Tensor sqrt(const Tensor& a);
+PT_OPS_API Tensor square(const Tensor& a);
+PT_OPS_API Tensor add(const Tensor& a, const Tensor& b);
+PT_OPS_API Tensor sub(const Tensor& a, const Tensor& b);
+PT_OPS_API Tensor mul(const Tensor& a, const Tensor& b);
+PT_OPS_API Tensor div(const Tensor& a, const Tensor& b);
+PT_OPS_API Tensor add(const Tensor& a, Scalar s);
+PT_OPS_API Tensor mul(const Tensor& a, Scalar s);
+PT_OPS_API Tensor div(const Tensor& a, Scalar s);
+PT_OPS_API Tensor pow(const Tensor& a, Scalar e);
+PT_OPS_API Tensor sum(const Tensor& a);
+PT_OPS_API Tensor sum(const Tensor& a, int64_t dim, bool keepdim);
+PT_OPS_API Tensor mm(const Tensor& a, const Tensor& b);
+PT_OPS_API Tensor mv(const Tensor& a, const Tensor& v);
+PT_OPS_API Tensor t(const Tensor& a);
+PT_OPS_API Tensor transpose(const Tensor& a, int64_t d0, int64_t d1);
+PT_OPS_API Tensor view(const Tensor& a, c10::IntArrayRef s);
+PT_OPS_API Tensor reshape(const Tensor& a, c10::IntArrayRef s);
+PT_OPS_API Tensor unsqueeze(const Tensor& a, int64_t d);
+PT_OPS_API Tensor squeeze(const Tensor& a, int64_t d);
+PT_OPS_API Tensor bmm(const Tensor& a, const Tensor& b);
+PT_OPS_API Tensor reduce_to(const Tensor& grad, const std::vector<int64_t>& shape);
+PT_OPS_API Tensor expand_like(const Tensor& g, const std::vector<int64_t>& shape);
+PT_OPS_API Tensor pad_along(const Tensor& g, int64_t dim, int64_t before, int64_t after);
 
 } // namespace dbl
 } // namespace autograd
 } // namespace torch
+
+#if !defined(PT_PREBUILT_OPS)
+#include "torch/csrc/autograd/functions/grad_ops-inl.h"
+#endif

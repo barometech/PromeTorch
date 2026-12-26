@@ -22,6 +22,8 @@
 // ============================================================================
 #pragma once
 
+#include "aten/src/ATen/OpsApi.h"
+#include "aten/src/ATen/native/HostFallback.h"
 #include "aten/src/ATen/core/Tensor.h"
 #include "aten/src/ATen/core/TensorFactory.h"
 #include "c10/core/ScalarType.h"
@@ -309,19 +311,17 @@ inline Tensor scaled_dot_product_attention(
 }
 
 } // namespace native
-
-// Public at:: alias so user code can call at::scaled_dot_product_attention(q,k,v,...)
-inline Tensor scaled_dot_product_attention(
+PT_OPS_API Tensor scaled_dot_product_attention(
     const Tensor& query,
     const Tensor& key,
     const Tensor& value,
     const Tensor& attn_mask = Tensor(),
     float dropout_p = 0.0f,
     bool is_causal = false,
-    float scale = -1.0f)
-{
-    return native::scaled_dot_product_attention(
-        query, key, value, attn_mask, dropout_p, is_causal, scale);
-}
+    float scale = -1.0f);
 
 } // namespace at
+
+#if !defined(PT_PREBUILT_OPS)
+#include "aten/src/ATen/native/Attention-inl.h"
+#endif

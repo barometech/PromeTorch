@@ -22,15 +22,7 @@
 #include <vector>
 #include <utility>
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#define PT_IVDEP __pragma(loop(ivdep))
-#elif defined(__clang__)
-#define PT_IVDEP _Pragma("clang loop vectorize(assume_safety)")
-#elif defined(__GNUC__)
-#define PT_IVDEP _Pragma("GCC ivdep")
-#else
-#define PT_IVDEP
-#endif
+#include "aten/src/ATen/native/cpu/tuda/FastMath.h"   // PT_IVDEP
 
 namespace at {
 namespace native {
@@ -97,14 +89,20 @@ struct LoopNest {
     }
 };
 
-template <bool... Constant, typename Out, typename Fn, typename... In, size_t... I>
-inline void dense_run(Out* out, int64_t n, Fn& fn, const std::tuple<const In*...>& in, std::index_sequence<I...>) {
-    const std::tuple<In...> first(*std::get<I>(in)...);
-    const std::tuple<const In*...> p = in;
+// The output may be the very same array as an input (element i is read before it is written) but
+// never overlaps one partially. LCC pipelines the loop only with __restrict, not with ivdep alone.
+template <bool... Constant, typename Out, typename Fn, size_t... I, typename... In>
+inline void dense_loop(Out* __restrict out, int64_t n, Fn fn, std::index_sequence<I...>, const In* __restrict... in) {
+    const std::tuple<In...> first(*in...);
     PT_IVDEP
     for (int64_t i = 0; i < n; ++i) {
-        out[i] = static_cast<Out>(fn((Constant ? std::get<I>(first) : std::get<I>(p)[Constant ? 0 : i])...));
+        out[i] = static_cast<Out>(fn((Constant ? std::get<I>(first) : in[Constant ? 0 : i])...));
     }
+}
+
+template <bool... Constant, typename Out, typename Fn, typename... In, size_t... I>
+inline void dense_run(Out* out, int64_t n, Fn& fn, const std::tuple<const In*...>& in, std::index_sequence<I...> seq) {
+    dense_loop<Constant...>(out, n, fn, seq, std::get<I>(in)...);
 }
 
 // Picks the dense_run instantiation; returns false when an operand is neither dense nor constant.
