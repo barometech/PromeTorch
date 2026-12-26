@@ -9,10 +9,10 @@ env-переменные проверены на 4-NUMA E8C2. Библиотек
 ## Содержание
 
 - [1. Целевое железо и ОС](#1-целевое-железо-и-ос)
-- [2. Подключение к серверу](#2-подключение-к-серверу)
+- [2. Подключение к серверу](#2-подключение-к-серверу-только-если-работаешь-удалённо)
 - [3. Сборка](#3-сборка)
 - [4. Запуск GGUF inference](#4-запуск-gguf-inference)
-- [5. Бенчмарки и сравнение с llama.cpp](#5-бенчмарки-и-сравнение-с-llama.cpp)
+- [5. Бенчмарки и сравнение с llama.cpp](#5-бенчмарки-и-сравнение-с-llamacpp)
 - [6. Поддерживаемые модели](#6-поддерживаемые-модели)
 - [7. Подводные камни / Troubleshooting](#7-подводные-камни--troubleshooting)
 - [8. Известные ограничения](#8-известные-ограничения)
@@ -742,7 +742,7 @@ Backward fix 2026-04-18 (commit полная сессия): `embedding`/`paralle
 
 ## 10. Ссылки
 
-- [BENCH_ELBRUS.md](../BENCH_ELBRUS.md) — полная матрица бенчмарков, peak compute
+- [BENCH_ELBRUS.md](https://github.com/barometech/PromeTorch/blob/main/BENCH_ELBRUS.md) — полная матрица бенчмарков, peak compute
   disassembly анализ, scaling sweeps
 - [docs/elbrus/README_ELBRUS_RU.md](elbrus/README_ELBRUS_RU.md) — детальный
   архитектурный гайд по TUDA E2K, EML, NUMA-aware GEMM
@@ -750,11 +750,11 @@ Backward fix 2026-04-18 (commit полная сессия): `embedding`/`paralle
   отчёт о производительности для МЦСТ
 - [docs/elbrus_report/PROMETORCH_ELBRUS_ARTICLE.pdf](elbrus_report/PROMETORCH_ELBRUS_ARTICLE.pdf) —
   публикационная версия
-- [JOURNAL.md](../JOURNAL.md) — полная история фиксов (2026-04-12..2026-05-03)
-- [scripts/build-elbrus.sh](../scripts/build-elbrus.sh) — build entry-point
-- [scripts/run_tp_elbrus.sh](../scripts/run_tp_elbrus.sh) — TP-4 runner
-- [scripts/run_1proc_elbrus.sh](../scripts/run_1proc_elbrus.sh) — SP runner
-- [scripts/elbrus_llama_bench.sh](../scripts/elbrus_llama_bench.sh) — fair-compare
+- [JOURNAL.md](https://github.com/barometech/PromeTorch/blob/main/JOURNAL.md) — полная история фиксов (2026-04-12..2026-05-03)
+- [scripts/build-elbrus.sh](https://github.com/barometech/PromeTorch/blob/main/scripts/build-elbrus.sh) — build entry-point
+- [scripts/run_tp_elbrus.sh](https://github.com/barometech/PromeTorch/blob/main/scripts/run_tp_elbrus.sh) — TP-4 runner
+- [scripts/run_1proc_elbrus.sh](https://github.com/barometech/PromeTorch/blob/main/scripts/run_1proc_elbrus.sh) — SP runner
+- [scripts/elbrus_llama_bench.sh](https://github.com/barometech/PromeTorch/blob/main/scripts/elbrus_llama_bench.sh) — fair-compare
   с llama.cpp 32t
-- [cmake/toolchains/e2k-elbrus.cmake](../cmake/toolchains/e2k-elbrus.cmake) —
+- [cmake/toolchains/e2k-elbrus.cmake](https://github.com/barometech/PromeTorch/blob/main/cmake/toolchains/e2k-elbrus.cmake) —
   LCC toolchain

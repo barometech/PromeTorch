@@ -4,6 +4,16 @@ site_author: PromeTorch Contributors
 repo_url: https://github.com/barometech/PromeTorch
 repo_name: barometech/PromeTorch
 docs_dir: docs
+# Внутренние заметки лежат в репозитории, но не на сайте и не в его поиске.
+exclude_docs: |
+  audit/
+  research/
+  strategy/
+  dev_archive/
+  specs/
+  *.h
+  *.log
+  *.py
 site_dir: site
 
 theme:
@@ -31,10 +41,14 @@ theme:
 markdown_extensions:
   - admonition
   - tables
-  - fenced_code
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
   - codehilite
   - toc:
       permalink: true
+      # Якоря как на GitHub: без этого ссылки на русские заголовки не работают.
+      slugify: !!python/object/apply:pymdownx.slugs.slugify {kwds: {case: lower}}
 
 # User-facing навигация. AI-internal файлы (CLAUDE.md, JOURNAL.md,
 # AVOIDRECURSION.md, docs/audit|research|strategy) НЕ включены — это

@@ -6,7 +6,7 @@ CPU-тренировку на Эльбрус E8C2 (VLIW): O(T) по времен
 O(T²) у attention, рекуррентность параллелится по каналам D — идеально
 ложится на 6 FPU-каналов E2K и NUMA-топологию.
 
-Практический гайд (сборка/данные/запуск): [examples/pir/README.md](../examples/pir/README.md).
+Практический гайд (сборка/данные/запуск): [examples/pir/README.md](https://github.com/barometech/PromeTorch/blob/main/examples/pir/README.md).
 
 ## 1. Блок PIR — математика
 

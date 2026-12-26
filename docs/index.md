@@ -13,7 +13,8 @@
 === "pip (CPU)"
 
     ```bash
-    pip install prometorch
+    # нужны компилятор C++17 и git; готовые пакеты на PyPI ещё не выложены
+    pip install git+https://github.com/barometech/PromeTorch
     python -c "import prometorch as pt; print(pt.tensor([1.0,2.0,3.0]))"
     ```
 
