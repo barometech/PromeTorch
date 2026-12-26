@@ -599,14 +599,24 @@ TEST(DataLoaderMultiWorker, EarlyBreakJoinsWorkerThreads) {
         auto loader = make_data_loader(
             ds, DataLoaderOptions().batch_size_(8).num_workers_(4).prefetch_factor_(2));
         (void)epoch_ids(loader);  // warm-up: any lazily created runtime threads exist now
-        const int before = live_threads();
+        // Linux lists a joined thread in /proc/self/task for a moment after join() returns:
+        // take the lowest count over a short time instead of the first one.
+        auto settled = [](int enough, int tries) {
+            int n = live_threads();
+            for (int i = 0; i < tries && n > enough; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                n = std::min(n, live_threads());
+            }
+            return n;
+        };
+        const int before = settled(0, 20);
         for (int i = 0; i < 20; ++i) {
             for (auto& b : loader) {
                 (void)b;
                 break;
             }
         }
-        const int after = live_threads();
+        const int after = settled(before, 400);
         if (before < 0) GTEST_SKIP() << "thread counting needs /proc/self/task";
         // the deadline helper thread is alive in both samples
         EXPECT_EQ(after, before) << "worker threads leaked by early break";
