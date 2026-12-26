@@ -277,4 +277,6 @@ PT_OPS_API Tensor remainder(const Tensor& self, const Tensor& other);
 
 #if !defined(PT_PREBUILT_OPS)
 #include "aten/src/ATen/native/cpu/MathOps-inl.h"
+#include "aten/src/ATen/native/cpu/MathArithmetic-inl.h"
+#include "aten/src/ATen/native/cpu/MathCompare-inl.h"
 #endif

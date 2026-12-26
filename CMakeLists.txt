@@ -828,6 +828,8 @@ if(PT_PREBUILT_OPS)
         aten/src/ATen/core/TensorFactory.cpp
         aten/src/ATen/native/Attention.cpp
         aten/src/ATen/native/cpu/MathOps.cpp
+        aten/src/ATen/native/cpu/MathArithmetic.cpp
+        aten/src/ATen/native/cpu/MathCompare.cpp
         aten/src/ATen/native/cpu/ReduceOps.cpp
         aten/src/ATen/native/cpu/ShapeOps.cpp
         aten/src/ATen/native/cpu/IndexOps.cpp
