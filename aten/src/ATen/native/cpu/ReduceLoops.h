@@ -34,11 +34,16 @@ struct DimBlock {
 constexpr int64_t kInnerBlock = 2048;
 template <typename F>
 void for_dim_blocks(const DimBlock& b, F f, int64_t grain = kCheapGrain) {
-    const int64_t blocks = (b.inner + kInnerBlock - 1) / kInnerBlock;
+    int64_t width = kInnerBlock;
+    if (b.total() > grain) {   // few outer indices: narrower blocks, so that every thread gets some
+        const int64_t share = b.inner * b.outer / c10::get_thread_pool().num_threads();
+        width = std::min(kInnerBlock, std::max<int64_t>(64, (share + 15) / 16 * 16));
+    }
+    const int64_t blocks = (b.inner + width - 1) / width;
     auto run = [&](int64_t begin, int64_t end) {
         for (int64_t u = begin; u < end; ++u) {
-            const int64_t j = (u % blocks) * kInnerBlock;
-            f(u / blocks, j, std::min(b.inner, j + kInnerBlock));
+            const int64_t j = (u % blocks) * width;
+            f(u / blocks, j, std::min(b.inner, j + width));
         }
     };
     if (b.total() <= grain) run(0, b.outer * blocks);

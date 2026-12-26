@@ -226,7 +226,7 @@ std::shared_ptr<const Plan<T>> get_plan(int64_t n) {
     return plan;
 }
 
-enum class Form { Real, Complex, Half };   // Half: the non-redundant half of a Hermitian spectrum
+enum class Form { Real, Complex, Half };   // Half: the spectrum of a real signal, entries 0 .. n / 2
 
 // One transform of length n along the middle dimension of [outer, n_in, inner]: the input is cut or
 // zero-padded, the output has n_out entries per line.
@@ -238,40 +238,60 @@ void transform(const T* in, Form in_form, int64_t outer, int64_t n_in, int64_t i
     const int64_t used = std::min(n_in, in_form == Form::Half ? n / 2 + 1 : n), total = outer * inner;
     const T scale = inverse ? static_cast<T>(1.0 / static_cast<double>(n)) : T(1);
     const int64_t pair_in = in_form == Form::Real ? 1 : 2, pair_out = complex_out ? 2 : 1;
-    detail::parallel_units((total + kLines - 1) / kLines, kLines * n * 8, [&](int64_t begin, int64_t end) {
+    // Two real lines a, b travel as one complex line a + i b.
+    const bool two = in_form == Form::Real || (in_form == Form::Half && !complex_out);
+    const int64_t group = two ? 2 * kLines : kLines;
+    detail::parallel_units((total + group - 1) / group, kLines * n * 8, [&](int64_t begin, int64_t end) {
         std::vector<T> store(static_cast<size_t>(4 * n * kLines));
         for (int64_t g = begin; g < end; ++g) {
-            const int64_t first = g * kLines, lines = std::min(kLines, total - first);
-            int64_t from[kLines], to[kLines];
-            for (int64_t b = 0; b < lines; ++b) {
+            const int64_t first = g * group, count = std::min(group, total - first), lines = two ? (count + 1) / 2 : count;
+            const T* from[2 * kLines];
+            T* to[2 * kLines];
+            for (int64_t b = 0; b < count; ++b) {
                 const int64_t o = (first + b) / inner, i = (first + b) % inner;
-                from[b] = (o * n_in * inner + i) * pair_in;
-                to[b] = (o * n_out * inner + i) * pair_out;
+                from[b] = in + (o * n_in * inner + i) * pair_in;
+                to[b] = out + (o * n_out * inner + i) * pair_out;
             }
             T *xr = store.data(), *xi = xr + n * lines, *yr = xi + n * lines, *yi = yr + n * lines;
             std::fill(xr, yr, T(0));
+            const int64_t is = inner * pair_in, os = inner * pair_out;
             for (int64_t k = 0; k < used; ++k) {
-                for (int64_t b = 0; b < lines; ++b) {
-                    const T* p = in + from[b] + k * inner * pair_in;
-                    xr[k * lines + b] = p[0];
-                    if (pair_in == 2) xi[k * lines + b] = p[1];
-                }
-            }
-            if (in_form == Form::Half) {
-                for (int64_t k = n / 2 + 1; k < n; ++k) {
+                T *r = xr + k * lines, *i = xi + k * lines;
+                if (in_form == Form::Complex) {
+                    for (int64_t b = 0; b < lines; ++b) { r[b] = from[b][k * is]; i[b] = from[b][k * is + 1]; }
+                } else if (in_form == Form::Real) {
+                    for (int64_t b = 0; b < count; ++b) (b % 2 ? i : r)[b / 2] = from[b][k * is];
+                } else {   // half spectrum of a real line; its mirror is the conjugate
+                    const int64_t mirror = (n - k) % n;
+                    T *mr = xr + mirror * lines, *mi = xi + mirror * lines;
                     for (int64_t b = 0; b < lines; ++b) {
-                        xr[k * lines + b] = xr[(n - k) * lines + b];
-                        xi[k * lines + b] = -xi[(n - k) * lines + b];
+                        const bool own = mirror == k;   // the entries that are their own mirror are real
+                        const T *a = from[2 * b], *c = 2 * b + 1 < count ? from[2 * b + 1] : nullptr;
+                        const T ar = a[k * is], ai = own ? T(0) : a[k * is + 1];
+                        const T cr = c ? c[k * is] : T(0), ci = c && !own ? c[k * is + 1] : T(0);
+                        r[b] = ar - ci; i[b] = ai + cr;
+                        mr[b] = ar + ci; mi[b] = cr - ai;
                     }
                 }
             }
             if (inverse) forward(*plan, lines, xi, xr, yi, yr);   // swapped parts: conjugate transform
             else forward(*plan, lines, xr, xi, yr, yi);
             for (int64_t k = 0; k < n_out; ++k) {
-                for (int64_t b = 0; b < lines; ++b) {
-                    T* p = out + to[b] + k * inner * pair_out;
-                    p[0] = xr[k * lines + b] * scale;
-                    if (complex_out) p[1] = xi[k * lines + b] * scale;
+                const T *r = xr + k * lines, *i = xi + k * lines;
+                if (!complex_out) {
+                    for (int64_t b = 0; b < count; ++b) to[b][k * os] = (b % 2 ? i : r)[b / 2] * scale;
+                } else if (!two) {
+                    for (int64_t b = 0; b < lines; ++b) { to[b][k * os] = r[b] * scale; to[b][k * os + 1] = i[b] * scale; }
+                } else {
+                    const int64_t mirror = (n - k) % n;
+                    const T *mr = xr + mirror * lines, *mi = xi + mirror * lines, half = scale / 2;
+                    for (int64_t b = 0; b < lines; ++b) {
+                        to[2 * b][k * os] = (r[b] + mr[b]) * half;
+                        to[2 * b][k * os + 1] = (i[b] - mi[b]) * half;
+                        if (2 * b + 1 >= count) continue;
+                        to[2 * b + 1][k * os] = (i[b] + mi[b]) * half;
+                        to[2 * b + 1][k * os + 1] = (mr[b] - r[b]) * half;
+                    }
                 }
             }
         }

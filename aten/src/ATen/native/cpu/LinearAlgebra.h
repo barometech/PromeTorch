@@ -8,6 +8,7 @@
 #include "aten/src/ATen/native/cpu/ShapeOps.h"
 #include "aten/src/ATen/native/cpu/PromeBLAS.h"
 #include "aten/src/ATen/native/cpu/LuLoops.h"
+#include "aten/src/ATen/native/cpu/SvdLoops.h"
 #include "aten/src/ATen/native/cpu/hot_loops.h"
 #ifdef PT_USE_NMQUAD
 #include "aten/src/ATen/nmquad/NMQuadOps.h"
@@ -1272,190 +1273,21 @@ inline SVDResult svd(const Tensor& self, bool full_matrices = true) {
     PT_HOST_FALLBACK(svd, self, full_matrices);
     PT_CHECK_MSG(self.dim() == 2, "svd requires 2D tensor");
 
-    int64_t m = self.size(0);
-    int64_t n = self.size(1);
-    int64_t k = std::min(m, n);
-
-    // Work on A^T A for right singular vectors, then recover U
-    // For small matrices, use Jacobi eigenvalue method on A^T A
-    Tensor A = self.contiguous().clone();
-    Tensor AtA = mm(self.t(), self); // [n, n]
-
-    // Eigen-decompose A^T A to get V and sigma^2
-    // Use Jacobi rotation method for symmetric matrices
-    Tensor V = eye(n, n, TensorOptions().dtype(self.dtype()));
-    Tensor D = AtA.contiguous().clone();
+    const bool wide = self.size(0) < self.size(1);   // decompose the transpose: A^T = V S U^T
+    const Tensor A = (wide ? self : self.t()).contiguous();   // rows of A are the columns to orthogonalize
+    const int64_t n = A.size(0), m = A.size(1);
+    const auto options = TensorOptions().dtype(self.dtype());
+    Tensor S = empty({n}, options), left = empty({full_matrices ? m : n, m}, options), right = empty({n, n}, options);
 
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "svd", [&] {
-        scalar_t* D_data = D.mutable_data_ptr<scalar_t>();
-        scalar_t* V_data = V.mutable_data_ptr<scalar_t>();
-
-        const int max_iter = 100;
-        for (int iter = 0; iter < max_iter; ++iter) {
-            scalar_t off_diag = 0;
-            for (int64_t i = 0; i < n; ++i) {
-                for (int64_t j = i + 1; j < n; ++j) {
-                    off_diag += D_data[i * n + j] * D_data[i * n + j];
-                }
-            }
-            if (off_diag < 1e-20) break;
-
-            for (int64_t p = 0; p < n; ++p) {
-                for (int64_t q = p + 1; q < n; ++q) {
-                    scalar_t apq = D_data[p * n + q];
-                    if (std::abs(apq) < 1e-15) continue;
-
-                    scalar_t app = D_data[p * n + p];
-                    scalar_t aqq = D_data[q * n + q];
-                    scalar_t tau = (aqq - app) / (2 * apq);
-                    scalar_t t;
-                    if (tau >= 0) {
-                        t = 1.0 / (tau + std::sqrt(1 + tau * tau));
-                    } else {
-                        t = -1.0 / (-tau + std::sqrt(1 + tau * tau));
-                    }
-                    scalar_t c = 1.0 / std::sqrt(1 + t * t);
-                    scalar_t s = t * c;
-
-                    // Rotate D
-                    D_data[p * n + p] = c * c * app - 2 * s * c * apq + s * s * aqq;
-                    D_data[q * n + q] = s * s * app + 2 * s * c * apq + c * c * aqq;
-                    D_data[p * n + q] = 0;
-                    D_data[q * n + p] = 0;
-
-                    for (int64_t i = 0; i < n; ++i) {
-                        if (i == p || i == q) continue;
-                        scalar_t dip = D_data[i * n + p];
-                        scalar_t diq = D_data[i * n + q];
-                        D_data[i * n + p] = c * dip - s * diq;
-                        D_data[p * n + i] = D_data[i * n + p];
-                        D_data[i * n + q] = s * dip + c * diq;
-                        D_data[q * n + i] = D_data[i * n + q];
-                    }
-
-                    // Rotate V
-                    for (int64_t i = 0; i < n; ++i) {
-                        scalar_t vip = V_data[i * n + p];
-                        scalar_t viq = V_data[i * n + q];
-                        V_data[i * n + p] = c * vip - s * viq;
-                        V_data[i * n + q] = s * vip + c * viq;
-                    }
-                }
-            }
-        }
+        const scalar_t* a = A.data_ptr<scalar_t>();
+        std::vector<double> w(a, a + n * m), v, sigma;
+        detail::jacobi_svd(w, v, sigma, n, m, full_matrices);
+        std::transform(sigma.begin(), sigma.end(), S.mutable_data_ptr<scalar_t>(), [](double x) { return static_cast<scalar_t>(x); });
+        std::transform(w.begin(), w.end(), left.mutable_data_ptr<scalar_t>(), [](double x) { return static_cast<scalar_t>(x); });
+        std::transform(v.begin(), v.end(), right.mutable_data_ptr<scalar_t>(), [](double x) { return static_cast<scalar_t>(x); });
     });
-
-    // Extract singular values (sqrt of eigenvalues of AtA)
-    Tensor S = zeros({k}, TensorOptions().dtype(self.dtype()));
-
-    PT_DISPATCH_FLOATING_TYPES(self.dtype(), "svd_s", [&] {
-        const scalar_t* D_data = D.data_ptr<scalar_t>();
-        scalar_t* S_data = S.mutable_data_ptr<scalar_t>();
-
-        // Collect eigenvalues and sort descending
-        std::vector<std::pair<scalar_t, int64_t>> eig_pairs(n);
-        for (int64_t i = 0; i < n; ++i) {
-            scalar_t val = D_data[i * n + i];
-            eig_pairs[i] = {val >= 0 ? std::sqrt(val) : 0, i};
-        }
-        std::sort(eig_pairs.begin(), eig_pairs.end(),
-            [](const auto& a, const auto& b) { return a.first > b.first; });
-
-        for (int64_t i = 0; i < k; ++i) {
-            S_data[i] = eig_pairs[i].first;
-        }
-
-        // Reorder V columns according to sorted order
-        Tensor V_sorted = at::empty({n, n}, TensorOptions().dtype(self.dtype()));
-        scalar_t* Vs = V_sorted.mutable_data_ptr<scalar_t>();
-        const scalar_t* Vd = V.data_ptr<scalar_t>();
-        for (int64_t j = 0; j < n; ++j) {
-            int64_t src_col = eig_pairs[j].second;
-            for (int64_t i = 0; i < n; ++i) {
-                Vs[i * n + j] = Vd[i * n + src_col];
-            }
-        }
-        V = V_sorted;
-    });
-
-    // U = A @ V @ diag(1/S) for first k columns
-    Tensor Vk = V.narrow(1, 0, k); // [n, k]
-    Tensor U_raw = mm(self, Vk);   // [m, k]
-
-    // Normalize columns of U by singular values
-    Tensor U = U_raw.clone();
-    PT_DISPATCH_FLOATING_TYPES(self.dtype(), "svd_u", [&] {
-        scalar_t* U_data = U.mutable_data_ptr<scalar_t>();
-        const scalar_t* S_data = S.data_ptr<scalar_t>();
-        for (int64_t j = 0; j < k; ++j) {
-            scalar_t sv = S_data[j];
-            if (sv > 1e-15) {
-                for (int64_t i = 0; i < m; ++i) {
-                    U_data[i * k + j] /= sv;
-                }
-            }
-        }
-    });
-
-    // Vh = V^T (first k rows)
-    Tensor Vh = V.t().narrow(0, 0, k).contiguous(); // [k, n]
-
-    if (full_matrices) {
-        // Extend U [m,k] -> [m,m] and Vh [k,n] -> [n,n] via Gram-Schmidt on
-        // standard basis vectors, orthogonalizing against existing columns/rows.
-        PT_DISPATCH_FLOATING_TYPES(self.dtype(), "svd_full", [&] {
-            auto extend_columns = [](Tensor& Q, int64_t rows, int64_t cur_cols, int64_t target_cols) {
-                if (cur_cols >= target_cols) return;
-                Tensor Q_full = empty({rows, target_cols},
-                                      TensorOptions().dtype(Q.dtype()).device(Q.device()));
-                scalar_t* qf = Q_full.mutable_data_ptr<scalar_t>();
-                const scalar_t* q = Q.data_ptr<scalar_t>();
-                // Copy existing columns.
-                for (int64_t i = 0; i < rows; ++i)
-                    for (int64_t j = 0; j < cur_cols; ++j)
-                        qf[i * target_cols + j] = q[i * cur_cols + j];
-                // Fill additional columns via Gram-Schmidt on successive e_basis vectors.
-                int64_t basis_idx = 0;
-                for (int64_t new_col = cur_cols; new_col < target_cols; ++new_col) {
-                    bool placed = false;
-                    while (!placed && basis_idx < rows) {
-                        // v = e_{basis_idx}
-                        std::vector<scalar_t> v(rows, scalar_t(0));
-                        v[basis_idx] = scalar_t(1);
-                        // Orthogonalize against all previous columns.
-                        for (int64_t c = 0; c < new_col; ++c) {
-                            scalar_t dot = scalar_t(0);
-                            for (int64_t i = 0; i < rows; ++i)
-                                dot += qf[i * target_cols + c] * v[i];
-                            for (int64_t i = 0; i < rows; ++i)
-                                v[i] -= dot * qf[i * target_cols + c];
-                        }
-                        // Norm check.
-                        scalar_t norm2 = scalar_t(0);
-                        for (int64_t i = 0; i < rows; ++i) norm2 += v[i] * v[i];
-                        basis_idx++;
-                        if (norm2 > scalar_t(1e-20)) {
-                            scalar_t inv = scalar_t(1) / std::sqrt(norm2);
-                            for (int64_t i = 0; i < rows; ++i)
-                                qf[i * target_cols + new_col] = v[i] * inv;
-                            placed = true;
-                        }
-                    }
-                    PT_CHECK_MSG(placed, "svd: failed to extend to full_matrices (degenerate)");
-                }
-                Q = Q_full;
-            };
-            // U: extend from [m,k] to [m,m]
-            extend_columns(U, m, k, m);
-            // Vh rows correspond to rows of V^T. V is [n,n] thin -> Vh [k,n]. Extend to [n,n].
-            // Work on V^T shape: treat Vh as [target_rows=n, cols=n] by transposing logic.
-            // Easier: extend V (currently [n,k]) to [n,n], then Vh_full = V_full^T.
-            Tensor V_full = V.narrow(1, 0, k).contiguous();
-            extend_columns(V_full, n, k, n);
-            Vh = V_full.t().contiguous();
-        });
-    }
-
+    const Tensor U = (wide ? right : left).t().contiguous(), Vh = wide ? left : right;
     return {U, S, Vh};
 }
 
