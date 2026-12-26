@@ -537,6 +537,7 @@ correctness (top logit = input token).
 | Производитель | Процессор | Архитектура | Backend | Статус |
 |---|---|---|---|---|
 | **МЦСТ** | Эльбрус 8C2 | E2K VLIW | TUDA (CPU + EML_MT) | Нативная сборка, 38/38 тестов, MNIST MLP training |
+| **МЦСТ** | Эльбрус-4С (E2S) | E2K VLIW v3 | TUDA (CPU + EML) | Нативная сборка, полный `ctest` 964/964, `pip install .`, тесты Python |
 | **partner** | NM Card Mini K1879VM8YA | NeuroMatrix DSP | NMCard | Q16.16 эмулятор (34 tests, MNIST 93.64%) + 1-core inference на реальной карте |
 | **partner** | NM Quad (4×NM6408) | 64 NMC4 + 20 ARM | NMQuad | 100× SIMD vs own scalar, max 16 cores stable, tiny-GPT microbenchmark only |
 | **Байкал Электроникс** | Байкал-М BE-M1000 | ARM Cortex-A57 | TUDA (NEON) | Только кросс-компиляция, не протестировано на железе |
@@ -1193,7 +1194,8 @@ model.add(pt.Linear(256, 10))
 optimizer = pt.Adam(model.parameters(), lr=0.001)
 ```
 
-Сборка: `cmake .. -DPT_BUILD_PYTHON=ON`, затем `pip install -e .`
+Установка из исходников одной командой: `pip install .` (Linux, Windows, Эльбрус). На Windows
+Developer Command Prompt не нужен, компилятор MSVC находится сам.
 
 ---
 
@@ -1233,17 +1235,18 @@ cmake --build . -j$(nproc)
 ctest --output-on-failure
 ```
 
-| Набор тестов | Количество | Статус |
-|---|---|---|
-| All Ops (тензорные операции) | 147 | PASS |
-| Autograd (gradient check) | 63 | PASS |
-| NN Modules | 49 | PASS |
-| Optimizers | 50+ | PASS |
-| TUDA (VecF, Math, BLAS) | 38 | PASS |
-| NMCard Backend | 33 | PASS |
-| LinQ H1M Backend | 34 | PASS |
-| Edge Cases | 20+ | PASS |
-| **Итого** | **720+** | **PASS** |
+Полный `ctest`, 26.12.2026:
+
+| Где | Пройдено |
+|---|---|
+| Linux x86-64, GCC 13 | 967 из 967 |
+| Windows 10, MSVC 2019 | 951 из 951 |
+| **Эльбрус-4С (E2S), живой сервер, LCC 1.26** | 964 из 964 |
+| Linux + эмулятор NM Card Mini | 960 из 960 |
+| Linux + эмулятор LinQ H1M | 960 из 960 |
+
+Число отличается, потому что часть тестов добавлена позже, а два теста есть только на POSIX.
+Тесты Python (`python/tests`): Linux 183, Эльбрус-4С 180 (ещё 3 требуют PyTorch).
 
 **Верификация на российских ОС:**
 - Docker Astra Linux: 34/34 PASS
