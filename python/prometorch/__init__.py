@@ -46,7 +46,32 @@ _C_SYMBOLS = (
 # части пакета остаются доступны.
 _C_AVAILABLE = False
 _C_ERROR = None
+
+
+def _check_cpu():
+    """The x86-64 extension uses AVX2 and FMA: say so instead of dying with an illegal instruction."""
+    import platform
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return
+    try:
+        if platform.system() == "Linux":
+            with open("/proc/cpuinfo") as f:
+                flags = next((line.split() for line in f if line.startswith("flags")), None)
+            enough = flags is None or ("avx2" in flags and "fma" in flags)
+        elif platform.system() == "Windows":
+            import ctypes
+            old_windows = int(platform.version().split(".")[0]) < 10   # does not know about feature 40
+            enough = old_windows or bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+        else:
+            return
+    except OSError:
+        return
+    if not enough:
+        raise ImportError("this processor has no AVX2/FMA, which this build of prometorch requires")
+
+
 try:
+    _check_cpu()
     from . import _C as _C_module  # noqa: F401
     # Pull all symbols into prometorch namespace
     for _sym in _C_SYMBOLS:

@@ -624,7 +624,14 @@ set(C10_SOURCES
     c10/core/Device.cpp
     c10/core/TensorImpl.cpp
     c10/util/Exception.cpp
+    c10/util/CpuCheck.cpp
 )
+if(PT_USE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|x86")
+    set_source_files_properties(c10/util/CpuCheck.cpp PROPERTIES COMPILE_DEFINITIONS PT_REQUIRES_AVX2)
+    if(NOT MSVC)
+        set_source_files_properties(c10/util/CpuCheck.cpp PROPERTIES COMPILE_OPTIONS "-mno-avx2;-mno-fma;-mno-avx")
+    endif()
+endif()
 
 # Check if source files exist, if not create dummy ones
 foreach(src ${C10_SOURCES})
