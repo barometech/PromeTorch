@@ -531,6 +531,8 @@ public:
         server_timeout_ms_ = server.server_timeout_ms();
         // Graceful shutdown: long generations poll this flag and stop.
         stopping_ = &server.stopping_flag();
+        // A tool call waits for its MCP server for up to 30 s; shutdown() interrupts it.
+        server.set_on_stopping([mgr = mcp_manager_]() { mgr->shutdown(); });
 
         // Health check
         server.route("GET", "/", [this](const HttpRequest& req) -> HttpResponse {

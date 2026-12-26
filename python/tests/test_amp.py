@@ -112,16 +112,17 @@ def test_autocast_cuda_without_cuda_is_disabled_with_warning():
         assert C_AMP.is_autocast_enabled("cuda") is False
 
 
-def test_autocast_lower_precision_on_cpu_fails_loudly_not_silently():
-    # No Half/BF16 CPU kernels exist: the Linear preamble must raise, never run FP32 silently.
+def test_autocast_bfloat16_on_cpu():
+    # Computed in bfloat16, never silently in float32; 8 bits of mantissa: 0.4% per operation.
     lin = pt.nn.Linear(4, 2)
     x = pt.tensor([[0.1, 0.2, 0.3, 0.4]])
     y = lin(x)
     assert str(y.dtype).endswith("float32")
     with pt.amp.autocast("cpu", dtype=DT.bfloat16):
-        with pytest.raises(RuntimeError):
-            lin(x)
-    y2 = lin(x)                                  # state restored after the failing block
+        low = lin(x)
+    assert low.dtype == DT.bfloat16
+    np.testing.assert_allclose(vals(low.to(DT.float32)), vals(y), rtol=0.02, atol=0.01)
+    y2 = lin(x)                                  # state restored after the block
     assert vals(y2) == vals(y)
 
 

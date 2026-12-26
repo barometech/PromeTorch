@@ -118,7 +118,8 @@ def test_tools_are_registered_and_callable(start):
 
 
 def test_sigterm_interrupts_slow_handshake(start):
-    s = start({"slow": ["--init-delay", "60"], "never": []})
+    # started in alphabetical order: "unreached" waits for the handshake of "slow"
+    s = start({"slow": ["--init-delay", "60"], "unreached": []})
     s.wait(s.pids)
     assert s.get("/api/mcp/servers", timeout=2) is not None   # not blocked by the handshake
     assert s.terminate() < 5

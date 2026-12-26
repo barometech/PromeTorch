@@ -54,6 +54,22 @@ def test_pt_save_torch_load():
         np.testing.assert_allclose(got[k].detach().cpu().numpy(), _arr(sd[k]))
 
 
+def test_every_dtype_both_ways():
+    """Names longer than 255 bytes, every dtype, empty and scalar tensors; weights_only stays on."""
+    torch = pytest.importorskip("torch")
+    ref = {"k" * 300: torch.randn(2, 3), "scalar": torch.tensor(2.5), "empty": torch.zeros(0, 4)}
+    for name in ("float64", "float16", "bfloat16", "int64", "int32", "int16", "int8", "uint8", "bool"):
+        ref["слой." + name] = torch.arange(6).reshape(2, 3).to(getattr(torch, name))
+    with tempfile.TemporaryDirectory() as d:
+        a, b = os.path.join(d, "a.pt"), os.path.join(d, "b.pt")
+        torch.save(ref, a)
+        pt.save_pytorch(pt.load_pytorch(a), b)
+        got = torch.load(b, weights_only=True)
+    assert set(got) == set(ref)
+    for k in ref:
+        assert got[k].dtype == ref[k].dtype and torch.equal(got[k], ref[k]), k
+
+
 def test_torch_save_pt_load():
     """Upstream torch.save writes → PromeTorch load_pytorch reads."""
     try:

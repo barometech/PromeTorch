@@ -344,13 +344,10 @@ struct PickleWriter {
     void stop() { put_byte(STOP); }
 
     void write_unicode(const std::string& s) {
-        if (s.size() < 256) {
-            put_byte(SHORT_BINUNICODE);
-            put_byte(static_cast<uint8_t>(s.size()));
-        } else {
-            put_byte(BINUNICODE);
-            put32(static_cast<uint32_t>(s.size()));
-        }
+        // Not SHORT_BINUNICODE: it belongs to protocol 4, and torch.load(weights_only=True),
+        // the default since PyTorch 2.6, rejects it.
+        put_byte(BINUNICODE);
+        put32(static_cast<uint32_t>(s.size()));
         put_bytes(s.data(), s.size());
     }
     void write_int(int64_t v) {
@@ -358,6 +355,9 @@ struct PickleWriter {
         else if (v >= 0 && v < 65536) {
             put_byte(BININT2);
             put_byte(v & 0xFF); put_byte((v >> 8) & 0xFF);
+        } else if (v != static_cast<int32_t>(v)) {
+            put_byte(LONG1); put_byte(8);
+            for (int i = 0; i < 8; ++i) put_byte((v >> (i * 8)) & 0xFF);
         } else {
             put_byte(BININT);
             for (int i = 0; i < 4; ++i) put_byte((v >> (i * 8)) & 0xFF);

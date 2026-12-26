@@ -409,6 +409,9 @@ public:
 
     // Set once shutdown was requested; handlers poll it to abort long work.
     const std::atomic<bool>& stopping_flag() const { return stopping_; }
+    // Runs once accepting has ended and before the workers are joined: it must release
+    // handlers that wait for something other than stopping_flag().
+    void set_on_stopping(std::function<void()> fn) { on_stopping_ = std::move(fn); }
 
     // Register a standard (non-streaming) route
     void route(const std::string& method, const std::string& path, Handler handler) {
@@ -533,6 +536,7 @@ public:
         // let in-flight requests observe stopping_flag() and finish, join.
         socket_t s = listen_sock_.exchange(INVALID_SOCK);
         if (s != INVALID_SOCK) CLOSE_SOCKET(s);
+        if (on_stopping_) on_stopping_();
         join_workers_();
         std::cout << "[PromeServe] Stopped" << std::endl;
         return true;
@@ -953,6 +957,7 @@ private:
     std::atomic<socket_t> listen_sock_;
     std::atomic<bool> running_;
     std::atomic<bool> stopping_;
+    std::function<void()> on_stopping_;
     int port_;
     ServerConfig config_;
     std::vector<Route> routes_;
