@@ -1938,13 +1938,13 @@ if(PT_BUILD_PYTHON)
     # libpython, which distributions ship separately or not at all.
     find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 
-    # Add pybind11. Закреплено на коммите: 8a099e44… = тег v2.11.1. Офлайн:
-    # -DFETCHCONTENT_SOURCE_DIR_PYBIND11=<исходники pybind11 v2.11.1>.
+    # Add pybind11. Закреплено на коммите: a2e59f0e… = тег v2.13.6 (2.11 не умеет numpy 2 и Python 3.13). Офлайн:
+    # -DFETCHCONTENT_SOURCE_DIR_PYBIND11=<исходники pybind11 v2.13.6>.
     include(FetchContent)
     FetchContent_Declare(
         pybind11
         GIT_REPOSITORY https://github.com/pybind/pybind11.git
-        GIT_TAG 8a099e44b3d5f85b20f05828d919d2332a8de841  # v2.11.1
+        GIT_TAG a2e59f0e7065404b44dfe92a28aca47ba1378dc4  # v2.13.6
     )
     FetchContent_MakeAvailable(pybind11)
 
