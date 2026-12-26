@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.18)
+# Зависимости качаются архивом коммита, а не git clone: 0,9 МБ вместо 22 МБ истории (pybind11),
+# и оборванная загрузка завершается по тайм-ауту, а не висит бесконечно.
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 
 project(PromeTorch
     VERSION 0.1.0
@@ -1384,8 +1389,8 @@ if(PT_BUILD_TESTS)
     include(FetchContent)
     FetchContent_Declare(
         googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG f8d7d77c06936315286eb55f8de22cd23c188571  # v1.14.0
+        URL https://github.com/google/googletest/archive/f8d7d77c06936315286eb55f8de22cd23c188571.tar.gz  # v1.14.0
+        INACTIVITY_TIMEOUT 30
     )
 
     # For Windows: Prevent overriding the parent project's compiler/linker settings
@@ -1943,8 +1948,8 @@ if(PT_BUILD_PYTHON)
     include(FetchContent)
     FetchContent_Declare(
         pybind11
-        GIT_REPOSITORY https://github.com/pybind/pybind11.git
-        GIT_TAG a2e59f0e7065404b44dfe92a28aca47ba1378dc4  # v2.13.6
+        URL https://github.com/pybind/pybind11/archive/a2e59f0e7065404b44dfe92a28aca47ba1378dc4.tar.gz  # v2.13.6
+        INACTIVITY_TIMEOUT 30
     )
     FetchContent_MakeAvailable(pybind11)
 
