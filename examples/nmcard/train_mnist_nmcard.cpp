@@ -304,13 +304,13 @@ int main(int argc, char* argv[]) {
             optimizer.step();
 
             // Stats
-            Tensor loss_cpu = to_cpu(loss);
+            Tensor loss_cpu = ::to_cpu(loss);
             float batch_loss = loss_cpu.data_ptr<float>()[0];
             epoch_loss += batch_loss * B;
 
             // Accuracy
-            Tensor logits_cpu = to_cpu(logits);
-            Tensor targets_cpu = to_cpu(targets);
+            Tensor logits_cpu = ::to_cpu(logits);
+            Tensor targets_cpu = ::to_cpu(targets);
             const float* log_ptr = logits_cpu.data_ptr<float>();
             const float* tgt_cpu_ptr = targets_cpu.data_ptr<float>();
 
@@ -366,7 +366,7 @@ int main(int argc, char* argv[]) {
 
             inputs = to_device(inputs);
             Tensor logits = model->forward(inputs);
-            Tensor logits_cpu = to_cpu(logits);
+            Tensor logits_cpu = ::to_cpu(logits);
             const float* log_ptr = logits_cpu.data_ptr<float>();
 
             for (int64_t i = 0; i < B; ++i) {
