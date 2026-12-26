@@ -62,7 +62,7 @@ static const v2di SOA4_SHIFT128 = {0x0000008000000080LL, 0x0000008000000080LL};
 // v4 path. 8-byte registers, 4 i16 lanes per pmaddubsh.
 // Layout group = 4 rows × 32 elements per kg-block. Per kg iteration
 // обрабатываем 2 pmaddubsh: rows 0,1 (first 8B) + rows 2,3 (second 8B).
-typedef long long v1di __attribute__((vector_size(8)));
+typedef long long v1di;  // __di: 64-bit packed builtins take a scalar
 static const v1di SOA2_ONES16 = 0x0001000100010001LL;  // 4×i16
 static const v1di SOA2_SHIFT128 = 0x0000008000000080LL; // 2×i32
 #endif

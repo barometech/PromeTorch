@@ -2103,3 +2103,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "e2k|elbrus")
     endif()
 endif()
 message(STATUS "")
+
+# One target for several: Makefile generators build `cmake --build --target a --target b` strictly one
+# after another, so scripts/build-*.sh ask for this one to keep every core busy.
+set(PT_BUNDLE "" CACHE STRING "Targets collected into pt_bundle")
+if(PT_BUNDLE)
+    add_custom_target(pt_bundle)
+    add_dependencies(pt_bundle ${PT_BUNDLE})
+endif()

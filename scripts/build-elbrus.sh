@@ -348,21 +348,15 @@ fi
 # ============================================================================
 # 3. Сборка ВСЕХ нужных targets ОДНИМ cmake --build вызовом.
 # ============================================================================
-# Раньше было `for tgt in $TARGETS; do cmake --build . --target $tgt -j $JOBS`,
-# что собирало targets последовательно. Между target'ами параллелизм терялся.
-# gguf_model.h (6000 строк) компилировался в 1 thread, остальные ядра пустовали.
-# Сейчас передаём все targets одним вызовом — cmake/gmake запускает -j $JOBS
-# по ВСЕМ .cpp одновременно, в т.ч. между разными target'ами.
+# Makefile из CMake исполняет перечисленные цели строго по очереди (.NOTPARALLEL):
+# `--target a --target b` на 16 ядрах E2S собирал googletest одним ядром. Поэтому
+# цели собраны в одну — pt_bundle (конец CMakeLists.txt).
 JOBS="${PT_JOBS:-$(nproc)}"
 echo "[build] Targets: $TARGETS · jobs=$JOBS"
+cmake . -DPT_BUNDLE="$(echo $TARGETS | tr ' ' ';')" > "$BUILD_DIR/pt_bundle.log" 2>&1 || {
+    cat "$BUILD_DIR/pt_bundle.log"; exit 1; }
 
-# Собираем массив `--target X --target Y ...` для одного cmake call.
-TARGET_ARGS=()
-for tgt in $TARGETS; do
-    TARGET_ARGS+=(--target "$tgt")
-done
-
-if ! cmake --build . "${TARGET_ARGS[@]}" --parallel "$JOBS"; then
+if ! cmake --build . --target pt_bundle --parallel "$JOBS"; then
     echo
     echo "ERROR: сборка упала. Проверь логи в $BUILD_DIR/CMakeFiles/*.dir/"
     echo "       Полный вывод CMake configure: $BUILD_DIR/pt_cmake.log"

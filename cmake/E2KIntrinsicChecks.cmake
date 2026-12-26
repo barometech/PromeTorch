@@ -44,7 +44,6 @@ function(_pt_check_e2k_intrinsic varname src_body)
     set(CMAKE_REQUIRED_FLAGS "${CMAKE_CXX_FLAGS}")
     check_cxx_source_compiles("
         typedef long long v2di __attribute__((vector_size(16)));
-        typedef long long v1di __attribute__((vector_size(8)));
         int main() {
             ${src_body}
             return 0;
@@ -118,28 +117,28 @@ function(pt_detect_e2k_intrinsics)
 
     # --- 2-lane (v4+) ---
     _pt_check_e2k_intrinsic(PT_HAVE_PMADDUBSH "
-        v1di a=1LL, b=1LL;
-        v1di r = __builtin_e2k_pmaddubsh(a, b);
+        long long a=1, b=1;
+        long long r = __builtin_e2k_pmaddubsh(a, b);
         (void)r;
     ")
     _pt_check_e2k_intrinsic(PT_HAVE_PMADDH "
-        v1di a=1LL, b=1LL;
-        v1di r = __builtin_e2k_pmaddh(a, b);
+        long long a=1, b=1;
+        long long r = __builtin_e2k_pmaddh(a, b);
         (void)r;
     ")
     _pt_check_e2k_intrinsic(PT_HAVE_PADDW "
-        v1di a=1LL, b=1LL;
-        v1di r = __builtin_e2k_paddw(a, b);
+        long long a=1, b=1;
+        long long r = __builtin_e2k_paddw(a, b);
         (void)r;
     ")
     _pt_check_e2k_intrinsic(PT_HAVE_PFMULS "
-        v1di a=1LL, b=1LL;
-        v1di r = __builtin_e2k_pfmuls(a, b);
+        long long a=1, b=1;
+        long long r = __builtin_e2k_pfmuls(a, b);
         (void)r;
     ")
     _pt_check_e2k_intrinsic(PT_HAVE_PFADDS "
-        v1di a=1LL, b=1LL;
-        v1di r = __builtin_e2k_pfadds(a, b);
+        long long a=1, b=1;
+        long long r = __builtin_e2k_pfadds(a, b);
         (void)r;
     ")
 
@@ -162,19 +161,18 @@ function(pt_detect_e2k_intrinsics)
     endif()
 
     # --- Inference об ISA-level по реально available intrinsics ---
-    if(PT_HAVE_QPMADDUBSH AND PT_HAVE_QPFMAS)
-        set(PT_E2K_ISA_LEVEL "v5+" CACHE INTERNAL "Detected E2K ISA capability")
-        message(STATUS "  inferred ISA level: v5+ (full VNNI + FMA)")
+    # v3 и v4 по 64-битным командам не различаются: LCC 1.26 принимает их для обеих.
+    if(PT_HAVE_QPFMAS)
+        set(_level "v6+")
+    elseif(PT_HAVE_QPMADDUBSH)
+        set(_level "v5")
     elseif(PT_HAVE_PMADDUBSH AND PT_HAVE_PFMULS)
-        set(PT_E2K_ISA_LEVEL "v4" CACHE INTERNAL "Detected E2K ISA capability")
-        message(STATUS "  inferred ISA level: v4 (half-width VNNI + 2-lane FP)")
-    elseif(PT_HAVE_PFMULS)
-        set(PT_E2K_ISA_LEVEL "v3" CACHE INTERNAL "Detected E2K ISA capability")
-        message(STATUS "  inferred ISA level: v3 (FP-only SIMD)")
+        set(_level "v3/v4")
     else()
-        set(PT_E2K_ISA_LEVEL "unknown" CACHE INTERNAL "Detected E2K ISA capability")
-        message(STATUS "  inferred ISA level: unknown (no E2K intrinsics worked)")
+        set(_level "unknown")
     endif()
+    set(PT_E2K_ISA_LEVEL "${_level}" CACHE INTERNAL "Detected E2K ISA capability")
+    message(STATUS "  inferred ISA level: ${_level}")
 endfunction()
 
 # =============================================================================

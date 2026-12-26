@@ -6376,7 +6376,7 @@ public:
 #elif defined(__e2k__) && defined(__iset__) && __iset__ >= 4
                         // 2-way fp32 SIMD через pfmuls + pfadds (v4 pair, 64-bit).
                         // На E8C/v4 это ~2× быстрее scalar. head_dim=128 → 64 шагов.
-                        typedef long long v1di __attribute__((vector_size(8)));
+                        typedef long long v1di;  // __di: 64-bit packed builtins take a scalar
                         v1di acc = 0;
                         int64_t d = 0;
                         for (; d + 2 <= head_dim; d += 2) {
@@ -6435,7 +6435,7 @@ public:
                         for (; d < head_dim; ++d) out_head[d] += w * v_head[d];
 #elif defined(__e2k__) && defined(__iset__) && __iset__ >= 4
                         // v4 (E8C) p* fp intrinsics — 2-way SIMD.
-                        typedef long long v1di __attribute__((vector_size(8)));
+                        typedef long long v1di;  // __di: 64-bit packed builtins take a scalar
                         float warr[2] = {w, w};
                         v1di wv;
                         std::memcpy(&wv, warr, 8);
