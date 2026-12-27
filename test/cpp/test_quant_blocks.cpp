@@ -126,3 +126,67 @@ TEST(QuantBlocks, Q6K) { check_type<qb::QT_Q6_K>(gg::GGML_TYPE_Q6_K, 200); }
 TEST(QuantBlocks, Q8_0) { check_type<qb::QT_Q8_0>(gg::GGML_TYPE_Q8_0, 200); }
 TEST(QuantBlocks, Q4_0) { check_type<qb::QT_Q4_0>(gg::GGML_TYPE_Q4_0, 200); }
 TEST(QuantBlocks, F16) { check_type<qb::QT_F16>(gg::GGML_TYPE_F16, 50); }
+
+// Раскладка ядра на mma.m16n8k16 (bd_mma_kernel): нить t4 в плитке берёт
+// физические позиции 4*t4..4*t4+3, которые стоят в mma на логических местах
+// 2*t4, 2*t4+1, 2*t4+8, 2*t4+9; значение каждой позиции, собранное по
+// формулам ядра (те же функции раскладки), равно эталонной деквантизации.
+TEST(QuantBlocks, MmaFragmentLayout) {
+    for (int t4 = 0; t4 < 4; ++t4) {
+        EXPECT_EQ(qb::mma_phys(2 * t4), 4 * t4);
+        EXPECT_EQ(qb::mma_phys(2 * t4 + 1), 4 * t4 + 1);
+        EXPECT_EQ(qb::mma_phys(2 * t4 + 8), 4 * t4 + 2);
+        EXPECT_EQ(qb::mma_phys(2 * t4 + 9), 4 * t4 + 3);
+    }
+    std::mt19937 rng(77);
+    for (int trial = 0; trial < 100; ++trial) {
+        // Q4_K
+        {
+            std::vector<uint8_t> sb = make_sb(qb::QT_Q4_K, rng);
+            std::vector<float> ref(256);
+            gg::dequantize(gg::GGML_TYPE_Q4_K, sb.data(), ref.data(), 256);
+            const float d = qb::h2f(qb::rd16(sb.data())), dmin = qb::h2f(qb::rd16(sb.data() + 2));
+            std::vector<int> hits(256, 0);
+            for (int j = 0; j < 4; ++j)
+                for (int hi = 0; hi < 2; ++hi)
+                    for (int p = 0; p < 2; ++p)
+                        for (int t4 = 0; t4 < 4; ++t4)
+                            for (int i = 0; i < 4; ++i) {
+                                uint8_t sc, m;
+                                qb::scale_min_k4(qb::q4k_sub(j, hi), sb.data() + 4, sc, m);
+                                const uint8_t byte = sb[qb::q4k_qs_off(j, p, t4) + i];
+                                const int nib = hi ? (byte >> 4) : (byte & 0xF);
+                                const float v = (d * sc) * nib - dmin * m;
+                                const int k = qb::q4k_tile_kbase(j, hi, p) + 4 * t4 + i;
+                                ASSERT_LT(k, 256);
+                                hits[k]++;
+                                ASSERT_NEAR(v, ref[k], 1e-6f * (1.0f + std::fabs(ref[k]))) << "Q4_K k " << k;
+                            }
+            for (int k = 0; k < 256; ++k) ASSERT_EQ(hits[k], 1) << "Q4_K k " << k;
+        }
+        // Q6_K
+        {
+            std::vector<uint8_t> sb = make_sb(qb::QT_Q6_K, rng);
+            std::vector<float> ref(256);
+            gg::dequantize(gg::GGML_TYPE_Q6_K, sb.data(), ref.data(), 256);
+            const float d = qb::h2f(qb::rd16(sb.data() + 208));
+            std::vector<int> hits(256, 0);
+            for (int h = 0; h < 2; ++h)
+                for (int l = 0; l < 2; ++l)
+                    for (int qd = 0; qd < 4; ++qd)
+                        for (int t4 = 0; t4 < 4; ++t4)
+                            for (int i = 0; i < 4; ++i) {
+                                const uint8_t ql = sb[qb::q6k_ql_off(h, 16 * l, qd & 1, t4) + i];
+                                const uint8_t qh = sb[qb::q6k_qh_off(h, 16 * l, t4) + i];
+                                const int q = ((qd >> 1) ? (ql >> 4) : (ql & 0xF)) | (((qh >> (2 * qd)) & 3) << 4);
+                                const int8_t sc = static_cast<int8_t>(sb[192 + qb::q6k_sc_idx(h, 16 * l, qd)]);
+                                const float v = d * sc * (q - 32);
+                                const int k = qb::q6k_tile_kbase(h, 16 * l, qd) + 4 * t4 + i;
+                                ASSERT_LT(k, 256);
+                                hits[k]++;
+                                ASSERT_NEAR(v, ref[k], 1e-6f * (1.0f + std::fabs(ref[k]))) << "Q6_K k " << k;
+                            }
+            for (int k = 0; k < 256; ++k) ASSERT_EQ(hits[k], 1) << "Q6_K k " << k;
+        }
+    }
+}

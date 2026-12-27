@@ -141,7 +141,7 @@ void check_matmul(int qt, int K, int N, const std::vector<int>& Bs) {
 TEST(BatchDecodeCuda, QuantMatmulAllTypes) {
     if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
     at::cuda::batched_quant_init();
-    const std::vector<int> Bs = {1, 2, 15, 16, 17, 40, 64};
+    const std::vector<int> Bs = {1, 2, 8, 9, 15, 16, 17, 24, 32, 33, 40, 64};  // ядро mma (до 32) и прежнее
     for (int qt : {qb::QT_Q4_K, qb::QT_Q5_K, qb::QT_Q6_K, qb::QT_Q8_0, qb::QT_Q4_0, qb::QT_F16}) {
         check_matmul(qt, 256, 64, Bs);      // одна часть, одна плитка строк
         check_matmul(qt, 2560, 100, Bs);    // N не кратно 64, split-K
@@ -291,4 +291,40 @@ TEST(BatchDecodeCuda, PenaltyArgmaxMatchesCpu) {
     const float l5 = L[2 * V + 5];
     EXPECT_FLOAT_EQ(Lp[2 * V + 5], l5 > 0 ? l5 / 1.3f : l5 * 1.3f);
     cudaFree(dL); cudaFree(dpt); cudaFree(dpc); cudaFree(dpen); cudaFree(dout);
+}
+
+TEST(BatchDecodeCuda, PrefillAttentionMatchesOldKernel) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    struct Case { int S, past, nh, nkv, hd; };
+    // последний случай делится на куски запросов (оценки > 256 МБ)
+    for (Case c : {Case{37, 0, 8, 2, 128}, Case{100, 50, 4, 4, 64}, Case{64, 10, 8, 4, 256},
+                   Case{1, 200, 32, 8, 128}, Case{1000, 3096, 32, 8, 128}}) {
+        const int T = c.S + c.past, q_dim = c.nh * c.hd, kv_dim = c.nkv * c.hd;
+        std::mt19937 rng(c.S * 7 + c.hd);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> Q(static_cast<size_t>(c.S) * q_dim), K(static_cast<size_t>(T) * kv_dim),
+            V(static_cast<size_t>(T) * kv_dim);
+        for (auto* v : {&Q, &K, &V}) for (auto& x : *v) x = nd(rng);
+        float *dQ = dev(Q), *dK = dev(K), *dV = dev(V), *dOn, *dOo;
+        cudaMalloc(&dOn, Q.size() * 4);
+        cudaMalloc(&dOo, Q.size() * 4);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(c.hd));
+        void* ws = nullptr;
+        size_t cap = 0;
+        ASSERT_TRUE(at::cuda::launch_prefill_attention(dQ, dK, dV, dOn, c.S, T, c.nh, c.nkv, c.hd, c.past, scale, 0,
+                                                       &ws, &cap, nullptr));
+        at::cuda::launch_causal_attention(dQ, dK, dV, dOo, c.S, T, c.nh, c.nkv, c.hd, c.past, scale, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> On = host(dOn, Q.size()), Oo = host(dOo, Q.size());
+        double num = 0, den = 0, mx = 0;
+        for (size_t i = 0; i < On.size(); ++i) {
+            const double d = On[i] - Oo[i];
+            num += d * d;
+            den += static_cast<double>(Oo[i]) * Oo[i];
+            mx = std::max(mx, std::fabs(d));
+        }
+        EXPECT_LT(std::sqrt(num / den), 1e-2) << "S " << c.S << " past " << c.past << " hd " << c.hd << " max " << mx;
+        for (float* p : {dQ, dK, dV, dOn, dOo}) cudaFree(p);
+        if (ws) cudaFree(ws);
+    }
 }

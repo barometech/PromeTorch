@@ -144,6 +144,7 @@ EXPORTS
 ?raw_deallocate@CUDACachingAllocator@cuda@c10@@UEAAXPEAX@Z
 ?batch_flash_num_splits@cuda@at@@YAHH@Z
 ?batched_quant_init@cuda@at@@YAXXZ
+?batched_quant_mma_available@cuda@at@@YA_NXZ
 ?batched_quant_max_batch@cuda@at@@YAHXZ
 ?batched_quant_supported@cuda@at@@YA_NI_J@Z
 ?batched_quant_workspace_floats@cuda@at@@YA_JH_J0@Z
@@ -154,3 +155,4 @@ EXPORTS
 ?launch_batch_qknorm_rope_kvwrite@cuda@at@@YAXPEAM0PEBM11PEBQEAM2PEBH3HHHHMM_N4MPEAUCUstream_st@@@Z
 ?launch_batch_x_to_half@cuda@at@@YAXPEBMPEAXHHPEAUCUstream_st@@@Z
 ?launch_batched_quant_matmul@cuda@at@@YA_NIPEBX_J0PEAM21HHH_NPEAUCUstream_st@@@Z
+?launch_prefill_attention@cuda@at@@YA_NPEBM00PEAMHHHHHHMHPEAPEAXPEA_KPEAUCUstream_st@@@Z

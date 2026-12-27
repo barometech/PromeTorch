@@ -886,6 +886,8 @@ ATEN_CUDA_API void launch_dropout_mask(float* out, int64_t n, double p, uint64_t
 ATEN_CUDA_API bool batched_quant_supported(uint32_t qtype, int64_t K);
 ATEN_CUDA_API int batched_quant_max_batch();
 ATEN_CUDA_API void batched_quant_init();
+// true, если карта поддерживает ядро умножения на mma.sync (sm_80+)
+ATEN_CUDA_API bool batched_quant_mma_available();
 // X fp32 [B, K] → fp16 [ceil(B/16)*16, K] (лишние строки — нули).
 ATEN_CUDA_API void launch_batch_x_to_half(const float* x, void* xh, int B, int K,
                                           cudaStream_t stream = nullptr);
@@ -910,6 +912,14 @@ ATEN_CUDA_API void launch_batch_flash_decode(
     const int* d_slots, const int* d_pos, float* O, float* pO, float* pL, float* pM,
     int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale,
     cudaStream_t stream = nullptr);
+// Внимание префилла на тензорных ядрах (cuBLAS): Q [S, nh*hd], K/V [T, nkv*hd]
+// (строки 0..T-1, последние S — промпт), past = T - S; swa > 0 — скользящее окно.
+// ws/ws_cap — рабочая память вызывающего (растёт по мере надобности).
+// false — не запущено (вызывающий считает прежним ядром).
+ATEN_CUDA_API bool launch_prefill_attention(const float* Q, const float* K, const float* V, float* O,
+                                            int S, int T, int n_heads, int n_kv_heads, int head_dim,
+                                            int past, float scale, int swa, void** ws, size_t* ws_cap,
+                                            cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_batch_penalty_argmax(float* logits, int B, int V, const int* d_pen_tok,
                                                const int* d_pen_cnt, const float* d_pen,
                                                int pen_max, int* d_out, cudaStream_t stream = nullptr);

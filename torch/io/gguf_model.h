@@ -3976,6 +3976,7 @@ public:
         invalidate_graph();
         legacy_graph_slot_ = -1;
         batch_self_check_();
+        b1_batched_ = b1_auto_();
         bs.ready = true;
         std::cout << "[Batch] " << S << " slots x " << ctx << " positions, KV cache "
                   << ((S * per_slot) >> 20) << " MB" << std::endl;
@@ -4053,12 +4054,9 @@ public:
             return;
         }
 #ifdef PT_BATCH_DECODE
-        // PT_BATCH_B1=1 — одиночный запрос тоже ядрами батча (для замера).
-        static const bool b1_batched = [] {
-            const char* e = std::getenv("PT_BATCH_B1");
-            return e && e[0] == '1';
-        }();
-        if (B == 1 && !b1_batched) {
+        // Одиночный запрос: ядрами батча, если b1_batched_ (см. b1_auto_), иначе
+        // прежний forward_decode со своим CUDA Graph.
+        if (B == 1 && !b1_batched_) {
             const int s = slot_ids[0];
             std::swap(kv_cache, bs.slots[s]);
             if (legacy_graph_slot_ != s) {
@@ -4366,6 +4364,29 @@ public:
 
 private:
     std::vector<char> bq_state_;   // по типу GGML: 0 — не сверен, 1 — верно, 2 — откат
+    bool b1_batched_ = false;      // одиночный запрос — ядрами батча
+
+    // Одиночный запрос ядрами батча быстрее прежнего GEMV только с ядром на
+    // mma.sync (sm_80+) и при весах слоёв Q4_K/Q6_K, прошедших сверку: A100,
+    // Qwen3-4B Q4_K_M, 512 токенов, 3 круга — 111.6 против 108.5 ток/с.
+    // PT_BATCH_B1=1 — всегда ядрами батча, PT_BATCH_B1=0 — всегда прежним путём.
+    bool b1_auto_() {
+        const char* e = std::getenv("PT_BATCH_B1");
+        if (e && e[0] == '1') return true;
+        if (e && e[0] == '0') return false;
+#ifdef PT_BATCH_DECODE
+        if (!at::cuda::batched_quant_mma_available()) return false;
+        for (const auto& L : layers)
+            for (const QuantizedWeight* q : {&L.q_attn_q, &L.q_attn_k, &L.q_attn_v, &L.q_attn_output,
+                                             &L.q_ffn_gate, &L.q_ffn_up, &L.q_ffn_down}) {
+                if (q->quant_type != 12 && q->quant_type != 14) return false;   // Q4_K, Q6_K
+                if (!bq_type_ok_(*q)) return false;
+            }
+        return true;
+#else
+        return false;
+#endif
+    }
 
     bool bq_check_(const QuantizedWeight& q) {
         if (!scratch_.allocated) scratch_.allocate(config);   // q8-буфер одиночного GEMV
@@ -4420,6 +4441,10 @@ private:
         return ok;
     }
 
+    // Рабочая память внимания префилла (launch_prefill_attention).
+    void* prefill_attn_ws_ = nullptr;
+    size_t prefill_attn_ws_cap_ = 0;
+
     // Префилл: промпт из M строк одним батчевым ядром — веса читаются раз на
     // 64 строки, а не раз на строку. Вызывается из matmul_q; false — не подошло.
     void* prefill_bq_xh_ = nullptr;
@@ -4458,6 +4483,8 @@ private:
     }
 
     void prefill_bq_free_() {
+        if (prefill_attn_ws_) { cudaFree(prefill_attn_ws_); prefill_attn_ws_ = nullptr; }
+        prefill_attn_ws_cap_ = 0;
         if (prefill_bq_xh_) { cudaFree(prefill_bq_xh_); prefill_bq_xh_ = nullptr; }
         if (prefill_bq_ws_) { cudaFree(prefill_bq_ws_); prefill_bq_ws_ = nullptr; }
         prefill_bq_xh_cap_ = prefill_bq_ws_cap_ = 0;
@@ -8751,6 +8778,20 @@ public:
         if (use_cuda_ && q.is_cuda()) {
             PROF_BEGIN(profiler, "attention");
             auto output = at::empty_cuda({seq_len, q_dim}, q.dtype(), q.device().index());
+            bool done = false;
+#ifdef PT_BATCH_DECODE
+            // тензорные ядра (cuBLAS); PT_OLD_PREFILL_ATTN=1 — прежнее ядро
+            static const bool old_attn = []{ const char* e=std::getenv("PT_OLD_PREFILL_ATTN"); return e && e[0]=='1'; }();
+            if (!old_attn)
+                done = at::cuda::launch_prefill_attention(
+                    q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
+                    output.mutable_data_ptr<float>(), static_cast<int>(seq_len),
+                    static_cast<int>(total_seq), static_cast<int>(n_heads),
+                    static_cast<int>(n_kv_heads), static_cast<int>(head_dim),
+                    static_cast<int>(past_len), scale, /*swa=*/0,
+                    &prefill_attn_ws_, &prefill_attn_ws_cap_, nullptr);
+#endif
+            if (!done)
             at::cuda::launch_causal_attention(
                 q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(),
                 output.mutable_data_ptr<float>(),

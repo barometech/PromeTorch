@@ -196,6 +196,28 @@ PT_QB_HD void dq8<QT_F16>(const uint8_t* sb, int lane, float* v, int* idx) {
     }
 }
 
+// ----------------------------------------------------------------------------
+// Раскладка для ядра на mma.m16n8k16 (BatchDecode.cu, bd_mma_kernel).
+// Суперблок 256 = 16 плиток по 16 позиций k. Нить t4 = lane & 3 берёт в плитке
+// ФИЗИЧЕСКИЕ позиции 4*t4 .. 4*t4+3 (4 подряд идущих байта весов — одна
+// загрузка), а в mma они стоят на ЛОГИЧЕСКИХ местах 2*t4, 2*t4+1, 2*t4+8,
+// 2*t4+9 (фрагменты A и B). X переставляется так же, поэтому сумма та же.
+// Функции ниже — общие для ядра и проверки на процессоре.
+// ----------------------------------------------------------------------------
+// физическая позиция в плитке для логической k (0..15)
+PT_QB_HD int mma_phys(int k) { return 4 * ((k & 7) >> 1) + (k & 1) + ((k >> 3) << 1); }
+
+// Q4_K: плитка (j, hi, p): чанк 64 j = 0..3, полубайт hi, половина p.
+PT_QB_HD int q4k_tile_kbase(int j, int hi, int p) { return 64 * j + 32 * hi + 16 * p; }
+PT_QB_HD int q4k_qs_off(int j, int p, int t4) { return 16 + 32 * j + 16 * p + 4 * t4; }  // байт от начала суперблока
+PT_QB_HD int q4k_sub(int j, int hi) { return 2 * j + hi; }                                // номер масштаба
+
+// Q6_K: плитка (h, l0, qd): половина h, l0 = 0|16, четверть qd = 0..3.
+PT_QB_HD int q6k_tile_kbase(int h, int l0, int qd) { return 128 * h + 32 * qd + l0; }
+PT_QB_HD int q6k_ql_off(int h, int l0, int odd, int t4) { return 64 * h + 32 * odd + l0 + 4 * t4; }
+PT_QB_HD int q6k_qh_off(int h, int l0, int t4) { return 128 + 32 * h + l0 + 4 * t4; }
+PT_QB_HD int q6k_sc_idx(int h, int l0, int qd) { return 8 * h + (l0 >> 4) + 2 * qd; }
+
 }  // namespace qb
 }  // namespace cuda
 }  // namespace at
