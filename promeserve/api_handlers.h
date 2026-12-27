@@ -1450,11 +1450,17 @@ private:
                     used_.assign(static_cast<size_t>(model_->batch_slots()), 0);
                 }
 
-                // приём новых задач в свободные ячейки
+                // приём новых задач в свободные ячейки: ячейка с самым длинным
+                // общим началом промпта (кэш префиксов), при равенстве — первая
                 while (!waiting.empty() && waiting.front()->model == model_) {
                     int slot = -1;
-                    for (size_t s = 0; s < used_.size(); ++s)
-                        if (!used_[s]) { slot = static_cast<int>(s); break; }
+                    int64_t best = -1;
+                    const std::vector<int64_t> pt(waiting.front()->prompt.begin(), waiting.front()->prompt.end());
+                    for (size_t s = 0; s < used_.size(); ++s) {
+                        if (used_[s]) continue;
+                        const int64_t l = model_->batch_prefix_len(static_cast<int>(s), pt);
+                        if (l > best) { best = l; slot = static_cast<int>(s); }
+                    }
                     if (slot < 0) break;
                     std::shared_ptr<GenJob> j = std::move(waiting.front());
                     waiting.pop_front();
@@ -1505,7 +1511,7 @@ private:
                 j.st.eval_ms = std::chrono::duration<double, std::milli>(Clock::now() - j.t_eval).count();
             j.st.eval_count = static_cast<int>(j.generated.size());
             if (j.slot >= 0) {
-                if (j.model) j.model->batch_slot_reset(j.slot);
+                // KV ячейки остаётся: следующий запрос с тем же началом его переиспользует
                 if (j.slot < static_cast<int>(used_.size())) used_[j.slot] = 0;
                 j.slot = -1;
             }
@@ -1561,6 +1567,8 @@ private:
                 return;
             }
             j.st.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (const int64_t r = m->batch_last_prefill_reused(); r > 0)
+                std::cout << "[PrefixCache] reused " << r << " of " << j.prompt.size() << " prompt tokens" << std::endl;
             j.t_eval = Clock::now();
             j.eval_started = true;
             if (j.opt.max_tokens == 0) {

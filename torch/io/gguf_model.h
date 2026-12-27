@@ -3733,7 +3733,10 @@ public:
         int S = 0;                 // ячеек
         int64_t ctx = 0;           // позиций в ячейке
         std::vector<KVCache> slots;
+        // Кэш префиксов: токены, чей KV лежит в ячейке (hist[s].size() == slots[s].seq_len).
+        std::vector<std::vector<int64_t>> hist;
         int last_B = 0;
+        int64_t last_prefill_reused = 0;   // токенов из кэша префиксов в последнем batch_prefill
         bool ready = false;
         std::vector<float> host_logits;        // процессор: [S, V]
 #ifdef PT_BATCH_DECODE
@@ -3815,7 +3818,28 @@ public:
     int batch_slots() const { return batch_.ready ? batch_.S : 0; }
     int64_t batch_ctx() const { return batch_.ctx; }
     int64_t batch_slot_len(int slot) const { return batch_.slots[slot].seq_len; }
-    void batch_slot_reset(int slot) { batch_.slots[slot].seq_len = 0; }
+    void batch_slot_reset(int slot) {
+        batch_.slots[slot].seq_len = 0;
+        if (slot < static_cast<int>(batch_.hist.size())) batch_.hist[slot].clear();
+    }
+
+    // Кэш префиксов: сколько первых токенов prompt уже посчитано в ячейке
+    // (их KV переиспользуется). Не больше prompt.size() - 1: последний токен
+    // всегда считается, чтобы получить логиты. PT_NO_PREFIX_CACHE=1 — всегда 0.
+    int64_t batch_prefix_len(int slot, const std::vector<int64_t>& prompt) const {
+        static const bool off = [] {
+            const char* e = std::getenv("PT_NO_PREFIX_CACHE");
+            return e && e[0] == '1';
+        }();
+        const auto& bs = batch_;
+        if (off || !bs.ready || slot < 0 || slot >= bs.S || slot >= static_cast<int>(bs.hist.size())) return 0;
+        const auto& h = bs.hist[slot];
+        int64_t n = std::min<int64_t>(static_cast<int64_t>(h.size()), bs.slots[slot].seq_len);
+        n = std::min<int64_t>(n, static_cast<int64_t>(prompt.size()) - 1);
+        int64_t i = 0;
+        while (i < n && h[i] == prompt[i]) ++i;
+        return i;
+    }
 
     // Выделить want_slots ячеек по ctx позиций (меньше, если не хватает памяти:
     // остаётся не меньше 3 ГБ на префилл). Возвращает число ячеек, 0 — батч выключен.
@@ -3997,15 +4021,21 @@ public:
             throw std::runtime_error("GGUFModel::batch_prefill: bad slot " + std::to_string(slot));
         if (static_cast<int64_t>(tokens.size()) > bs.ctx)
             throw std::runtime_error("GGUFModel::batch_prefill: prompt longer than the slot");
+        if (tokens.empty()) throw std::runtime_error("GGUFModel::batch_prefill: empty prompt");
+        if (bs.hist.size() != static_cast<size_t>(bs.S)) bs.hist.assign(static_cast<size_t>(bs.S), {});
+        // общее начало с тем, что уже лежит в ячейке, не пересчитывается
+        const int64_t reuse = batch_prefix_len(slot, tokens);
+        bs.hist[slot].clear();
         std::swap(kv_cache, bs.slots[slot]);
-        kv_cache.seq_len = 0;
+        kv_cache.seq_len = reuse;
         Tensor logits;
         try {
             if (!use_cuda_ && use_quant_gemv_) {
                 // как run_generation_ на процессоре: быстрый одиночный декод по токену
-                for (int64_t t : tokens) logits = forward_decode_cpu(t);
+                for (size_t i = static_cast<size_t>(reuse); i < tokens.size(); ++i) logits = forward_decode_cpu(tokens[i]);
             } else {
-                logits = forward(tokens, true);
+                std::vector<int64_t> rest(tokens.begin() + reuse, tokens.end());
+                logits = forward(rest, true);
             }
         } catch (...) {
             std::swap(kv_cache, bs.slots[slot]);
@@ -4013,12 +4043,32 @@ public:
             throw;
         }
         std::swap(kv_cache, bs.slots[slot]);
+        bs.hist[slot] = tokens;
+        bs.last_prefill_reused = reuse;
         return get_row(logits, logits.size(0) - 1);
     }
 
     // Один шаг для B запросов: tokens[b] пишется в ячейку slot_ids[b] на её
     // текущую позицию. Логиты остаются на карте (batch_argmax / batch_logits_row).
     void batch_decode(const int* tokens, const int* slot_ids, int B) {
+        auto& bs = batch_;
+        if (bs.hist.size() != static_cast<size_t>(bs.S)) bs.hist.assign(static_cast<size_t>(bs.S), {});
+        try {
+            batch_decode_step_(tokens, slot_ids, B);
+        } catch (...) {
+            // состояние ячеек шага неизвестно — их кэш префиксов не используется
+            for (int b = 0; b < B; ++b) {
+                const int s = slot_ids[b];
+                if (s >= 0 && s < bs.S) bs.hist[s].clear();
+            }
+            throw;
+        }
+        for (int b = 0; b < B; ++b) bs.hist[slot_ids[b]].push_back(tokens[b]);
+    }
+
+    int64_t batch_last_prefill_reused() const { return batch_.last_prefill_reused; }
+
+    void batch_decode_step_(const int* tokens, const int* slot_ids, int B) {
         auto& bs = batch_;
         if (!bs.ready || B < 1 || B > bs.S)
             throw std::runtime_error("GGUFModel::batch_decode: bad batch size " + std::to_string(B));
@@ -4502,6 +4552,7 @@ private:
 
     void batch_free_() {
         auto& bs = batch_;
+        bs.hist.clear();
 #ifdef PT_BATCH_DECODE
         for (auto& g : bs.graphs)
             if (g) cudaGraphExecDestroy(g);
