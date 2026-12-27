@@ -4516,6 +4516,8 @@ private:
     // 64 строки, а не раз на строку. Вызывается из matmul_q; false — не подошло.
     void* prefill_bq_xh_ = nullptr;
     float* prefill_bq_ws_ = nullptr;
+    int* emb_tok_dev_ = nullptr;       // токены префилла на карте (embedding_lookup)
+    int64_t emb_tok_cap_ = 0;
     int64_t prefill_bq_xh_cap_ = 0, prefill_bq_ws_cap_ = 0;
 
     bool prefill_batched_matmul_(const QuantizedWeight& qw, const float* x, float* y, int64_t M) {
@@ -4556,6 +4558,8 @@ private:
         if (prefill_bq_xh_) { cudaFree(prefill_bq_xh_); prefill_bq_xh_ = nullptr; }
         if (prefill_bq_ws_) { cudaFree(prefill_bq_ws_); prefill_bq_ws_ = nullptr; }
         prefill_bq_xh_cap_ = prefill_bq_ws_cap_ = 0;
+        if (emb_tok_dev_) { cudaFree(emb_tok_dev_); emb_tok_dev_ = nullptr; }
+        emb_tok_cap_ = 0;
     }
 
 #endif  // PT_BATCH_DECODE
@@ -8293,6 +8297,34 @@ public:
     Tensor embedding_lookup(const std::vector<int64_t>& tokens) {
         int64_t seq_len = static_cast<int64_t>(tokens.size());
         int64_t H = config.hidden_size;
+#ifdef PT_BATCH_DECODE
+        // строки собираются на карте из emb_gpu_ (а не на процессоре + копия
+        // [seq_len, H] на карту: ~10 мс на 2000 токенах)
+        if (use_cuda_ && emb_gpu_.defined()) {
+            std::vector<int32_t> t32(tokens.size());
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                if (tokens[i] < 0 || tokens[i] >= config.vocab_size)
+                    throw std::runtime_error("Token ID out of range: " + std::to_string(tokens[i]));
+                t32[i] = static_cast<int32_t>(tokens[i]);
+            }
+            if (emb_tok_cap_ < seq_len) {
+                if (emb_tok_dev_) cudaFree(emb_tok_dev_);
+                emb_tok_dev_ = nullptr;
+                emb_tok_cap_ = 0;
+                if (cudaMalloc(&emb_tok_dev_, seq_len * sizeof(int32_t)) != cudaSuccess) {
+                    emb_tok_dev_ = nullptr;
+                    cudaGetLastError();
+                    throw std::runtime_error("embedding_lookup: cudaMalloc failed");
+                }
+                emb_tok_cap_ = seq_len;
+            }
+            cudaMemcpy(emb_tok_dev_, t32.data(), seq_len * sizeof(int32_t), cudaMemcpyHostToDevice);
+            Tensor out = at::empty_cuda({seq_len, H});
+            at::cuda::launch_batch_embedding(emb_gpu_.data_ptr<float>(), out.mutable_data_ptr<float>(), emb_tok_dev_,
+                                             static_cast<int>(seq_len), static_cast<int>(H), nullptr);
+            return out;
+        }
+#endif
 
         // token_embedding is always on CPU (kept there for fast lookup)
         Tensor emb_cpu = token_embedding;
