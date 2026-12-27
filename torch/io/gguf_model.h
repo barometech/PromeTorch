@@ -4016,6 +4016,18 @@ public:
 
     // Промпт в ячейку slot (с нуля). Возвращает логиты последней позиции (CPU, [V]).
     Tensor batch_prefill(int slot, const std::vector<int64_t>& tokens) {
+        Tensor logits;
+        batch_prefill_part(slot, tokens, 0, 0, &logits);
+        return logits;
+    }
+
+    // Префилл кусками (движок перемежает куски с шагами декода других запросов).
+    // from — сколько токенов prompt уже посчитано в ячейке прошлыми кусками этого
+    // префилла (0 — начало: берётся кэш префиксов). Считает не больше limit токенов
+    // (<= 0 — до конца). Возвращает позицию после куска; на последнем куске пишет
+    // логиты последнего токена в *logits.
+    int64_t batch_prefill_part(int slot, const std::vector<int64_t>& tokens, int64_t from, int64_t limit,
+                               Tensor* logits) {
         auto& bs = batch_;
         if (!bs.ready || slot < 0 || slot >= bs.S)
             throw std::runtime_error("GGUFModel::batch_prefill: bad slot " + std::to_string(slot));
@@ -4023,29 +4035,41 @@ public:
             throw std::runtime_error("GGUFModel::batch_prefill: prompt longer than the slot");
         if (tokens.empty()) throw std::runtime_error("GGUFModel::batch_prefill: empty prompt");
         if (bs.hist.size() != static_cast<size_t>(bs.S)) bs.hist.assign(static_cast<size_t>(bs.S), {});
-        // общее начало с тем, что уже лежит в ячейке, не пересчитывается
-        const int64_t reuse = batch_prefix_len(slot, tokens);
-        bs.hist[slot].clear();
+        const int64_t n = static_cast<int64_t>(tokens.size());
+        int64_t start;
+        if (from == 0) {
+            // общее начало с тем, что уже лежит в ячейке, не пересчитывается
+            start = batch_prefix_len(slot, tokens);
+            bs.hist[slot].resize(static_cast<size_t>(start));   // первые start — те же токены
+            bs.last_prefill_reused = start;
+        } else {
+            if (from < 0 || from >= n || bs.slots[slot].seq_len != from ||
+                static_cast<int64_t>(bs.hist[slot].size()) != from)
+                throw std::runtime_error("GGUFModel::batch_prefill_part: slot state does not match from");
+            start = from;
+        }
+        const int64_t end = (limit > 0 && start + limit < n) ? start + limit : n;
         std::swap(kv_cache, bs.slots[slot]);
-        kv_cache.seq_len = reuse;
-        Tensor logits;
+        kv_cache.seq_len = start;
+        Tensor lg;
         try {
             if (!use_cuda_ && use_quant_gemv_) {
                 // как run_generation_ на процессоре: быстрый одиночный декод по токену
-                for (size_t i = static_cast<size_t>(reuse); i < tokens.size(); ++i) logits = forward_decode_cpu(tokens[i]);
+                for (int64_t i = start; i < end; ++i) lg = forward_decode_cpu(tokens[i]);
             } else {
-                std::vector<int64_t> rest(tokens.begin() + reuse, tokens.end());
-                logits = forward(rest, true);
+                std::vector<int64_t> part(tokens.begin() + start, tokens.begin() + end);
+                lg = forward(part, true);
             }
         } catch (...) {
             std::swap(kv_cache, bs.slots[slot]);
             bs.slots[slot].seq_len = 0;
+            bs.hist[slot].clear();
             throw;
         }
         std::swap(kv_cache, bs.slots[slot]);
-        bs.hist[slot] = tokens;
-        bs.last_prefill_reused = reuse;
-        return get_row(logits, logits.size(0) - 1);
+        bs.hist[slot].insert(bs.hist[slot].end(), tokens.begin() + start, tokens.begin() + end);
+        if (end == n && logits) *logits = get_row(lg, lg.size(0) - 1);
+        return end;
     }
 
     // Один шаг для B запросов: tokens[b] пишется в ячейку slot_ids[b] на её

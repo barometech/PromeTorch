@@ -36,6 +36,7 @@
 #include <thread>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <shared_mutex>
@@ -1387,6 +1388,8 @@ private:
         int64_t step = 0;
         bool eval_started = false;
         std::chrono::high_resolution_clock::time_point t_eval;
+        int64_t pf_pos = -1;   // идёт префилл: столько токенов промпта уже в ячейке; -1 — декод
+        std::chrono::high_resolution_clock::time_point t_prefill;
     };
 
     class BatchEngine {
@@ -1469,7 +1472,21 @@ private:
                 }
                 if (active.empty()) continue;
 
-                step_(active);
+                // префилл: за проход — один кусок одной задачи. Если кто-то уже
+                // декодирует, промпт идёт кусками по PT_PREFILL_CHUNK токенов (512):
+                // длинный промпт не останавливает декод остальных на всё своё время.
+                bool decoding = false;
+                for (auto& j : active) decoding = decoding || (!j->done && j->pf_pos < 0);
+                for (auto& j : active)
+                    if (!j->done && j->pf_pos >= 0) {
+                        prefill_step_(*j, decoding ? prefill_chunk_() : 0);
+                        break;
+                    }
+                drop_done_(active);
+                std::vector<std::shared_ptr<GenJob>> dec;
+                for (auto& j : active)
+                    if (!j->done && j->pf_pos < 0) dec.push_back(j);
+                if (!dec.empty()) step_(dec);
                 drop_done_(active);
             }
             // остановка сервера
@@ -1552,23 +1569,42 @@ private:
             j.pending = tok;
         }
 
+        static int64_t prefill_chunk_() {
+            static const int64_t c = [] {
+                const char* e = std::getenv("PT_PREFILL_CHUNK");
+                return e ? static_cast<int64_t>(std::atoll(e)) : int64_t(512);
+            }();
+            return c;
+        }
+
+        // задача получает ячейку; префилл идёт в prefill_step_ (кусками)
         void admit_(GenJob& j, int slot) {
             used_[slot] = 1;
             j.slot = slot;
+            j.pf_pos = 0;
+            j.t_prefill = Clock::now();
+        }
+
+        void prefill_step_(GenJob& j, int64_t limit) {
             torch::io::GGUFModel* m = j.model;
-            const auto t0 = Clock::now();
             at::Tensor logits;
+            const bool first = j.pf_pos == 0;
             try {
                 std::vector<int64_t> toks(j.prompt.begin(), j.prompt.end());
-                logits = m->batch_prefill(slot, toks);
+                j.pf_pos = m->batch_prefill_part(j.slot, toks, j.pf_pos, limit, &logits);
+                if (first)
+                    if (const int64_t r = m->batch_last_prefill_reused(); r > 0)
+                        std::cout << "[PrefixCache] reused " << r << " of " << j.prompt.size() << " prompt tokens"
+                                  << std::endl;
+                if (j.pf_pos < static_cast<int64_t>(toks.size())) return;   // следующий кусок — в следующий проход
             } catch (const std::exception& e) {
                 std::cerr << "[Generate] ERROR in prefill: " << e.what() << std::endl;
+                j.pf_pos = -1;
                 finish_(j, GenStatus::Failed, std::string("prefill failed: ") + e.what());
                 return;
             }
-            j.st.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            if (const int64_t r = m->batch_last_prefill_reused(); r > 0)
-                std::cout << "[PrefixCache] reused " << r << " of " << j.prompt.size() << " prompt tokens" << std::endl;
+            j.pf_pos = -1;
+            j.st.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - j.t_prefill).count();
             j.t_eval = Clock::now();
             j.eval_started = true;
             if (j.opt.max_tokens == 0) {

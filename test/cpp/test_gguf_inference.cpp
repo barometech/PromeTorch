@@ -1332,3 +1332,36 @@ TEST(GgufInference, BatchPrefixCacheMatchesFreshSlot) {
     m.batch_slot_reset(0);
     EXPECT_EQ(m.batch_prefix_len(0, P3), 0);
 }
+
+// Префилл кусками (batch_prefill_part) — логиты побитово как у префилла целиком;
+// продолжение с неверной позиции отклоняется.
+TEST(GgufInference, BatchPrefillInPartsMatchesWhole) {
+    Spec s; s.wtype = T_Q8_0;
+    const std::string path = temp_path("batch_parts");
+    write_llama(s, path);
+    const int64_t V = s.V;
+    tio::GGUFModel m;
+    m.load(path);
+    ASSERT_TRUE(m.batch_decode_supported());
+    ASSERT_EQ(m.batch_init(2, 64), 2);
+    const std::vector<int64_t> P = {1, 5, 9, 13, 21, 34, 2, 7, 11};
+    at::Tensor whole = m.batch_prefill(1, P);
+    std::vector<float> want(whole.data_ptr<float>(), whole.data_ptr<float>() + V);
+    for (int64_t lim : {1, 2, 4, 8}) {
+        m.batch_slot_reset(0);
+        at::Tensor lg;
+        int64_t pos = 0;
+        int parts = 0;
+        do {
+            pos = m.batch_prefill_part(0, P, pos, lim, &lg);
+            ++parts;
+            EXPECT_EQ(m.batch_slot_len(0), pos);
+        } while (pos < static_cast<int64_t>(P.size()));
+        EXPECT_EQ(parts, static_cast<int>((P.size() + lim - 1) / lim)) << "limit " << lim;
+        ASSERT_EQ(std::memcmp(lg.data_ptr<float>(), want.data(), V * sizeof(float)), 0) << "limit " << lim;
+    }
+    m.batch_slot_reset(0);
+    at::Tensor lg;
+    EXPECT_EQ(m.batch_prefill_part(0, P, 0, 3, &lg), 3);
+    EXPECT_THROW(m.batch_prefill_part(0, P, 5, 3, &lg), std::runtime_error);   // в ячейке 3, не 5
+}
