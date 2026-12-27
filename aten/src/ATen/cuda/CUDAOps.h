@@ -923,7 +923,8 @@ ATEN_CUDA_API void launch_batch_qknorm_rope_kvwrite(
     int B, int n_heads, int n_kv_heads, int head_dim, float rope_freq_base, float eps,
     bool add_one, bool neox, float rope_scale, cudaStream_t stream = nullptr);
 ATEN_CUDA_API int batch_flash_num_splits(int max_seq);
-ATEN_CUDA_API void launch_batch_flash_decode(
+// false — head_dim > 256 или B < 1 (ничего не запущено).
+ATEN_CUDA_API bool launch_batch_flash_decode(
     const float* Q, const float* const* d_k_tab, const float* const* d_v_tab,
     const int* d_slots, const int* d_pos, float* O, float* pO, float* pL, float* pM,
     int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale,

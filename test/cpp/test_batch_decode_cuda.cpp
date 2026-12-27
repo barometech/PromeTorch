@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "aten/src/ATen/cuda/CUDAOps.h"
@@ -315,9 +316,11 @@ TEST(BatchDecodeCuda, RmsNormAndSiluHalfMatchOld) {
 
 TEST(BatchDecodeCuda, FlashDecodePerSlot) {
     if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
-    for (int hd : {64, 128, 256}) {
-        const int S = 3, ctx = 600, nh = 4, nkv = 2, kv_dim = nkv * hd, B = 2;
-        std::mt19937 rng(hd);
+    // ctx 3000: 16 кусков длиннее 64 позиций; 600 — куски по <= 64
+    for (auto hc : {std::pair<int, int>{64, 600}, {128, 600}, {256, 600}, {128, 3000}}) {
+        const int hd = hc.first, ctx = hc.second;
+        const int S = 3, nh = 4, nkv = 2, kv_dim = nkv * hd, B = 2;
+        std::mt19937 rng(hd + ctx);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         std::vector<std::vector<float>> Kc(S, std::vector<float>(static_cast<size_t>(ctx) * kv_dim)),
             Vc(S, std::vector<float>(static_cast<size_t>(ctx) * kv_dim));
@@ -328,7 +331,7 @@ TEST(BatchDecodeCuda, FlashDecodePerSlot) {
             kp[s] = dev(Kc[s]);
             vp[s] = dev(Vc[s]);
         }
-        std::vector<int> slots = {2, 0}, pos = {599, 17};
+        std::vector<int> slots = {2, 0}, pos = {ctx - 1, 17};
         std::vector<float> Q(static_cast<size_t>(B) * nh * hd);
         for (auto& v : Q) v = nd(rng);
         float** dkt = dev(kp);
@@ -343,7 +346,7 @@ TEST(BatchDecodeCuda, FlashDecodePerSlot) {
         cudaMalloc(&pL, static_cast<size_t>(B) * sp * nh * 4);
         cudaMalloc(&pM, static_cast<size_t>(B) * sp * nh * 4);
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        at::cuda::launch_batch_flash_decode(dQ, dkt, dvt, ds, dp, dO, pO, pL, pM, B, nh, nkv, hd, ctx, scale, nullptr);
+        ASSERT_TRUE(at::cuda::launch_batch_flash_decode(dQ, dkt, dvt, ds, dp, dO, pO, pL, pM, B, nh, nkv, hd, ctx, scale, nullptr));
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         std::vector<float> O = host(dO, Q.size());
         for (int b = 0; b < B; ++b)
@@ -370,6 +373,21 @@ TEST(BatchDecodeCuda, FlashDecodePerSlot) {
                         << "hd " << hd << " row " << b << " head " << h << " dim " << i;
                 }
             }
+        // каждая строка, посчитанная одна (B = 1), побитово равна строке батча
+        for (int b = 0; b < B; ++b) {
+            float* dO1 = nullptr;
+            cudaMalloc(&dO1, static_cast<size_t>(nh) * hd * 4);
+            ASSERT_TRUE(at::cuda::launch_batch_flash_decode(dQ + static_cast<size_t>(b) * nh * hd, dkt, dvt, ds + b,
+                                                            dp + b, dO1, pO, pL, pM, 1, nh, nkv, hd, ctx, scale,
+                                                            nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> O1 = host(dO1, static_cast<size_t>(nh) * hd);
+            ASSERT_EQ(std::memcmp(O1.data(), O.data() + static_cast<size_t>(b) * nh * hd, O1.size() * 4), 0)
+                << "hd " << hd << " ctx " << ctx << " row " << b << ": B = 1 differs from B = 2";
+            cudaFree(dO1);
+        }
+        EXPECT_FALSE(at::cuda::launch_batch_flash_decode(dQ, dkt, dvt, ds, dp, dO, pO, pL, pM, B, nh, nkv, 288, ctx,
+                                                         scale, nullptr));
         for (int s = 0; s < S; ++s) { cudaFree(kp[s]); cudaFree(vp[s]); }
         cudaFree(dkt); cudaFree(dvt); cudaFree(ds); cudaFree(dp); cudaFree(dQ);
         cudaFree(dO); cudaFree(pO); cudaFree(pL); cudaFree(pM);

@@ -4282,11 +4282,12 @@ private:
                 config.layer_rope_freq_base(i), eps, add_one, config.rope_neox,
                 config.layer_rope_scale(i), s);
 
-            at::cuda::launch_batch_flash_decode(
+            if (!at::cuda::launch_batch_flash_decode(
                 bs.q, const_cast<const float* const*>(bs.d_k_tab + i * bs.S),
                 const_cast<const float* const*>(bs.d_v_tab + i * bs.S), d_slots, d_pos, bs.attn,
                 bs.fd_O, bs.fd_L, bs.fd_M, B, static_cast<int>(nh), static_cast<int>(nkv),
-                static_cast<int>(hd), static_cast<int>(bs.ctx), scale, s);
+                static_cast<int>(hd), static_cast<int>(bs.ctx), scale, s))
+                throw std::runtime_error("batch flash-decode: head_dim > 256");
 
             if (!layer.post_attention_norm.defined()) {
                 bmm_(layer.q_attn_output, layer.attn_output, bs.attn, false, bs.h, q_dim, H, B, false, s, x);
