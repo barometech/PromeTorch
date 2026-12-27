@@ -4380,8 +4380,8 @@ private:
     // PT_BATCH_B1=1 — всегда ядрами батча, PT_BATCH_B1=0 — всегда прежним путём.
     bool b1_auto_() {
         const char* e = std::getenv("PT_BATCH_B1");
-        if (e && e[0] == 1) return true;
-        if (e && e[0] == 0) return false;
+        if (e && e[0] == '1') return true;
+        if (e && e[0] == '0') return false;
 #ifdef PT_BATCH_DECODE
         for (const auto& L : layers)
             for (const QuantizedWeight* q : {&L.q_attn_q, &L.q_attn_k, &L.q_attn_v, &L.q_attn_output,
