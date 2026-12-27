@@ -34,6 +34,11 @@
 #include <iostream>
 #include <mutex>
 #include <thread>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <shared_mutex>
 
 namespace promeserve {
 
@@ -448,6 +453,7 @@ struct GenOptions {
     float top_p = 0.9f;
     float repeat_penalty = 1.05f;
     int repeat_last_n = 64;      // Ollama default; 0 = off, -1 = whole generation
+    bool ignore_eos = false;     // vLLM: не останавливаться на EOS / стоп-токене
 };
 
 // double → int without UB for out-of-range JSON numbers (1e20, -1e20).
@@ -580,6 +586,19 @@ public:
         server.route_stream("POST", "/api/chat",
             [this](const HttpRequest& req, StreamWriter& writer) -> HttpResponse {
                 return handle_chat(req, writer);
+            });
+
+        // OpenAI-совместимый API
+        server.route("GET", "/v1/models", [this](const HttpRequest& req) -> HttpResponse {
+            return handle_openai_models(req);
+        });
+        server.route_stream("POST", "/v1/chat/completions",
+            [this](const HttpRequest& req, StreamWriter& writer) -> HttpResponse {
+                return handle_openai(req, writer, /*chat=*/true);
+            });
+        server.route_stream("POST", "/v1/completions",
+            [this](const HttpRequest& req, StreamWriter& writer) -> HttpResponse {
+                return handle_openai(req, writer, /*chat=*/false);
             });
 
         // Embeddings stub — 501 Not Implemented (better than 404)
@@ -1006,14 +1025,12 @@ private:
         // concurrent request for a different model can swap the loaded model
         // between ensure_model_loaded() and get_loaded_model() → generation
         // runs on the wrong model (model-select race).
-        std::unique_lock<std::timed_mutex> lock;
-        GenStatus ls = lock_generation_(lock, ctx);
-        if (ls != GenStatus::Ok) return fail_(ls, "", writer);
-
+        GenGuard guard;
         double load_ms = 0.0;
         HttpResponse load_err;
-        auto model = acquire_model_(model_name, load_ms, load_err);
-        if (!model) return load_err;
+        GenStatus ls = GenStatus::Ok;
+        auto model = acquire_generation_(model_name, ctx, guard, load_ms, load_err, ls);
+        if (!model) return ls != GenStatus::Ok ? fail_(ls, "", writer) : load_err;
         ctx.start_generation_clock();
 
 #ifdef PT_DEBUG_HTTP
@@ -1068,14 +1085,12 @@ private:
         // Lock FIRST, then ensure the model UNDER the lock (model-select race:
         // a concurrent request for a different model must not swap it between
         // ensure_model_loaded() and get_loaded_model()).
-        std::unique_lock<std::timed_mutex> lock;
-        GenStatus ls = lock_generation_(lock, ctx);
-        if (ls != GenStatus::Ok) return fail_(ls, "", writer);
-
+        GenGuard guard;
         double load_ms = 0.0;
         HttpResponse load_err;
-        auto model = acquire_model_(model_name, load_ms, load_err);
-        if (!model) return load_err;
+        GenStatus ls = GenStatus::Ok;
+        auto model = acquire_generation_(model_name, ctx, guard, load_ms, load_err, ls);
+        if (!model) return ls != GenStatus::Ok ? fail_(ls, "", writer) : load_err;
         ctx.start_generation_clock();
 
         // Chat template of the REQUESTED model (now loaded). Formatting used to
@@ -1150,18 +1165,59 @@ private:
         return c;
     }
 
-    // Wait for the (explicitly serialized) generation slot. Bounded by the
-    // request timeout measured from arrival; abandoned on disconnect/shutdown.
-    GenStatus lock_generation_(std::unique_lock<std::timed_mutex>& lock, const RequestCtx& ctx) {
-        lock = std::unique_lock<std::timed_mutex>(generate_mutex_, std::defer_lock);
+    // Блокировка генерации и модель. Модель с ячейками KV (батч) — общая
+    // блокировка: такие запросы идут одновременно через движок. Загрузка и
+    // смена модели, а также модели без батча — исключительная (как прежний
+    // generate_mutex_: по одному). Ожидание ограничено --timeout-ms от прихода
+    // запроса и прерывается обрывом соединения и остановкой сервера.
+    // nullptr: status != Ok — отказ (503/400), иначе err — ответ загрузки (404/500).
+    struct GenGuard {
+        std::shared_lock<std::shared_timed_mutex> shared;
+        std::unique_lock<std::shared_timed_mutex> excl;
+    };
+
+    std::shared_ptr<torch::io::GGUFModel> acquire_generation_(
+        const std::string& model_name, const RequestCtx& ctx, GenGuard& guard, double& load_ms,
+        HttpResponse& err, GenStatus& status) {
+        status = GenStatus::Ok;
+        load_ms = 0.0;
         const auto queue_deadline = ctx.received_at + std::chrono::milliseconds(ctx.timeout_ms);
-        while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
-            if (ctx.stopping && ctx.stopping->load()) return GenStatus::ShuttingDown;
-            if (ctx.writer && ctx.writer->peer_gone()) return GenStatus::Cancelled;
-            if (ctx.has_timeout() && std::chrono::steady_clock::now() > queue_deadline)
-                return GenStatus::QueueTimeout;
+        for (;;) {
+            if (models_.is_loaded(model_name)) {
+                std::shared_lock<std::shared_timed_mutex> sl(gen_lock_, std::defer_lock);
+                if (sl.try_lock_for(std::chrono::milliseconds(50)) && models_.is_loaded(model_name)) {
+                    auto m = models_.get_loaded_model();
+                    if (batch_enabled_(m.get())) {
+                        guard.shared = std::move(sl);
+                        return m;
+                    }
+                }
+            }
+            {
+                std::unique_lock<std::shared_timed_mutex> ul(gen_lock_, std::defer_lock);
+                if (ul.try_lock_for(std::chrono::milliseconds(50))) {
+                    double lm = 0.0;
+                    auto m = acquire_model_(model_name, lm, err);
+                    load_ms += lm;
+                    if (!m) return nullptr;
+                    if (batch_enabled_(m.get())) continue;   // дальше — общая блокировка
+                    guard.excl = std::move(ul);
+                    return m;
+                }
+            }
+            if (ctx.stopping && ctx.stopping->load()) {
+                status = GenStatus::ShuttingDown;
+                return nullptr;
+            }
+            if (ctx.writer && ctx.writer->peer_gone()) {
+                status = GenStatus::Cancelled;
+                return nullptr;
+            }
+            if (ctx.has_timeout() && std::chrono::steady_clock::now() > queue_deadline) {
+                status = GenStatus::QueueTimeout;
+                return nullptr;
+            }
         }
-        return GenStatus::Ok;
     }
 
     // Error → HTTP response while nothing was streamed yet, otherwise a
@@ -1295,6 +1351,364 @@ private:
         std::string text;          // UTF-8-complete output
     };
 
+    // ========================================================================
+    // Непрерывный батчинг (continuous batching).
+    //
+    // Запросы к модели, у которой есть ячейки KV-кэша (GGUFModel::batch_init),
+    // не ждут друг друга: обработчик кладёт задачу в очередь движка и ждёт её
+    // кусков текста. Одна нить движка на каждом шаге: принимает новые задачи в
+    // свободные ячейки (промпт — batch_prefill), затем делает один шаг декода
+    // сразу для всех активных (batch_decode: веса читаются один раз на шаг),
+    // выбирает токены (batch_argmax на карте, с температурой — на процессоре)
+    // и раздаёт куски. Правила остановки, штраф повторов, UTF-8 — те же, что
+    // в одиночном цикле run_generation_. Отмена, таймаут и остановка сервера
+    // приходят от обработчика флагом cancel и снимаются на границе шага.
+    // ========================================================================
+    struct GenJob {
+        torch::io::GGUFModel* model = nullptr;
+        std::vector<int32_t> prompt;
+        GenOptions opt;
+        bool streaming = false;
+        // движок → обработчик
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> pieces;
+        bool done = false;
+        GenStatus status = GenStatus::Ok;
+        std::string err;
+        GenStats st;
+        // обработчик → движок: GenStatus + 1 (0 — нет)
+        std::atomic<int> cancel{0};
+        // только нить движка
+        int slot = -1;
+        int32_t pending = -1;
+        std::vector<int32_t> generated;
+        Utf8Stream utf8;
+        int64_t step = 0;
+        bool eval_started = false;
+        std::chrono::high_resolution_clock::time_point t_eval;
+    };
+
+    class BatchEngine {
+    public:
+        ~BatchEngine() { stop(); }
+
+        void submit(const std::shared_ptr<GenJob>& j) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!th_.joinable() && !stop_) th_ = std::thread([this] { loop_(); });
+                queue_.push_back(j);
+            }
+            cv_.notify_all();
+        }
+        void wake() { cv_.notify_all(); }
+        void stop() {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+            }
+            cv_.notify_all();
+            if (th_.joinable()) th_.join();
+        }
+
+    private:
+        using Clock = std::chrono::high_resolution_clock;
+
+        void loop_() {
+            std::vector<std::shared_ptr<GenJob>> active;
+            std::deque<std::shared_ptr<GenJob>> waiting;
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    if (active.empty() && waiting.empty() && queue_.empty() && !stop_)
+                        cv_.wait_for(lk, std::chrono::milliseconds(50));
+                    if (stop_) break;
+                    while (!queue_.empty()) {
+                        waiting.push_back(std::move(queue_.front()));
+                        queue_.pop_front();
+                    }
+                }
+
+                // отмены
+                for (auto& j : active) {
+                    const int c = j->cancel.load();
+                    if (c) finish_(*j, static_cast<GenStatus>(c - 1), "");
+                }
+                drop_done_(active);
+                for (auto& j : waiting) {
+                    const int c = j->cancel.load();
+                    if (c) finish_(*j, static_cast<GenStatus>(c - 1), "");
+                }
+                waiting.erase(std::remove_if(waiting.begin(), waiting.end(),
+                                             [](const std::shared_ptr<GenJob>& j) { return j->done; }),
+                              waiting.end());
+
+                // модель: все задачи в работе — одной модели (смена модели ждёт,
+                // пока обработчики отпустят общую блокировку)
+                if (active.empty() && !waiting.empty()) {
+                    model_ = waiting.front()->model;
+                    used_.assign(static_cast<size_t>(model_->batch_slots()), 0);
+                }
+
+                // приём новых задач в свободные ячейки
+                while (!waiting.empty() && waiting.front()->model == model_) {
+                    int slot = -1;
+                    for (size_t s = 0; s < used_.size(); ++s)
+                        if (!used_[s]) { slot = static_cast<int>(s); break; }
+                    if (slot < 0) break;
+                    std::shared_ptr<GenJob> j = std::move(waiting.front());
+                    waiting.pop_front();
+                    admit_(*j, slot);
+                    if (!j->done) active.push_back(std::move(j));
+                }
+                if (active.empty()) continue;
+
+                step_(active);
+                drop_done_(active);
+            }
+            // остановка сервера
+            for (auto& j : active) finish_(*j, GenStatus::ShuttingDown, "");
+            for (auto& j : waiting) finish_(*j, GenStatus::ShuttingDown, "");
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (auto& j : queue_) finish_(*j, GenStatus::ShuttingDown, "");
+                queue_.clear();
+            }
+        }
+
+        static void drop_done_(std::vector<std::shared_ptr<GenJob>>& v) {
+            v.erase(std::remove_if(v.begin(), v.end(),
+                                   [](const std::shared_ptr<GenJob>& j) { return j->done; }),
+                    v.end());
+        }
+
+        void push_(GenJob& j, const std::string& piece) {
+            if (!j.streaming || piece.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(j.mu);
+                j.pieces.push_back(piece);
+            }
+            j.cv.notify_all();
+        }
+
+        void finish_(GenJob& j, GenStatus s, const std::string& err) {
+            if (j.done) return;
+            if (s == GenStatus::Ok) {
+                std::string tail = j.utf8.flush();
+                if (!tail.empty()) {
+                    j.st.text += tail;
+                    push_(j, tail);
+                }
+                if (j.st.done_reason.empty()) j.st.done_reason = "length";
+            }
+            if (j.eval_started)
+                j.st.eval_ms = std::chrono::duration<double, std::milli>(Clock::now() - j.t_eval).count();
+            j.st.eval_count = static_cast<int>(j.generated.size());
+            if (j.slot >= 0) {
+                if (j.model) j.model->batch_slot_reset(j.slot);
+                if (j.slot < static_cast<int>(used_.size())) used_[j.slot] = 0;
+                j.slot = -1;
+            }
+            {
+                std::lock_guard<std::mutex> lk(j.mu);
+                j.status = s;
+                j.err = err;
+                j.done = true;
+            }
+            j.cv.notify_all();
+        }
+
+        // Токен выбран: те же правила, что в run_generation_.
+        void on_token_(GenJob& j, int32_t tok) {
+            torch::io::GGUFModel* m = j.model;
+            if (!j.opt.ignore_eos && (tok == m->tokenizer.eos_id || m->is_stop_token(tok))) {
+                j.st.done_reason = "stop";
+                finish_(j, GenStatus::Ok, "");
+                return;
+            }
+            j.generated.push_back(tok);
+            std::string piece = j.utf8.feed(m->tokenizer.decode_token(tok));
+            if (!piece.empty()) {
+                j.st.text += piece;
+                push_(j, piece);
+            }
+            ++j.step;
+            if (j.opt.max_tokens >= 0 && j.step >= j.opt.max_tokens) {
+                j.st.done_reason = "length";
+                finish_(j, GenStatus::Ok, "");
+                return;
+            }
+            if (m->batch_slot_len(j.slot) >= m->batch_ctx()) {
+                j.st.done_reason = "length";
+                finish_(j, GenStatus::Ok, "");
+                return;
+            }
+            j.pending = tok;
+        }
+
+        void admit_(GenJob& j, int slot) {
+            used_[slot] = 1;
+            j.slot = slot;
+            torch::io::GGUFModel* m = j.model;
+            const auto t0 = Clock::now();
+            at::Tensor logits;
+            try {
+                std::vector<int64_t> toks(j.prompt.begin(), j.prompt.end());
+                logits = m->batch_prefill(slot, toks);
+            } catch (const std::exception& e) {
+                std::cerr << "[Generate] ERROR in prefill: " << e.what() << std::endl;
+                finish_(j, GenStatus::Failed, std::string("prefill failed: ") + e.what());
+                return;
+            }
+            j.st.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            j.t_eval = Clock::now();
+            j.eval_started = true;
+            if (j.opt.max_tokens == 0) {
+                j.st.done_reason = "length";
+                finish_(j, GenStatus::Ok, "");
+                return;
+            }
+            int32_t tok;
+            try {
+                tok = m->sample_token(logits, j.opt.temperature, j.opt.top_k, j.opt.top_p);
+            } catch (const std::exception& e) {
+                finish_(j, GenStatus::Failed, std::string("decode failed at step 0: ") + e.what());
+                return;
+            }
+            on_token_(j, tok);
+        }
+
+        void step_(std::vector<std::shared_ptr<GenJob>>& active) {
+            torch::io::GGUFModel* m = model_;
+            const int B = static_cast<int>(active.size());
+            std::vector<int> toks(B), slots(B), out(B, -1);
+            for (int b = 0; b < B; ++b) {
+                toks[b] = active[b]->pending;
+                slots[b] = active[b]->slot;
+            }
+            std::vector<std::vector<int32_t>> pen(B);
+            std::vector<float> penalty(B, 1.0f);
+            for (int b = 0; b < B; ++b) {
+                const GenJob& j = *active[b];
+                const GenOptions& o = j.opt;
+                if (o.repeat_penalty <= 1.0f || j.generated.empty() || o.repeat_last_n == 0) continue;
+                const size_t n = j.generated.size();
+                const size_t start = (o.repeat_last_n < 0 || static_cast<size_t>(o.repeat_last_n) >= n)
+                                         ? 0 : n - static_cast<size_t>(o.repeat_last_n);
+                pen[b].assign(j.generated.begin() + static_cast<std::ptrdiff_t>(start), j.generated.end());
+                std::sort(pen[b].begin(), pen[b].end());
+                pen[b].erase(std::unique(pen[b].begin(), pen[b].end()), pen[b].end());
+                penalty[b] = o.repeat_penalty;
+            }
+            try {
+                m->batch_decode(toks.data(), slots.data(), B);
+                m->batch_argmax(B, pen, penalty, out.data());
+            } catch (const std::exception& e) {
+                std::cerr << "[Generate] ERROR in batched decode (" << B << " requests): " << e.what() << std::endl;
+                for (auto& j : active)
+                    finish_(*j, GenStatus::Failed,
+                            "decode failed at step " + std::to_string(j->step) + ": " + e.what());
+                return;
+            }
+            for (int b = 0; b < B; ++b) {
+                GenJob& j = *active[b];
+                int32_t tok = -1;
+                try {
+                    if (j.opt.temperature < 1e-6f) {
+                        if (out[b] < 0)
+                            throw std::runtime_error("all logits are NaN or -inf — cannot select a token");
+                        tok = out[b];
+                    } else {
+                        at::Tensor row = m->batch_logits_row(b);
+                        tok = m->sample_token(row, j.opt.temperature, j.opt.top_k, j.opt.top_p);
+                    }
+                } catch (const std::exception& e) {
+                    finish_(j, GenStatus::Failed,
+                            "decode failed at step " + std::to_string(j.step) + ": " + e.what());
+                    continue;
+                }
+                on_token_(j, tok);
+            }
+        }
+
+        std::mutex mu_;
+        std::condition_variable cv_;
+        std::deque<std::shared_ptr<GenJob>> queue_;
+        std::thread th_;
+        bool stop_ = false;
+        torch::io::GGUFModel* model_ = nullptr;   // только нить движка
+        std::vector<char> used_;                  // занятые ячейки model_
+    };
+
+    bool batch_enabled_(torch::io::GGUFModel* m) const { return m && m->batch_slots() > 0; }
+
+    // Генерация через движок. Ожидание: куски текста → emit; раз в 50 мс —
+    // таймаут, остановка сервера, обрыв соединения (флаг отмены движку).
+    // Возврат — только когда движок закончил задачу и освободил ячейку.
+    GenStatus run_batched_(torch::io::GGUFModel* model, const std::vector<int32_t>& input_tokens,
+                           const GenOptions& opt, const RequestCtx& ctx,
+                           const std::function<bool(const std::string&)>& emit,
+                           GenStats& st, std::string& err) {
+        const int64_t cap = model->batch_ctx();
+        st.prompt_tokens = static_cast<int>(input_tokens.size());
+        if (input_tokens.empty()) {
+            err = "empty prompt after tokenization";
+            return GenStatus::BadRequest;
+        }
+        if (static_cast<int64_t>(input_tokens.size()) > cap) {
+            err = "prompt too long: " + std::to_string(input_tokens.size()) +
+                  " tokens exceed the context capacity of " + std::to_string(cap) + " tokens";
+            return GenStatus::BadRequest;
+        }
+        GenStatus c0 = ctx.check(0);
+        if (c0 != GenStatus::Ok) return c0;
+
+        auto j = std::make_shared<GenJob>();
+        j->model = model;
+        j->prompt = input_tokens;
+        j->opt = opt;
+        j->streaming = static_cast<bool>(emit);
+        engine_.submit(j);
+
+        int64_t tick = 1;
+        bool emit_failed = false;
+        for (;;) {
+            std::deque<std::string> pieces;
+            bool done = false;
+            {
+                std::unique_lock<std::mutex> lk(j->mu);
+                j->cv.wait_for(lk, std::chrono::milliseconds(50),
+                               [&] { return j->done || !j->pieces.empty(); });
+                pieces.swap(j->pieces);
+                done = j->done;
+            }
+            if (!emit_failed) {
+                for (const auto& p : pieces) {
+                    if (emit && !emit(p)) {
+                        emit_failed = true;
+                        j->cancel.store(static_cast<int>(GenStatus::Cancelled) + 1);
+                        engine_.wake();
+                        break;
+                    }
+                }
+            }
+            if (done) break;
+            if (!emit_failed && j->cancel.load() == 0) {
+                GenStatus c = ctx.check(tick++);
+                if (c != GenStatus::Ok) {
+                    j->cancel.store(static_cast<int>(c) + 1);
+                    engine_.wake();
+                }
+            }
+        }
+        if (emit_failed) return GenStatus::Cancelled;
+        const int pt = st.prompt_tokens;
+        st = j->st;
+        st.prompt_tokens = pt;
+        err = j->err;
+        return j->status;
+    }
+
     // Runs on the currently allocated KV cache. Memory safety: the prompt must
     // fit the KV capacity (checked here → BadRequest) and decoding stops with
     // done_reason "length" when the cache is full — nothing is ever written
@@ -1305,6 +1719,7 @@ private:
                               const GenOptions& opt, const RequestCtx& ctx,
                               const std::function<bool(const std::string&)>& emit,
                               GenStats& st, std::string& err) {
+        if (batch_enabled_(model)) return run_batched_(model, input_tokens, opt, ctx, emit, st, err);
         const int64_t cap = model->kv_cache.max_seq;
         st.prompt_tokens = static_cast<int>(input_tokens.size());
         if (input_tokens.empty()) {
@@ -1379,7 +1794,8 @@ private:
                                                          opt.top_k, opt.top_p);
 
                 // Check stop conditions
-                if (next_token == model->tokenizer.eos_id || model->is_stop_token(next_token)) {
+                if (!opt.ignore_eos &&
+                    (next_token == model->tokenizer.eos_id || model->is_stop_token(next_token))) {
                     st.done_reason = "stop";
                     break;
                 }
@@ -1462,6 +1878,7 @@ private:
                            StreamWriter& writer, double load_ms) {
         std::string created_at = iso8601_now();
         try {
+            if (!batch_enabled_(model))   // у батча свои ячейки; кэш модели не трогать
             ensure_kv_capacity_(model, default_kv_capacity_(model));
         } catch (const std::exception& e) {
             std::cerr << "[Generate] ERROR: KV cache allocation failed: " << e.what() << std::endl;
@@ -1503,6 +1920,220 @@ private:
         }
         HttpResponse r;
         r.set_json(final_rec);
+        return r;
+    }
+
+    // ========================================================================
+    // OpenAI-совместимый API: GET /v1/models, POST /v1/chat/completions,
+    // POST /v1/completions.
+    // ========================================================================
+    // Та же генерация, что у /api/chat (батч, таймауты, отмена). Параметры
+    // OpenAI: max_tokens | max_completion_tokens (нет — до конца контекста),
+    // temperature (1.0), top_p (1.0), stream (SSE, в конце «data: [DONE]»),
+    // stream_options.include_usage. Расширения vLLM: top_k, repetition_penalty,
+    // ignore_eos, chat_template_kwargs.enable_thinking (false — без размышлений;
+    // так же think=false). Штрафа повторов в OpenAI нет — по умолчанию выключен.
+    // Не поддержаны: stop, n > 1, logprobs, tools (для инструментов — /api/chat).
+    HttpResponse handle_openai_models(const HttpRequest&) {
+        auto list = models_.list_models();
+        const long long created = static_cast<long long>(std::time(nullptr));
+        std::ostringstream o;
+        o << "{\"object\":\"list\",\"data\":[";
+        bool first = true;
+        for (auto& m : list) {
+            if (!first) o << ",";
+            first = false;
+            o << "{\"id\":\"" << json_escape(m.name) << "\",\"object\":\"model\",\"created\":" << created
+              << ",\"owned_by\":\"promeserve\"}";
+        }
+        o << "]}";
+        HttpResponse r;
+        r.set_json(o.str());
+        return r;
+    }
+
+    // content как массив частей [{"type":"text","text":...}] → одна строка.
+    static json::JsonValue oai_messages_(const json::JsonValue& msgs) {
+        json::JsonValue out = msgs;
+        for (auto& m : out.arr) {
+            if (!m.is_object()) continue;
+            auto it = m.obj.find("content");
+            if (it == m.obj.end() || !it->second.is_array()) continue;
+            std::string t;
+            for (const auto& part : it->second.arr)
+                if (part["type"].as_string() == "text") t += part["text"].as_string();
+            json::JsonValue v;
+            v.type = json::JsonValue::STRING;
+            v.str_val = t;
+            it->second = v;
+        }
+        return out;
+    }
+
+    static HttpResponse oai_error_(int status, const std::string& msg,
+                                   const char* type = "invalid_request_error") {
+        HttpResponse r = json_error_response(status, "{\"error\":{\"message\":\"" + json_escape(msg) +
+                                                         "\",\"type\":\"" + type + "\",\"code\":null}}");
+        if (status == 503) r.headers["Retry-After"] = "1";
+        return r;
+    }
+
+    HttpResponse oai_fail_(GenStatus s, const std::string& detail, StreamWriter& writer) {
+        int status = 500;
+        std::string msg = detail.empty() ? std::string("internal error") : detail;
+        const char* type = "server_error";
+        switch (s) {
+            case GenStatus::QueueTimeout:
+                status = 503;
+                msg = "server busy: no generation slot within timeout (" + std::to_string(server_timeout_ms_) + " ms)";
+                break;
+            case GenStatus::Timeout: status = 504; msg = "timeout"; break;
+            case GenStatus::ShuttingDown: status = 503; msg = "server shutting down"; break;
+            case GenStatus::Cancelled: status = 400; msg = "client disconnected"; type = "invalid_request_error"; break;
+            case GenStatus::BadRequest: status = 400; msg = detail; type = "invalid_request_error"; break;
+            default: break;
+        }
+        if (writer.started()) {
+            if (!writer.is_closed()) {
+                writer.write("data: {\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"" + type +
+                             "\",\"code\":null}}\n\ndata: [DONE]\n\n");
+                writer.finish();
+            }
+            HttpResponse r;
+            r.set_ndjson_streaming();
+            return r;
+        }
+        return oai_error_(status, msg, type);
+    }
+
+    HttpResponse handle_openai(const HttpRequest& req, StreamWriter& writer, bool chat) {
+        json::JsonValue body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception& e) {
+            return oai_error_(400, std::string("invalid JSON body: ") + e.what());
+        }
+        const std::string model_name = body.has("model") ? body["model"].as_string() : std::string();
+        if (model_name.empty()) return oai_error_(400, "model is required");
+        if (chat && (!body.has("messages") || !body["messages"].is_array()))
+            return oai_error_(400, "messages array is required");
+        if (!chat && !body.has("prompt")) return oai_error_(400, "prompt is required");
+        if (chat && body.has("tools")) return oai_error_(400, "tools are not supported on /v1; use /api/chat");
+        if (body.has("n") && body["n"].as_number(1) != 1) return oai_error_(400, "only n = 1 is supported");
+
+        GenOptions opt;
+        opt.max_tokens = -1;
+        opt.temperature = 1.0f;
+        opt.top_k = -1;
+        opt.top_p = 1.0f;
+        opt.repeat_penalty = 1.0f;
+        if (body.has("max_completion_tokens"))
+            opt.max_tokens = clamp_to_int(body["max_completion_tokens"].as_number(-1), -1, 1 << 30);
+        else if (body.has("max_tokens"))
+            opt.max_tokens = clamp_to_int(body["max_tokens"].as_number(-1), -1, 1 << 30);
+        if (body.has("temperature")) opt.temperature = static_cast<float>(body["temperature"].as_number(1.0));
+        if (body.has("top_p")) opt.top_p = static_cast<float>(body["top_p"].as_number(1.0));
+        if (body.has("top_k")) opt.top_k = clamp_to_int(body["top_k"].as_number(-1), -1, 1 << 30);
+        if (body.has("repetition_penalty"))
+            opt.repeat_penalty = static_cast<float>(body["repetition_penalty"].as_number(1.0));
+        if (body.has("ignore_eos")) opt.ignore_eos = body["ignore_eos"].as_bool(false);
+        bool no_think = false;
+        if (body.has("chat_template_kwargs") && body["chat_template_kwargs"].has("enable_thinking"))
+            no_think = !body["chat_template_kwargs"]["enable_thinking"].as_bool(true);
+        if (body.has("think")) no_think = !body["think"].as_bool(true);
+        const bool stream = body.has("stream") && body["stream"].as_bool(false);
+        const bool include_usage = stream && body.has("stream_options") &&
+                                   body["stream_options"].has("include_usage") &&
+                                   body["stream_options"]["include_usage"].as_bool(false);
+
+        RequestCtx ctx = make_ctx_(req, writer);
+        GenGuard guard;
+        double load_ms = 0.0;
+        HttpResponse load_err;
+        GenStatus ls = GenStatus::Ok;
+        auto model = acquire_generation_(model_name, ctx, guard, load_ms, load_err, ls);
+        if (!model) {
+            if (ls != GenStatus::Ok) return oai_fail_(ls, "", writer);
+            std::string m = load_err.body;
+            try {
+                m = json::parse(load_err.body)["error"].as_string();
+            } catch (...) {
+            }
+            return oai_error_(load_err.status, m, load_err.status == 404 ? "invalid_request_error" : "server_error");
+        }
+        ctx.start_generation_clock();
+
+        const std::string prompt =
+            chat ? format_chat_messages(oai_messages_(body["messages"]), model_name, model->config.architecture,
+                                        chat_dialect_(model.get()), no_think)
+                 : body["prompt"].as_string();
+        if (!batch_enabled_(model.get())) {
+            try {
+                ensure_kv_capacity_(model.get(), default_kv_capacity_(model.get()));
+            } catch (const std::exception& e) {
+                return oai_fail_(GenStatus::Failed, std::string("KV cache alloc failed: ") + e.what(), writer);
+            }
+        }
+        std::vector<int32_t> tokens = model->tokenizer.encode(prompt, true);
+
+        static std::atomic<uint64_t> seq{0};
+        char idbuf[48];
+        std::snprintf(idbuf, sizeof(idbuf), "%s-%llx%04llx", chat ? "chatcmpl" : "cmpl",
+                      static_cast<unsigned long long>(std::time(nullptr)),
+                      static_cast<unsigned long long>(seq.fetch_add(1) & 0xFFFF));
+        const std::string id = idbuf;
+        const std::string created = std::to_string(static_cast<long long>(std::time(nullptr)));
+        const std::string head = "{\"id\":\"" + id + "\",\"object\":\"" +
+                                 (chat ? std::string(stream ? "chat.completion.chunk" : "chat.completion")
+                                       : std::string("text_completion")) +
+                                 "\",\"created\":" + created + ",\"model\":\"" + json_escape(model_name) + "\"";
+        auto choice = [chat](const std::string& text, const char* finish, bool first_chunk, bool delta) {
+            std::string c = "{\"index\":0,";
+            if (chat) {
+                c += delta ? "\"delta\":{" : "\"message\":{";
+                if (first_chunk || !delta) c += "\"role\":\"assistant\",";
+                c += "\"content\":\"" + json_escape(text) + "\"}";
+            } else {
+                c += "\"text\":\"" + json_escape(text) + "\",\"logprobs\":null";
+            }
+            c += std::string(",\"finish_reason\":") + (finish ? std::string("\"") + finish + "\"" : std::string("null"));
+            return c + "}";
+        };
+
+        std::function<bool(const std::string&)> emit;
+        bool first_chunk = true;
+        if (stream) {
+            writer.set_header("Content-Type", "text/event-stream");
+            writer.set_header("Cache-Control", "no-cache");
+            emit = [&](const std::string& piece) {
+                const bool ok = writer.write("data: " + head + ",\"choices\":[" +
+                                             choice(piece, nullptr, first_chunk, true) + "]}\n\n");
+                first_chunk = false;
+                return ok;
+            };
+        }
+
+        GenStats st;
+        std::string err;
+        GenStatus s = run_generation_(model.get(), tokens, opt, ctx, emit, st, err);
+        if (s != GenStatus::Ok) return oai_fail_(s, err, writer);
+        const char* finish = st.done_reason == "stop" ? "stop" : "length";
+        const std::string usage = "\"usage\":{\"prompt_tokens\":" + std::to_string(st.prompt_tokens) +
+                                  ",\"completion_tokens\":" + std::to_string(st.eval_count) +
+                                  ",\"total_tokens\":" + std::to_string(st.prompt_tokens + st.eval_count) + "}";
+        std::cout << "[OpenAI] " << st.eval_count << " tokens, "
+                  << (st.eval_ms > 0 ? st.eval_count / (st.eval_ms / 1000.0) : 0.0) << " tok/s" << std::endl;
+        if (stream) {
+            writer.write("data: " + head + ",\"choices\":[" + choice("", finish, first_chunk, true) + "]}\n\n");
+            if (include_usage) writer.write("data: " + head + ",\"choices\":[]," + usage + "}\n\n");
+            writer.write("data: [DONE]\n\n");
+            writer.finish();
+            HttpResponse r;
+            r.set_ndjson_streaming();
+            return r;
+        }
+        HttpResponse r;
+        r.set_json(head + ",\"choices\":[" + choice(st.text, finish, true, false) + "]," + usage + "}");
         return r;
     }
 
@@ -1585,6 +2216,7 @@ private:
             if (model->config.context_length > 0)
                 want = std::min<int64_t>(want, model->config.context_length);
             try {
+                if (!batch_enabled_(model))
                 ensure_kv_capacity_(model, want);
             } catch (const std::exception& e) {
                 return fail_(GenStatus::Failed, std::string("KV cache alloc failed: ") + e.what(),
@@ -1785,7 +2417,9 @@ private:
     // ========================================================================
 
     ModelManager& models_;
-    std::timed_mutex generate_mutex_;  // Serialize generation (one at a time)
+    // Генерация: общая блокировка — батч одной модели, исключительная —
+    // загрузка/смена модели и модели без батча (см. acquire_generation_).
+    std::shared_timed_mutex gen_lock_;
     int server_timeout_ms_;            // Per-request timeout (ms); 0 = none
     const std::atomic<bool>* stopping_ = nullptr;  // HttpServer shutdown flag
 
@@ -1795,6 +2429,7 @@ private:
     // manager co-owns the registry), so ApiHandlers can be destroyed while
     // start_all() is still running.
     std::shared_ptr<MCPManager> mcp_manager_;
+    BatchEngine engine_;   // последним: останавливается первым
 };
 
 }  // namespace promeserve

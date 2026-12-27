@@ -318,6 +318,11 @@ public:
     bool is_closed() const { return closed_; }
     bool started() const { return started_; }
 
+    // До первой записи: заменить заголовок ответа (Content-Type для SSE и т. п.).
+    void set_header(const std::string& key, const std::string& value) {
+        if (!started_) head_.headers[key] = value;
+    }
+
     // True when the client went away (FIN/RST) — lets long computations stop
     // even when nothing is being written (stream=false, prefill, tool loop).
     bool peer_gone() const { return closed_ || net::peer_gone(sock_); }
@@ -381,6 +386,10 @@ struct ServerConfig {
     // Per-request timeout in milliseconds (queue wait + generation incl.
     // prefill and tool loop). 0 = no timeout.
     int server_timeout_ms = 60000;
+    // Одновременных запросов к одной модели (ячеек KV-кэша) и позиций в
+    // ячейке. -1 — авто: 16 на CUDA, по одному на процессоре; 0 — по одному.
+    int parallel = -1;
+    int64_t ctx_per_request = 4096;
     // Socket inactivity timeout for reading the request and writing the
     // response (slow/stalled clients). Also the absolute budget per MiB.
     int io_timeout_ms = 30000;

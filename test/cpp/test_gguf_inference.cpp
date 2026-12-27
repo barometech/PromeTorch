@@ -565,6 +565,121 @@ TEST(GgufInference, DecodeBeyondKvCapacityThrows) {
     std::remove(path.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// Батчевый декод по ячейкам (PromeServe, одновременные запросы): на процессоре
+// шаг идёт тем же одиночным декодом по ячейкам, поэтому логиты и токены трёх
+// запросов, вошедших в батч в разное время, побитово равны последовательному
+// прогону каждого по отдельности. Проверяет ячейки, позиции и подмену кэша.
+// ---------------------------------------------------------------------------
+namespace {
+int argmax_row(const float* p, int64_t n) {
+    int64_t b = 0;
+    for (int64_t i = 1; i < n; ++i) if (p[i] > p[b]) b = i;
+    return static_cast<int>(b);
+}
+
+at::Tensor step_serial(tio::GGUFModel& m, int64_t tok) {
+    if (m.use_quant_gemv_) return m.forward_decode_cpu(tok);
+    std::vector<int64_t> one = {tok};
+    return m.forward(one, true);
+}
+
+std::vector<float> last_row(const at::Tensor& t, int64_t V) {
+    at::Tensor c = t.contiguous();
+    const float* p = c.data_ptr<float>() + (c.numel() - V);
+    return std::vector<float>(p, p + V);
+}
+}  // namespace
+
+TEST(GgufInference, BatchedSlotsMatchSerialDecode) {
+    Spec s; s.wtype = T_Q8_0;
+    const std::string path = temp_path("batch_slots");
+    write_llama(s, path);
+    const std::vector<std::vector<int64_t>> prompts = {{1, 5, 9, 13}, {1, 40, 7}, {1, 22, 23, 24, 25, 26}};
+    const int steps = 10;
+    const int64_t V = s.V;
+
+    // последовательно: каждый запрос со своим чистым кэшем
+    std::vector<std::vector<int>> want(prompts.size());
+    std::vector<std::vector<float>> want_first(prompts.size());
+    {
+        tio::GGUFModel m;
+        m.load(path);
+        for (size_t r = 0; r < prompts.size(); ++r) {
+            m.kv_cache.allocate(m.config.num_layers, 64, m.config.num_kv_heads * m.config.head_dim, false);
+            at::Tensor lg;
+            if (m.use_quant_gemv_) for (int64_t t : prompts[r]) lg = m.forward_decode_cpu(t);
+            else lg = m.forward(prompts[r], true);
+            std::vector<float> row = last_row(lg, V);
+            int tok = argmax_row(row.data(), V);
+            want[r].push_back(tok);
+            for (int i = 1; i < steps; ++i) {
+                row = last_row(step_serial(m, tok), V);
+                if (i == 1) want_first[r] = row;
+                tok = argmax_row(row.data(), V);
+                want[r].push_back(tok);
+            }
+        }
+    }
+
+    // батч: запрос 2 входит, когда 0 и 1 уже идут; ячейки не по порядку
+    tio::GGUFModel m;
+    m.load(path);
+    ASSERT_TRUE(m.batch_decode_supported());
+    ASSERT_EQ(m.batch_init(3, 64), 3);
+    const int slot_of[3] = {2, 0, 1};
+    std::vector<std::vector<int>> got(prompts.size());
+    std::vector<int> pending(prompts.size(), -1);
+    auto admit = [&](int r) {
+        at::Tensor lg = m.batch_prefill(slot_of[r], prompts[r]);
+        EXPECT_EQ(m.batch_slot_len(slot_of[r]), static_cast<int64_t>(prompts[r].size()));
+        int tok = argmax_row(lg.data_ptr<float>(), V);
+        got[r].push_back(tok);
+        pending[r] = tok;
+    };
+    admit(0);
+    admit(1);
+    int step_no = 0;
+    while (true) {
+        std::vector<int> rows;
+        for (int r = 0; r < 3; ++r)
+            if (pending[r] >= 0 && static_cast<int>(got[r].size()) < steps) rows.push_back(r);
+        if (rows.empty()) break;
+        std::vector<int> toks, slots;
+        for (int r : rows) { toks.push_back(pending[r]); slots.push_back(slot_of[r]); }
+        const int B = static_cast<int>(rows.size());
+        m.batch_decode(toks.data(), slots.data(), B);
+        std::vector<int> out(B);
+        m.batch_argmax(B, std::vector<std::vector<int32_t>>(B), std::vector<float>(B, 1.0f), out.data());
+        for (int b = 0; b < B; ++b) {
+            const int r = rows[b];
+            at::Tensor row = m.batch_logits_row(b);
+            if (got[r].size() == 1) {
+                for (int64_t i = 0; i < V; ++i)
+                    ASSERT_EQ(row.data_ptr<float>()[i], want_first[r][i]) << "request " << r << " logit " << i;
+            }
+            EXPECT_EQ(out[b], argmax_row(row.data_ptr<float>(), V));
+            got[r].push_back(out[b]);
+            pending[r] = out[b];
+        }
+        if (++step_no == 3) admit(2);
+    }
+    for (size_t r = 0; r < prompts.size(); ++r) EXPECT_EQ(got[r], want[r]) << "request " << r;
+
+    // ячейка освобождается и переиспользуется с нуля
+    m.batch_slot_reset(slot_of[0]);
+    EXPECT_EQ(m.batch_slot_len(slot_of[0]), 0);
+    // ячейка не переполняется: 64 позиции
+    std::vector<int64_t> long_prompt(64, 5);
+    EXPECT_NO_THROW(m.batch_prefill(slot_of[0], long_prompt));
+    const int tok = 3, slot = slot_of[0];
+    EXPECT_THROW(m.batch_decode(&tok, &slot, 1), std::runtime_error);
+    // повтор ячейки в одном шаге — отказ
+    const int toks2[2] = {3, 4}, slots2[2] = {1, 1};
+    EXPECT_THROW(m.batch_decode(toks2, slots2, 2), std::runtime_error);
+    std::remove(path.c_str());
+}
+
 TEST(GgufInference, KvCacheAppendBeyondCapacityThrows) {
     tio::KVCache kv;
     kv.allocate(1, 4, 8, false);

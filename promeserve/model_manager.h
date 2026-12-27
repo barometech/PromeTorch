@@ -54,6 +54,12 @@ public:
     }
 
     void set_use_fp16_weights(bool v) { use_fp16_weights_ = v; }
+    // Ячейки батчевого декода: -1 — авто (16 на CUDA, выключено на процессоре,
+    // где шаг не ускоряется), 0 — выключено, N — N ячеек на любом устройстве.
+    void set_batch(int slots, int64_t ctx) {
+        batch_slots_ = slots;
+        batch_ctx_ = ctx;
+    }
     bool use_fp16_weights() const { return use_fp16_weights_; }
 
     // ========================================================================
@@ -320,6 +326,15 @@ public:
                 }
             }
 #endif
+            {
+                const int want = batch_slots_ < 0 ? (use_cuda_ ? 16 : 0) : batch_slots_;
+                if (want > 0) {
+                    const int got = model->batch_init(want, batch_ctx_);
+                    std::cout << "[ModelManager] concurrent requests: "
+                              << (got > 0 ? std::to_string(got) : std::string("1 (batching off)"))
+                              << std::endl;
+                }
+            }
         } catch (const std::exception& e) {
             std::cerr << "[ModelManager] Failed to load model: " << e.what() << std::endl;
             res.status = LoadStatus::Failed;
@@ -403,6 +418,8 @@ private:
     std::string loaded_alias_;   // exact request string for path-loaded models
     bool use_cuda_;
     bool use_fp16_weights_;
+    int batch_slots_ = -1;
+    int64_t batch_ctx_ = 4096;
     mutable std::mutex mutex_;   // metadata: models_, loaded_* (short sections)
     std::mutex load_mutex_;      // serializes loads; never held by readers
 };

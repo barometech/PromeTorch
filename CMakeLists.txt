@@ -735,6 +735,7 @@ if(PT_USE_CUDA)
         aten/src/ATen/cuda/CUDAInference.cu
         aten/src/ATen/cuda/FlashDecoding.cu
         aten/src/ATen/cuda/CUDAQuantGemv.cu
+        aten/src/ATen/cuda/BatchDecode.cu
         aten/src/ATen/cuda/FlashAttention.cu
         # CRITICAL: CUDAAllocator singleton must be in a .cpp file (not header)
         # to avoid DLL boundary issues on Windows. Each DLL must use the SAME
@@ -768,6 +769,8 @@ if(PT_USE_CUDA)
         CUDA::cudart
         CUDA::cublas
     )
+    # Батчевый декод GGUF (BatchDecode.cu, WMMA) — только в сборке CUDA, не ROCm.
+    target_compile_definitions(aten_cuda PUBLIC PT_BATCH_DECODE)
 
     # Link cuDNN if available
     if(PT_USE_CUDNN AND cuDNN_FOUND)
@@ -1853,6 +1856,22 @@ if(PT_BUILD_TESTS)
         target_link_libraries(gguf_inference_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
     gtest_discover_tests(gguf_inference_tests)
+
+    # Раскладка квантов батчевого декода GGUF (QuantBlocks.cuh) против эталонной
+    # деквантизации — на процессоре, видеокарта не нужна.
+    add_executable(quant_blocks_tests test/cpp/test_quant_blocks.cpp)
+    target_include_directories(quant_blocks_tests PRIVATE )
+    target_link_libraries(quant_blocks_tests PRIVATE GTest::gtest GTest::gtest_main)
+    gtest_discover_tests(quant_blocks_tests)
+
+    # Ядра батчевого декода на видеокарте против эталона на процессоре
+    # (без видеокарты тесты пропускаются).
+    if(PT_USE_CUDA AND NOT PT_USE_ROCM)
+        add_executable(batch_decode_cuda_tests test/cpp/test_batch_decode_cuda.cpp)
+        target_include_directories(batch_decode_cuda_tests PRIVATE ${PROJECT_SOURCE_DIR})
+        target_link_libraries(batch_decode_cuda_tests PRIVATE aten_cuda GTest::gtest GTest::gtest_main)
+        gtest_discover_tests(batch_decode_cuda_tests)
+    endif()
 
     # DeepSpeed-style wrappers (CPU offload, 1F1B pipeline, ZeRO-3).
     # Gated behind PT_BUILD_DEEPSPEED_TESTS (default OFF) — partial from killed

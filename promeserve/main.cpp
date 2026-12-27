@@ -50,6 +50,8 @@ void print_usage(const char* argv0) {
     std::cout << "  --queue-depth N     Max queued requests (default: 128; excess returns 503)" << std::endl;
     std::cout << "  --timeout-ms MS     Per-request generation timeout (default: 60000)" << std::endl;
     std::cout << "  --fp16-weights      Dequant Q4_K -> FP16 at load; cuBLAS HGEMV decode (CUDA only)" << std::endl;
+    std::cout << "  --parallel N        Concurrent requests per model (batched decode; default: 16 on CUDA, 1 on CPU; 0 = one at a time)" << std::endl;
+    std::cout << "  --ctx N             KV positions per concurrent request (default: 4096, capped by the model)" << std::endl;
     std::cout << "  --help              Show this help" << std::endl;
     std::cout << std::endl;
     std::cout << "API endpoints (Ollama-compatible):" << std::endl;
@@ -94,6 +96,10 @@ int main(int argc, char* argv[]) {
             device = "cpu";
         } else if (arg == "--cuda" || arg == "--gpu") {
             device = "cuda";
+        } else if (arg == "--parallel" && i + 1 < argc) {
+            cfg.parallel = std::atoi(argv[++i]);
+        } else if (arg == "--ctx" && i + 1 < argc) {
+            cfg.ctx_per_request = std::atoll(argv[++i]);
         } else if (arg == "--fp16-weights" || arg == "--fp16_weights") {
             fp16_weights = true;
         } else {

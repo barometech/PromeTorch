@@ -142,3 +142,15 @@ EXPORTS
 ?allocate@CUDACachingAllocator@cuda@c10@@UEAA?AVDataPtr@3@_K@Z
 ?get@CUDACachingAllocator@cuda@c10@@SAAEAV123@XZ
 ?raw_deallocate@CUDACachingAllocator@cuda@c10@@UEAAXPEAX@Z
+?batch_flash_num_splits@cuda@at@@YAHH@Z
+?batched_quant_init@cuda@at@@YAXXZ
+?batched_quant_max_batch@cuda@at@@YAHXZ
+?batched_quant_supported@cuda@at@@YA_NI_J@Z
+?batched_quant_workspace_floats@cuda@at@@YA_JH_J0@Z
+?launch_batch_bias_add@cuda@at@@YAXPEAMPEBMHHPEAUCUstream_st@@@Z
+?launch_batch_embedding@cuda@at@@YAXPEBMPEAMPEBHHHPEAUCUstream_st@@@Z
+?launch_batch_flash_decode@cuda@at@@YAXPEBMPEBQEBM1PEBH2PEAM333HHHHHMPEAUCUstream_st@@@Z
+?launch_batch_penalty_argmax@cuda@at@@YAXPEAMHHPEBH1PEBMHPEAHPEAUCUstream_st@@@Z
+?launch_batch_qknorm_rope_kvwrite@cuda@at@@YAXPEAM0PEBM11PEBQEAM2PEBH3HHHHMM_N4MPEAUCUstream_st@@@Z
+?launch_batch_x_to_half@cuda@at@@YAXPEBMPEAXHHPEAUCUstream_st@@@Z
+?launch_batched_quant_matmul@cuda@at@@YA_NIPEBX_J0PEAM21HHH_NPEAUCUstream_st@@@Z

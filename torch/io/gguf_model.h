@@ -518,7 +518,13 @@ struct KVCache {
         }
     }
 
-    void allocate(int64_t num_layers, int64_t max_seq_len, int64_t kv_dim, bool use_cuda) {
+    // with_fp16 = false — без копии кэша в fp16 (её читает только одиночный
+    // декод без CUDA Graph; ячейки батчевого декода её не используют).
+    void allocate(int64_t num_layers, int64_t max_seq_len, int64_t kv_dim, bool use_cuda,
+                  bool with_fp16 = true) {
+#ifdef PT_USE_CUDA
+        free_fp16();   // повторное выделение раньше теряло прежние fp16-буферы
+#endif
         max_seq = max_seq_len;
         kv_dim_ = kv_dim;
         key_cache.resize(num_layers);
@@ -538,7 +544,7 @@ struct KVCache {
 
         // Allocate FP16 KV cache for CUDA decode (halves attention bandwidth)
 #ifdef PT_USE_CUDA
-        if (use_cuda) {
+        if (use_cuda && with_fp16) {
             // FP16 KV cache allocation (attention memory bandwidth reduction).
             // Decode path uses graph-compatible FP32 flash_decode (reads d_past_len from device) —
             // FP16 flag gates the fp16-reading kernel which is currently used for prefill only.
@@ -558,6 +564,16 @@ struct KVCache {
         allocated = true;
         seq_len = 0;
     }
+
+#ifdef PT_USE_CUDA
+    void free_fp16() {
+        for (void*& p : key_cache_fp16) if (p) { cudaFree(p); p = nullptr; }
+        for (void*& p : value_cache_fp16) if (p) { cudaFree(p); p = nullptr; }
+        key_cache_fp16.clear();
+        value_cache_fp16.clear();
+        use_fp16_kv = false;
+    }
+#endif
 
     // Append new K/V rows at current seq_len offset (no reallocation!)
     void append(int64_t layer_idx, const Tensor& new_k, const Tensor& new_v, bool use_cuda) {
@@ -1091,6 +1107,11 @@ public:
         f(d_token_id_); f(d_past_len_);
         if (h_past_len_pinned_) { cudaFreeHost(h_past_len_pinned_); h_past_len_pinned_ = nullptr; }
         if (h_token_id_pinned_) { cudaFreeHost(h_token_id_pinned_); h_token_id_pinned_ = nullptr; }
+        batch_free_();
+#ifdef PT_BATCH_DECODE
+        prefill_bq_free_();
+#endif
+        kv_cache.free_fp16();
         invalidate_graph();
         if (decode_stream_) { cudaStreamDestroy(decode_stream_); decode_stream_ = nullptr; }
     }
@@ -3690,6 +3711,803 @@ public:
         }
     }
 #endif
+
+    // ========================================================================
+    // Батчевый декод (PromeServe: одновременные запросы)
+    // ========================================================================
+    // Ячейки (slots): у каждого запроса свой KV-кэш на ctx позиций. Промпт
+    // считается обычным forward() в кэш ячейки (batch_prefill), затем шаг идёт
+    // сразу для всех активных запросов (batch_decode): веса каждого слоя
+    // читаются один раз на шаг, а не по разу на запрос.
+    //   B == 1 — прежний одиночный декод forward_decode (его ядра и CUDA Graph)
+    //            над кэшем ячейки: скорость одного потока не меняется;
+    //   B >= 2 — ядра BatchDecode.cu, свой CUDA Graph на каждое B.
+    // Ядро умножения при загрузке сверяется с одиночными GEMV на настоящих
+    // весах (batch_self_check_); тип весов, не прошедший сверку, считается
+    // построчно прежними ядрами.
+    // На процессоре — те же ячейки и тот же интерфейс, шаг считается по
+    // запросу прежним одиночным декодом (одновременность без ускорения;
+    // PromeServe включает его только по явному --parallel).
+public:
+    struct BatchDecodeState {
+        int S = 0;                 // ячеек
+        int64_t ctx = 0;           // позиций в ячейке
+        std::vector<KVCache> slots;
+        int last_B = 0;
+        bool ready = false;
+        std::vector<float> host_logits;        // процессор: [S, V]
+#ifdef PT_BATCH_DECODE
+        float** d_k_tab = nullptr; // [L * S] указатели на кэш K ячеек по слоям
+        float** d_v_tab = nullptr;
+        int* d_io = nullptr;       // [3 * S]: токены, ячейки, позиции шага
+        int* h_io = nullptr;       // то же в закреплённой памяти
+        int* d_argmax = nullptr;
+        int* h_argmax = nullptr;
+        int* d_pen_tok = nullptr;  // [S * pen_max]
+        int* d_pen_cnt = nullptr;
+        float* d_pen = nullptr;
+        int* h_pen_tok = nullptr;
+        int* h_pen_cnt = nullptr;
+        float* h_pen = nullptr;
+        int pen_max = 0;
+        float* h_row = nullptr;    // [V] строка логитов для выборки с температурой
+        float* x[2] = {nullptr, nullptr};
+        float* normed = nullptr;
+        float* q = nullptr;
+        float* k = nullptr;
+        float* v = nullptr;
+        float* attn = nullptr;
+        float* attn_proj = nullptr;
+        float* h = nullptr;
+        float* gate = nullptr;
+        float* up = nullptr;
+        float* silu = nullptr;
+        float* down = nullptr;
+        float* logits = nullptr;
+        float* tmp = nullptr;
+        void* xh = nullptr;        // fp16 [ceil16(S), max K]
+        float* ws = nullptr;       // части split-K
+        int64_t ws_floats = 0;
+        float* fd_O = nullptr;
+        float* fd_L = nullptr;
+        float* fd_M = nullptr;
+        cudaStream_t stream = nullptr;
+        std::vector<cudaGraphExec_t> graphs;   // по B
+        std::vector<int> warm;                 // прогонов без графа по B
+        const float* last_logits = nullptr;    // логиты последнего шага на карте
+#endif
+    };
+    BatchDecodeState batch_;
+    int legacy_graph_slot_ = -1;   // ячейка, для которой записан граф forward_decode
+
+    bool batch_decode_supported(std::string* why = nullptr) const {
+        auto no = [&](const char* r) {
+            if (why) *why = r;
+            return false;
+        };
+        if (tp_.enabled) return no("tensor parallel");
+        if (!use_cuda_) return true;   // процессор: шаг — прежний одиночный декод по ячейкам
+#ifndef PT_BATCH_DECODE
+        return no("this build has no batched CUDA decode");
+#endif
+        if (config.is_mla) return no("MLA (deepseek2) models use the single-request path");
+        if (!token_embedding.defined() && !emb_gpu_.defined()) return no("no embedding table");
+        if (config.num_kv_heads <= 0 || config.num_heads % config.num_kv_heads != 0)
+            return no("heads are not divisible by KV heads");
+        auto on_gpu = [](const QuantizedWeight& q, const Tensor& f) {
+            return (q.valid && q.gpu_data) || (f.defined() && f.is_cuda());
+        };
+        for (const auto& L : layers) {
+            if (L.is_moe_layer) return no("MoE layers use the single-request path");
+            if (!on_gpu(L.q_attn_q, L.attn_q) || !on_gpu(L.q_attn_k, L.attn_k) ||
+                !on_gpu(L.q_attn_v, L.attn_v) || !on_gpu(L.q_attn_output, L.attn_output) ||
+                !on_gpu(L.q_ffn_gate, L.ffn_gate) || !on_gpu(L.q_ffn_up, L.ffn_up) ||
+                !on_gpu(L.q_ffn_down, L.ffn_down))
+                return no("a layer weight is not on the GPU");
+        }
+        if (!((q_output_weight.valid && q_output_weight.gpu_data) || lm_head_fp16_ ||
+              (output_weight.defined() && output_weight.is_cuda())))
+            return no("the output projection is not on the GPU");
+        return true;
+    }
+
+    int batch_slots() const { return batch_.ready ? batch_.S : 0; }
+    int64_t batch_ctx() const { return batch_.ctx; }
+    int64_t batch_slot_len(int slot) const { return batch_.slots[slot].seq_len; }
+    void batch_slot_reset(int slot) { batch_.slots[slot].seq_len = 0; }
+
+    // Выделить want_slots ячеек по ctx позиций (меньше, если не хватает памяти:
+    // остаётся не меньше 3 ГБ на префилл). Возвращает число ячеек, 0 — батч выключен.
+    int batch_init(int want_slots, int64_t ctx) {
+        batch_free_();
+        std::string why;
+        if (!batch_decode_supported(&why)) {
+            std::cerr << "[Batch] off: " << why << std::endl;
+            return 0;
+        }
+        if (want_slots < 1) return 0;
+        if (want_slots > 64) want_slots = 64;   // предел ядра батчевого умножения (4 плитки по 16)
+        if (config.context_length > 0 && ctx > config.context_length) ctx = config.context_length;
+        if (ctx < 16) ctx = 16;
+
+        const int64_t L = config.num_layers, H = config.hidden_size;
+        const int64_t nh = config.num_heads, hd = config.head_dim;
+        const int64_t q_dim = nh * hd, kv_dim = config.num_kv_heads * hd;
+        const int64_t inter = config.intermediate_size, V = config.vocab_size;
+
+        if (!use_cuda_) {
+            auto& bs = batch_;
+            bs.S = want_slots;
+            bs.ctx = ctx;
+            bs.slots.resize(want_slots);
+            for (int s = 0; s < want_slots; ++s) bs.slots[s].allocate(L, ctx, kv_dim, false);
+            bs.host_logits.assign(static_cast<size_t>(want_slots) * V, 0.0f);
+            bs.ready = true;
+            std::cout << "[Batch] CPU: " << want_slots << " slots x " << ctx << " positions" << std::endl;
+            return want_slots;
+        }
+#ifdef PT_BATCH_DECODE
+        if (!scratch_.allocated) scratch_.allocate(config);
+        if (!emb_gpu_.defined() && token_embedding.defined()) {
+            emb_gpu_ = at::empty_cuda({config.vocab_size, H});
+            cudaMemcpy(emb_gpu_.mutable_data_ptr<float>(), token_embedding.data_ptr<float>(),
+                       config.vocab_size * H * sizeof(float), cudaMemcpyHostToDevice);
+        }
+
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const int64_t per_slot = L * 2 * ctx * kv_dim * static_cast<int64_t>(sizeof(float));
+        const int64_t reserve = std::max<int64_t>(int64_t(3) << 30, static_cast<int64_t>(total_b / 20));
+        const int64_t room = static_cast<int64_t>(free_b) - reserve;
+        int S = want_slots;
+        if (room < per_slot) S = 0;
+        else if (room / per_slot < S) S = static_cast<int>(room / per_slot);
+        if (S < 1) {
+            std::cerr << "[Batch] off: not enough GPU memory for one slot of " << ctx
+                      << " positions (" << (per_slot >> 20) << " MB)" << std::endl;
+            return 0;
+        }
+
+        auto& bs = batch_;
+        bs.S = S;
+        bs.ctx = ctx;
+        bs.slots.resize(S);
+        // Оценка по свободной памяти не учитывает дробление: если ячейка не
+        // выделилась, оставляем выделенные минус одну (запас на префилл), а
+        // кэш распределителя отдаём драйверу. Раньше --parallel 64 ронял
+        // загрузку модели и держал ~78 ГБ в кэше упавшего процесса.
+        int made = 0;
+        try {
+            for (int s = 0; s < S; ++s) {
+                bs.slots[s].allocate(L, ctx, kv_dim, true, /*with_fp16=*/false);
+                ++made;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[Batch] slot " << made << " of " << S << " not allocated: " << e.what() << std::endl;
+        }
+        if (made < S) {
+            S = made > 1 ? made - 1 : 0;
+            bs.slots.resize(S);
+            c10::cuda::CUDACachingAllocator::get().empty_cache();
+            cudaGetLastError();
+            if (S < 1) {
+                std::cerr << "[Batch] off: no GPU memory for KV slots" << std::endl;
+                batch_free_();
+                return 0;
+            }
+            bs.S = S;
+        }
+
+        bool ok = true;
+        auto dm = [&](auto*& p, size_t bytes) {
+            if (cudaMalloc(reinterpret_cast<void**>(&p), bytes) != cudaSuccess) { p = nullptr; ok = false; }
+        };
+        auto hm = [&](auto*& p, size_t bytes) {
+            if (cudaHostAlloc(reinterpret_cast<void**>(&p), bytes, cudaHostAllocDefault) != cudaSuccess) {
+                p = nullptr;
+                ok = false;
+            }
+        };
+        std::vector<float*> hk(L * S), hv(L * S);
+        for (int64_t l = 0; l < L; ++l)
+            for (int s = 0; s < S; ++s) {
+                hk[l * S + s] = bs.slots[s].key_cache[l].mutable_data_ptr<float>();
+                hv[l * S + s] = bs.slots[s].value_cache[l].mutable_data_ptr<float>();
+            }
+        dm(bs.d_k_tab, L * S * sizeof(float*));
+        dm(bs.d_v_tab, L * S * sizeof(float*));
+        if (ok) {
+            cudaMemcpy(bs.d_k_tab, hk.data(), L * S * sizeof(float*), cudaMemcpyHostToDevice);
+            cudaMemcpy(bs.d_v_tab, hv.data(), L * S * sizeof(float*), cudaMemcpyHostToDevice);
+        }
+        dm(bs.d_io, 3 * S * sizeof(int));
+        hm(bs.h_io, 3 * S * sizeof(int));
+        dm(bs.d_argmax, S * sizeof(int));
+        hm(bs.h_argmax, S * sizeof(int));
+        bs.pen_max = static_cast<int>(ctx);
+        dm(bs.d_pen_tok, static_cast<size_t>(S) * bs.pen_max * sizeof(int));
+        hm(bs.h_pen_tok, static_cast<size_t>(S) * bs.pen_max * sizeof(int));
+        dm(bs.d_pen_cnt, S * sizeof(int));
+        hm(bs.h_pen_cnt, S * sizeof(int));
+        dm(bs.d_pen, S * sizeof(float));
+        hm(bs.h_pen, S * sizeof(float));
+        hm(bs.h_row, V * sizeof(float));
+        const size_t fS = static_cast<size_t>(S) * sizeof(float);
+        dm(bs.x[0], fS * H);
+        dm(bs.x[1], fS * H);
+        dm(bs.normed, fS * H);
+        dm(bs.q, fS * q_dim);
+        dm(bs.k, fS * kv_dim);
+        dm(bs.v, fS * kv_dim);
+        dm(bs.attn, fS * q_dim);
+        dm(bs.attn_proj, fS * H);
+        dm(bs.h, fS * H);
+        dm(bs.gate, fS * inter);
+        dm(bs.up, fS * inter);
+        dm(bs.silu, fS * inter);
+        dm(bs.down, fS * H);
+        dm(bs.logits, fS * V);
+        const int64_t maxN = std::max<int64_t>({H, q_dim, kv_dim, inter, V});
+        dm(bs.tmp, maxN * sizeof(float));
+        const int64_t maxK = std::max<int64_t>({H, q_dim, inter});
+        const int64_t Spad = (S + 15) / 16 * 16;
+        dm(bs.xh, Spad * maxK * 2);
+        int64_t wsf = 0;
+        for (auto kn : {std::pair<int64_t, int64_t>{H, q_dim}, {H, kv_dim}, {q_dim, H},
+                        {H, inter}, {inter, H}, {H, V}})
+            wsf = std::max(wsf, at::cuda::batched_quant_workspace_floats(S, kn.first, kn.second));
+        bs.ws_floats = wsf;
+        if (wsf > 0) dm(bs.ws, wsf * sizeof(float));
+        const int64_t splits = at::cuda::batch_flash_num_splits(static_cast<int>(ctx));
+        dm(bs.fd_O, fS * splits * nh * hd);
+        dm(bs.fd_L, fS * splits * nh);
+        dm(bs.fd_M, fS * splits * nh);
+        if (cudaStreamCreate(&bs.stream) != cudaSuccess) { bs.stream = nullptr; ok = false; }
+        cudaError_t le = cudaGetLastError();
+        if (!ok || le != cudaSuccess) {
+            std::cerr << "[Batch] off: GPU allocation failed ("
+                      << (le != cudaSuccess ? cudaGetErrorString(le) : "cudaMalloc") << ")" << std::endl;
+            batch_free_();
+            return 0;
+        }
+        bs.graphs.assign(S + 1, nullptr);
+        bs.warm.assign(S + 1, 0);
+        at::cuda::batched_quant_init();
+        invalidate_graph();
+        legacy_graph_slot_ = -1;
+        batch_self_check_();
+        bs.ready = true;
+        std::cout << "[Batch] " << S << " slots x " << ctx << " positions, KV cache "
+                  << ((S * per_slot) >> 20) << " MB" << std::endl;
+        return S;
+#else
+        (void)H; (void)nh; (void)hd; (void)q_dim; (void)inter;
+        return 0;
+#endif
+    }
+
+    // Промпт в ячейку slot (с нуля). Возвращает логиты последней позиции (CPU, [V]).
+    Tensor batch_prefill(int slot, const std::vector<int64_t>& tokens) {
+        auto& bs = batch_;
+        if (!bs.ready || slot < 0 || slot >= bs.S)
+            throw std::runtime_error("GGUFModel::batch_prefill: bad slot " + std::to_string(slot));
+        if (static_cast<int64_t>(tokens.size()) > bs.ctx)
+            throw std::runtime_error("GGUFModel::batch_prefill: prompt longer than the slot");
+        std::swap(kv_cache, bs.slots[slot]);
+        kv_cache.seq_len = 0;
+        Tensor logits;
+        try {
+            if (!use_cuda_ && use_quant_gemv_) {
+                // как run_generation_ на процессоре: быстрый одиночный декод по токену
+                for (int64_t t : tokens) logits = forward_decode_cpu(t);
+            } else {
+                logits = forward(tokens, true);
+            }
+        } catch (...) {
+            std::swap(kv_cache, bs.slots[slot]);
+            bs.slots[slot].seq_len = 0;
+            throw;
+        }
+        std::swap(kv_cache, bs.slots[slot]);
+        return get_row(logits, logits.size(0) - 1);
+    }
+
+    // Один шаг для B запросов: tokens[b] пишется в ячейку slot_ids[b] на её
+    // текущую позицию. Логиты остаются на карте (batch_argmax / batch_logits_row).
+    void batch_decode(const int* tokens, const int* slot_ids, int B) {
+        auto& bs = batch_;
+        if (!bs.ready || B < 1 || B > bs.S)
+            throw std::runtime_error("GGUFModel::batch_decode: bad batch size " + std::to_string(B));
+        for (int b = 0; b < B; ++b) {
+            const int s = slot_ids[b];
+            if (s < 0 || s >= bs.S) throw std::runtime_error("GGUFModel::batch_decode: bad slot");
+            for (int c = 0; c < b; ++c)
+                if (slot_ids[c] == s) throw std::runtime_error("GGUFModel::batch_decode: slot repeated");
+            bs.slots[s].check_capacity(1, "GGUFModel::batch_decode");
+            if (tokens[b] < 0 || tokens[b] >= config.vocab_size)
+                throw std::runtime_error("GGUFModel::batch_decode: token id out of range");
+        }
+        if (!use_cuda_) {
+            const int64_t V = config.vocab_size;
+            for (int b = 0; b < B; ++b) {
+                const int s = slot_ids[b];
+                std::swap(kv_cache, bs.slots[s]);
+                Tensor lg;
+                try {
+                    if (use_quant_gemv_) {
+                        lg = forward_decode_cpu(tokens[b]);
+                    } else {
+                        std::vector<int64_t> one = {static_cast<int64_t>(tokens[b])};
+                        lg = forward(one, true);
+                    }
+                } catch (...) {
+                    std::swap(kv_cache, bs.slots[s]);
+                    throw;
+                }
+                std::swap(kv_cache, bs.slots[s]);
+                Tensor row = get_row(lg.dim() == 2 ? lg : lg.unsqueeze(0), (lg.dim() == 2 ? lg.size(0) : 1) - 1);
+                std::memcpy(bs.host_logits.data() + static_cast<size_t>(b) * V, row.data_ptr<float>(),
+                            V * sizeof(float));
+            }
+            bs.last_B = B;
+            return;
+        }
+#ifdef PT_BATCH_DECODE
+        // PT_BATCH_B1=1 — одиночный запрос тоже ядрами батча (для замера).
+        static const bool b1_batched = [] {
+            const char* e = std::getenv("PT_BATCH_B1");
+            return e && e[0] == '1';
+        }();
+        if (B == 1 && !b1_batched) {
+            const int s = slot_ids[0];
+            std::swap(kv_cache, bs.slots[s]);
+            if (legacy_graph_slot_ != s) {
+                invalidate_graph();
+                legacy_graph_slot_ = s;
+            }
+            try {
+                forward_decode(tokens[0]);
+            } catch (...) {
+                std::swap(kv_cache, bs.slots[s]);
+                invalidate_graph();
+                legacy_graph_slot_ = -1;
+                throw;
+            }
+            std::swap(kv_cache, bs.slots[s]);
+            bs.last_logits = scratch_.buf_logits.data_ptr<float>();
+            bs.last_B = 1;
+            return;
+        }
+
+        int* io = bs.h_io;
+        for (int b = 0; b < B; ++b) {
+            io[b] = tokens[b];
+            io[bs.S + b] = slot_ids[b];
+            io[2 * bs.S + b] = static_cast<int>(bs.slots[slot_ids[b]].seq_len);
+        }
+        cudaStream_t s = bs.stream;
+        cudaMemcpyAsync(bs.d_io, io, 3 * bs.S * sizeof(int), cudaMemcpyHostToDevice, s);
+        static const bool no_graph = [] {
+            const char* e = std::getenv("PT_NO_GRAPH");
+            return e && e[0] == '1';
+        }();
+        if (bs.graphs[B]) {
+            cudaGraphLaunch(bs.graphs[B], s);
+        } else if (!no_graph && bs.warm[B] >= 1) {
+            cublasSetStream(at::cuda::CuBLASHandle::get(), s);
+            bool captured = false;
+            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                batch_step_(B, s);
+                cudaGraph_t g = nullptr;
+                if (cudaStreamEndCapture(s, &g) == cudaSuccess && g) {
+                    if (cudaGraphInstantiate(&bs.graphs[B], g, nullptr, nullptr, 0) == cudaSuccess) {
+                        captured = true;
+                    } else {
+                        bs.graphs[B] = nullptr;
+                    }
+                    cudaGraphDestroy(g);
+                }
+            }
+            if (captured) {
+                cudaGraphLaunch(bs.graphs[B], s);
+            } else {
+                cudaGetLastError();
+                std::cerr << "[Batch] CUDA Graph capture failed for B=" << B << ", running eagerly" << std::endl;
+                bs.warm[B] = -1000000;   // больше не пытаться
+                batch_step_(B, s);
+            }
+        } else {
+            batch_step_(B, s);
+            ++bs.warm[B];
+        }
+        for (int b = 0; b < B; ++b) bs.slots[slot_ids[b]].seq_len += 1;
+        bs.last_logits = bs.logits;
+        bs.last_B = B;
+#endif
+    }
+
+    // Штраф повторов (как apply_repeat_penalty: pen[b] — уникальные токены окна,
+    // penalty[b] <= 1 — без штрафа) и жадный выбор по строкам последнего шага.
+    // out[b] = argmax, -1 — все логиты NaN или -inf. Штрафованные логиты остаются
+    // на карте: строку для выборки с температурой даёт batch_logits_row.
+    void batch_argmax(int B, const std::vector<std::vector<int32_t>>& pen,
+                      const std::vector<float>& penalty, int* out) {
+        auto& bs = batch_;
+        if (B != bs.last_B || B < 1)
+            throw std::runtime_error("GGUFModel::batch_argmax: no logits for this batch");
+        if (!use_cuda_) {
+            const int64_t V = config.vocab_size;
+            for (int b = 0; b < B; ++b) {
+                float* row = bs.host_logits.data() + static_cast<size_t>(b) * V;
+                if (penalty[b] > 1.0f)
+                    for (int32_t t : pen[b])
+                        if (t >= 0 && t < V) row[t] = row[t] > 0 ? row[t] / penalty[b] : row[t] * penalty[b];
+                int64_t best = -1;
+                for (int64_t i = 0; i < V; ++i) {
+                    if (std::isnan(row[i])) continue;
+                    if (best < 0 || row[i] > row[best]) best = i;
+                }
+                if (best >= 0 && row[best] == -std::numeric_limits<float>::infinity()) best = -1;
+                out[b] = static_cast<int>(best);
+            }
+            return;
+        }
+#ifdef PT_BATCH_DECODE
+        if (!bs.last_logits)
+            throw std::runtime_error("GGUFModel::batch_argmax: no logits for this batch");
+        cudaStream_t s = bs.stream;
+        const int V = static_cast<int>(config.vocab_size);
+        for (int b = 0; b < B; ++b) {
+            const int cnt = static_cast<int>(std::min<size_t>(pen[b].size(), static_cast<size_t>(bs.pen_max)));
+            if (cnt > 0) {
+                std::memcpy(bs.h_pen_tok + static_cast<size_t>(b) * bs.pen_max, pen[b].data(), cnt * sizeof(int));
+                cudaMemcpyAsync(bs.d_pen_tok + static_cast<size_t>(b) * bs.pen_max,
+                                bs.h_pen_tok + static_cast<size_t>(b) * bs.pen_max, cnt * sizeof(int),
+                                cudaMemcpyHostToDevice, s);
+            }
+            bs.h_pen_cnt[b] = cnt;
+            bs.h_pen[b] = penalty[b];
+        }
+        cudaMemcpyAsync(bs.d_pen_cnt, bs.h_pen_cnt, B * sizeof(int), cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(bs.d_pen, bs.h_pen, B * sizeof(float), cudaMemcpyHostToDevice, s);
+        at::cuda::launch_batch_penalty_argmax(const_cast<float*>(bs.last_logits), B, V, bs.d_pen_tok,
+                                              bs.d_pen_cnt, bs.d_pen, bs.pen_max, bs.d_argmax, s);
+        cudaMemcpyAsync(bs.h_argmax, bs.d_argmax, B * sizeof(int), cudaMemcpyDeviceToHost, s);
+        cudaError_t e = cudaStreamSynchronize(s);
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string("GGUFModel::batch_argmax: CUDA error: ") + cudaGetErrorString(e));
+        for (int b = 0; b < B; ++b) out[b] = bs.h_argmax[b];
+#endif
+    }
+
+    // Строка b логитов последнего шага (после штрафа batch_argmax) на процессоре.
+    Tensor batch_logits_row(int b) {
+        auto& bs = batch_;
+        const int64_t V = config.vocab_size;
+        Tensor r = at::empty({V});
+        if (!use_cuda_) {
+            std::memcpy(r.mutable_data_ptr<float>(), bs.host_logits.data() + static_cast<size_t>(b) * V,
+                        V * sizeof(float));
+            return r;
+        }
+#ifdef PT_BATCH_DECODE
+        cudaMemcpyAsync(bs.h_row, bs.last_logits + static_cast<int64_t>(b) * V, V * sizeof(float),
+                        cudaMemcpyDeviceToHost, bs.stream);
+        cudaStreamSynchronize(bs.stream);
+        std::memcpy(r.mutable_data_ptr<float>(), bs.h_row, V * sizeof(float));
+#endif
+        return r;
+    }
+
+private:
+#ifdef PT_BATCH_DECODE
+    // y (=|+=) W x для B строк. x_half — в bs.xh уже лежит x в fp16.
+    // Возвращает, лежит ли x в bs.xh после вызова.
+    bool bmm_(const QuantizedWeight& qw, const Tensor& fw, const float* x, bool x_half, float* y,
+              int64_t K, int64_t N, int B, bool acc, cudaStream_t s) {
+        auto& bs = batch_;
+        if (qw.cols == K && qw.rows == N && bq_type_ok_(qw)) {
+            if (!x_half) at::cuda::launch_batch_x_to_half(x, bs.xh, B, static_cast<int>(K), s);
+            if (at::cuda::launch_batched_quant_matmul(qw.quant_type, qw.gpu_data, qw.row_stride_bytes, bs.xh,
+                                                      y, bs.ws, bs.ws_floats, B, static_cast<int>(K),
+                                                      static_cast<int>(N), acc, s))
+                return true;
+            x_half = true;
+        }
+        for (int b = 0; b < B; ++b) {
+            const float* xb = x + static_cast<int64_t>(b) * K;
+            float* yb = y + static_cast<int64_t>(b) * N;
+            if (acc) {
+                gemv_scratch(qw, fw, xb, bs.tmp, N, s);
+                at::cuda::launch_add(yb, bs.tmp, yb, N, s);
+            } else {
+                gemv_scratch(qw, fw, xb, yb, N, s);
+            }
+        }
+        return x_half;
+    }
+
+    // Шаг для B >= 2 строк (порядок операций — как в forward_decode).
+    void batch_step_(int B, cudaStream_t s) {
+        auto& bs = batch_;
+        const int64_t H = config.hidden_size, nh = config.num_heads, nkv = config.num_kv_heads;
+        const int64_t hd = config.head_dim, q_dim = nh * hd, kv_dim = nkv * hd;
+        const int64_t inter = config.intermediate_size, V = config.vocab_size;
+        const float eps = config.rms_norm_eps;
+        const bool add_one = config.gemma_norm_add_one;
+        const int* d_tokens = bs.d_io;
+        const int* d_slots = bs.d_io + bs.S;
+        const int* d_pos = bs.d_io + 2 * bs.S;
+
+        at::cuda::launch_batch_embedding(emb_gpu_.data_ptr<float>(), bs.x[0], d_tokens, B,
+                                         static_cast<int>(H), s);
+        if (config.scale_embeddings) {
+            const float sc = std::sqrt(static_cast<float>(H));
+            at::cuda::launch_mul_scalar(bs.x[0], sc, bs.x[0], B * H, s);
+        }
+
+        float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        scale *= config.rope_attn_factor * config.rope_attn_factor;
+
+        int cur = 0;
+        for (int64_t i = 0; i < config.num_layers; ++i) {
+            const auto& layer = layers[i];
+            float* x = bs.x[cur];
+
+            at::cuda::launch_rms_norm(x, layer.attn_norm.data_ptr<float>(), bs.normed, B,
+                                      static_cast<int>(H), eps, add_one, s);
+            bool xh = bmm_(layer.q_attn_q, layer.attn_q, bs.normed, false, bs.q, H, q_dim, B, false, s);
+            xh = bmm_(layer.q_attn_k, layer.attn_k, bs.normed, xh, bs.k, H, kv_dim, B, false, s);
+            bmm_(layer.q_attn_v, layer.attn_v, bs.normed, xh, bs.v, H, kv_dim, B, false, s);
+            if (layer.attn_q_bias.defined()) {
+                at::cuda::launch_batch_bias_add(bs.q, layer.attn_q_bias.data_ptr<float>(), B,
+                                                static_cast<int>(q_dim), s);
+                at::cuda::launch_batch_bias_add(bs.k, layer.attn_k_bias.data_ptr<float>(), B,
+                                                static_cast<int>(kv_dim), s);
+                at::cuda::launch_batch_bias_add(bs.v, layer.attn_v_bias.data_ptr<float>(), B,
+                                                static_cast<int>(kv_dim), s);
+            }
+
+            at::cuda::launch_batch_qknorm_rope_kvwrite(
+                bs.q, bs.k, bs.v,
+                layer.attn_q_norm.defined() ? layer.attn_q_norm.data_ptr<float>() : nullptr,
+                layer.attn_q_norm.defined() ? layer.attn_k_norm.data_ptr<float>() : nullptr,
+                bs.d_k_tab + i * bs.S, bs.d_v_tab + i * bs.S, d_slots, d_pos, B,
+                static_cast<int>(nh), static_cast<int>(nkv), static_cast<int>(hd),
+                config.layer_rope_freq_base(i), eps, add_one, config.rope_neox,
+                config.layer_rope_scale(i), s);
+
+            at::cuda::launch_batch_flash_decode(
+                bs.q, const_cast<const float* const*>(bs.d_k_tab + i * bs.S),
+                const_cast<const float* const*>(bs.d_v_tab + i * bs.S), d_slots, d_pos, bs.attn,
+                bs.fd_O, bs.fd_L, bs.fd_M, B, static_cast<int>(nh), static_cast<int>(nkv),
+                static_cast<int>(hd), static_cast<int>(bs.ctx), scale, s);
+
+            if (!layer.post_attention_norm.defined()) {
+                at::cuda::launch_copy(x, bs.h, B * H, s);
+                bmm_(layer.q_attn_output, layer.attn_output, bs.attn, false, bs.h, q_dim, H, B, true, s);
+            } else {
+                bmm_(layer.q_attn_output, layer.attn_output, bs.attn, false, bs.attn_proj, q_dim, H, B,
+                     false, s);
+                at::cuda::launch_rms_norm(bs.attn_proj, layer.post_attention_norm.data_ptr<float>(),
+                                          bs.attn_proj, B, static_cast<int>(H), eps, add_one, s);
+                at::cuda::launch_add(x, bs.attn_proj, bs.h, B * H, s);
+            }
+
+            at::cuda::launch_rms_norm(bs.h, layer.ffn_norm.data_ptr<float>(), bs.normed, B,
+                                      static_cast<int>(H), eps, add_one, s);
+            xh = bmm_(layer.q_ffn_gate, layer.ffn_gate, bs.normed, false, bs.gate, H, inter, B, false, s);
+            bmm_(layer.q_ffn_up, layer.ffn_up, bs.normed, xh, bs.up, H, inter, B, false, s);
+            at::cuda::launch_silu_mul(bs.gate, bs.up, bs.silu, B * inter, config.ffn_gelu, s);
+
+            const int next = 1 - cur;
+            if (!layer.post_ffw_norm.defined()) {
+                at::cuda::launch_copy(bs.h, bs.x[next], B * H, s);
+                bmm_(layer.q_ffn_down, layer.ffn_down, bs.silu, false, bs.x[next], inter, H, B, true, s);
+            } else {
+                bmm_(layer.q_ffn_down, layer.ffn_down, bs.silu, false, bs.down, inter, H, B, false, s);
+                at::cuda::launch_rms_norm(bs.down, layer.post_ffw_norm.data_ptr<float>(), bs.down, B,
+                                          static_cast<int>(H), eps, add_one, s);
+                at::cuda::launch_add(bs.h, bs.down, bs.x[next], B * H, s);
+            }
+            cur = next;
+        }
+
+        at::cuda::launch_rms_norm(bs.x[cur], output_norm.data_ptr<float>(), bs.normed, B,
+                                  static_cast<int>(H), eps, add_one, s);
+        if (use_quant_gemv_ && q_output_weight.valid && q_output_weight.gpu_data) {
+            bmm_(q_output_weight, output_weight, bs.normed, false, bs.logits, H, V, B, false, s);
+        } else if (lm_head_fp16_) {
+            for (int b = 0; b < B; ++b)
+                at::cuda::launch_cublas_hgemv(lm_head_fp16_, bs.normed + b * H, bs.logits + b * V,
+                                              static_cast<int>(H), static_cast<int>(V),
+                                              scratch_.x_fp16_buf, scratch_.y_fp16_buf, s);
+        } else {
+            for (int b = 0; b < B; ++b)
+                at::cuda::launch_gemv(output_weight.data_ptr<float>(), bs.normed + b * H, bs.logits + b * V,
+                                      static_cast<int>(V), static_cast<int>(H), s);
+        }
+    }
+
+    // Сверка на первом весе каждого типа (до записи CUDA Graph шага).
+    void batch_self_check_() {
+        std::vector<char> seen(64, 0);
+        auto see = [&](const QuantizedWeight& q) {
+            if (q.valid && q.gpu_data && q.quant_type < 64 && !seen[q.quant_type]) {
+                seen[q.quant_type] = 1;
+                bq_type_ok_(q);
+            }
+        };
+        for (const auto& L : layers)
+            for (const QuantizedWeight* q : {&L.q_attn_q, &L.q_attn_k, &L.q_attn_v, &L.q_attn_output,
+                                             &L.q_ffn_gate, &L.q_ffn_up, &L.q_ffn_down})
+                see(*q);
+        see(q_output_weight);
+    }
+
+public:
+    // Можно ли считать вес q батчевым ядром. При первом весе каждого типа ядро
+    // сверяется с прежним одиночным GEMV на настоящих весах: 17 строк (две
+    // плитки по 16 и нулевые строки-заполнители), накопление в буфер с 1.0
+    // (проверяет и сложение частей split-K). Ошибка по норме > 3 % — тип
+    // считается прежними ядрами. PT_NO_BATCH_KERNEL=1 — не использовать ядро.
+    bool bq_type_ok_(const QuantizedWeight& q) {
+        static const bool off = [] {
+            const char* e = std::getenv("PT_NO_BATCH_KERNEL");
+            return e && e[0] == '1';
+        }();
+        if (off || !use_cuda_ || !use_quant_gemv_ || !q.valid || !q.gpu_data || q.quant_type >= 64 ||
+            !at::cuda::batched_quant_supported(q.quant_type, q.cols))
+            return false;
+        if (bq_state_.empty()) bq_state_.assign(64, 0);
+        if (bq_state_[q.quant_type] == 0) bq_state_[q.quant_type] = bq_check_(q) ? 1 : 2;
+        return bq_state_[q.quant_type] == 1;
+    }
+
+private:
+    std::vector<char> bq_state_;   // по типу GGML: 0 — не сверен, 1 — верно, 2 — откат
+
+    bool bq_check_(const QuantizedWeight& q) {
+        if (!scratch_.allocated) scratch_.allocate(config);   // q8-буфер одиночного GEMV
+        at::cuda::batched_quant_init();
+        const int B = 17;
+        const int64_t K = q.cols, N = q.rows;
+        const int t = static_cast<int>(q.quant_type);
+        std::vector<float> hx(static_cast<size_t>(B) * K), ones(static_cast<size_t>(B) * N, 1.0f);
+        uint32_t r = 12345u + t;
+        for (auto& v : hx) {
+            r = r * 1664525u + 1013904223u;
+            v = static_cast<float>(static_cast<int32_t>(r >> 8) % 2001 - 1000) / 1000.0f;
+        }
+        const int64_t wsf = at::cuda::batched_quant_workspace_floats(B, K, N);
+        float *dx = nullptr, *dyb = nullptr, *dyr = nullptr, *dws = nullptr;
+        void* dxh = nullptr;
+        bool ok = cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dyb, ones.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dyr, ones.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&dxh, 32 * K * 2) == cudaSuccess &&
+                  (wsf == 0 || cudaMalloc(&dws, wsf * sizeof(float)) == cudaSuccess);
+        double err = -1.0;
+        if (ok) {
+            cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dyb, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice);
+            at::cuda::launch_batch_x_to_half(dx, dxh, B, static_cast<int>(K), nullptr);
+            ok = at::cuda::launch_batched_quant_matmul(q.quant_type, q.gpu_data, q.row_stride_bytes, dxh, dyb,
+                                                       dws, wsf, B, static_cast<int>(K), static_cast<int>(N),
+                                                       true, nullptr);
+            for (int b = 0; b < B; ++b) gemv_scratch(q, Tensor(), dx + b * K, dyr + b * N, N, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess) ok = false;
+        }
+        if (ok) {
+            std::vector<float> yb(ones.size()), yr(ones.size());
+            cudaMemcpy(yb.data(), dyb, yb.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(yr.data(), dyr, yr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < yb.size(); ++i) {
+                const double d = (static_cast<double>(yb[i]) - 1.0) - yr[i];
+                num += d * d;
+                den += static_cast<double>(yr[i]) * yr[i];
+            }
+            err = std::sqrt(num / (den + 1e-30));
+            ok = std::isfinite(err) && err < 0.03;
+        }
+        for (void* p : {static_cast<void*>(dx), static_cast<void*>(dyb), static_cast<void*>(dyr), dxh,
+                        static_cast<void*>(dws)})
+            if (p) cudaFree(p);
+        cudaGetLastError();
+        std::cout << "[Batch] kernel check, GGML type " << t << " [" << N << " x " << K
+                  << "]: relative error " << err << (ok ? " - ok" : " - FALLBACK to per-row GEMV") << std::endl;
+        return ok;
+    }
+
+    // Префилл: промпт из M строк одним батчевым ядром — веса читаются раз на
+    // 64 строки, а не раз на строку. Вызывается из matmul_q; false — не подошло.
+    void* prefill_bq_xh_ = nullptr;
+    float* prefill_bq_ws_ = nullptr;
+    int64_t prefill_bq_xh_cap_ = 0, prefill_bq_ws_cap_ = 0;
+
+    bool prefill_batched_matmul_(const QuantizedWeight& qw, const float* x, float* y, int64_t M) {
+        if (!bq_type_ok_(qw)) return false;
+        const int64_t K = qw.cols, N = qw.rows;
+        const int64_t xneed = 64 * K * 2;
+        const int64_t wneed = at::cuda::batched_quant_workspace_floats(64, K, N);
+        if (prefill_bq_xh_cap_ < xneed) {
+            if (prefill_bq_xh_) cudaFree(prefill_bq_xh_);
+            if (cudaMalloc(&prefill_bq_xh_, xneed) != cudaSuccess) {
+                prefill_bq_xh_ = nullptr; prefill_bq_xh_cap_ = 0; cudaGetLastError(); return false;
+            }
+            prefill_bq_xh_cap_ = xneed;
+        }
+        if (prefill_bq_ws_cap_ < wneed) {
+            if (prefill_bq_ws_) cudaFree(prefill_bq_ws_);
+            if (cudaMalloc(&prefill_bq_ws_, wneed * sizeof(float)) != cudaSuccess) {
+                prefill_bq_ws_ = nullptr; prefill_bq_ws_cap_ = 0; cudaGetLastError(); return false;
+            }
+            prefill_bq_ws_cap_ = wneed;
+        }
+        for (int64_t m0 = 0; m0 < M; m0 += 64) {
+            const int Bc = static_cast<int>(std::min<int64_t>(64, M - m0));
+            at::cuda::launch_batch_x_to_half(x + m0 * K, prefill_bq_xh_, Bc, static_cast<int>(K), nullptr);
+            if (!at::cuda::launch_batched_quant_matmul(qw.quant_type, qw.gpu_data, qw.row_stride_bytes,
+                                                       prefill_bq_xh_, y + m0 * N, prefill_bq_ws_,
+                                                       prefill_bq_ws_cap_, Bc, static_cast<int>(K),
+                                                       static_cast<int>(N), false, nullptr))
+                return false;   // m0 == 0: ничего не запущено (тип проверен выше)
+        }
+        return true;
+    }
+
+    void prefill_bq_free_() {
+        if (prefill_bq_xh_) { cudaFree(prefill_bq_xh_); prefill_bq_xh_ = nullptr; }
+        if (prefill_bq_ws_) { cudaFree(prefill_bq_ws_); prefill_bq_ws_ = nullptr; }
+        prefill_bq_xh_cap_ = prefill_bq_ws_cap_ = 0;
+    }
+
+#endif  // PT_BATCH_DECODE
+
+    void batch_free_() {
+        auto& bs = batch_;
+#ifdef PT_BATCH_DECODE
+        for (auto& g : bs.graphs)
+            if (g) cudaGraphExecDestroy(g);
+        bs.graphs.clear();
+        bs.warm.clear();
+        auto f = [](auto*& p) {
+            if (p) { cudaFree(reinterpret_cast<void*>(p)); p = nullptr; }
+        };
+        auto fh = [](auto*& p) {
+            if (p) { cudaFreeHost(reinterpret_cast<void*>(p)); p = nullptr; }
+        };
+        f(bs.d_k_tab); f(bs.d_v_tab); f(bs.d_io); f(bs.d_argmax);
+        f(bs.d_pen_tok); f(bs.d_pen_cnt); f(bs.d_pen);
+        fh(bs.h_io); fh(bs.h_argmax); fh(bs.h_pen_tok); fh(bs.h_pen_cnt); fh(bs.h_pen); fh(bs.h_row);
+        f(bs.x[0]); f(bs.x[1]); f(bs.normed); f(bs.q); f(bs.k); f(bs.v); f(bs.attn);
+        f(bs.attn_proj); f(bs.h); f(bs.gate); f(bs.up); f(bs.silu); f(bs.down); f(bs.logits); f(bs.tmp);
+        f(bs.xh); f(bs.ws); f(bs.fd_O); f(bs.fd_L); f(bs.fd_M);
+        if (bs.stream) { cudaStreamDestroy(bs.stream); bs.stream = nullptr; }
+        bs.ws_floats = 0;
+        bs.last_logits = nullptr;
+        if (legacy_graph_slot_ >= 0) {
+            invalidate_graph();
+            legacy_graph_slot_ = -1;
+        }
+#endif
+        const bool had_gpu_slots = use_cuda_ && !bs.slots.empty();
+        bs.slots.clear();
+        bs.host_logits.clear();
+#ifdef PT_BATCH_DECODE
+        // ячейки — тензоры кэширующего распределителя: вернуть память драйверу,
+        // иначе её не получат cudaMalloc префилла и следующей модели
+        if (had_gpu_slots) c10::cuda::CUDACachingAllocator::get().empty_cache();
+#else
+        (void)had_gpu_slots;
+#endif
+        bs.S = 0;
+        bs.ctx = 0;
+        bs.last_B = 0;
+        bs.ready = false;
+    }
+public:
 
     // ========================================================================
     // Zero-allocation CPU decode forward (single token)
@@ -7518,6 +8336,19 @@ public:
                 launch_gemv(a.data_ptr<float>(), output.mutable_data_ptr<float>());
                 return output;
             } else {
+#ifdef PT_BATCH_DECODE
+                // Короткий промпт (M <= 64), а для типов без пути HGEMM — любой:
+                // батчевое ядро (BatchDecode.cu), веса читаются раз на 64 строки,
+                // а не раз на строку. Ядро сверено с одиночным GEMV на этих весах
+                // (bq_type_ok_). PT_NO_BATCH_PREFILL=1 — прежний путь.
+                static const bool no_bp = []{ const char* e=std::getenv("PT_NO_BATCH_PREFILL"); return e && e[0]=='1'; }();
+                static const bool all_bp = []{ const char* e=std::getenv("PT_BATCH_PREFILL_ALL"); return e && e[0]=='1'; }();
+                if (!no_bp && (M <= 64 || all_bp || !qw.is_q4k())) {
+                    auto output = at::empty_cuda({M, N}, a.dtype(), a.device().index());
+                    if (prefill_batched_matmul_(qw, a.data_ptr<float>(), output.mutable_data_ptr<float>(), M))
+                        return output;
+                }
+#endif
                 // Phase 5: prefill (M>1) — Q4_K через dequant→FP16 + cublasGemmEx
                 // HGEMM (tensor cores). Заменяет M отдельных GEMV (было ~12ms/ток
                 // TTFT: каждый вес читался M раз). PT_NO_HGEMM_PREFILL=1 — откат.

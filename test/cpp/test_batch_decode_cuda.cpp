@@ -1,0 +1,294 @@
+// ============================================================================
+// test_batch_decode_cuda.cpp — ядра батчевого декода GGUF (BatchDecode.cu)
+// против эталона на процессоре. Нужна видеокарта (без неё тесты пропускаются).
+//   * умножение квантованных весов на B строк: все типы, B от 1 до 64,
+//     N не кратное 64, части split-K, запись и накопление;
+//   * внимание по ячейкам (разные длины, пустые куски) — против softmax в double;
+//   * QK-norm + RoPE + запись в кэш — против прежнего одиночного ядра;
+//   * штраф повторов + argmax (NaN, равенства, -inf) — против процессора.
+// ============================================================================
+
+#include <gtest/gtest.h>
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "aten/src/ATen/cuda/CUDAOps.h"
+#include "aten/src/ATen/cuda/QuantBlocks.cuh"
+#include "torch/io/gguf_dequant.h"
+
+namespace qb = at::cuda::qb;
+namespace gg = torch::io::gguf;
+
+namespace {
+
+bool have_gpu() {
+    int n = 0;
+    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
+}
+
+template <typename T>
+T* dev(const std::vector<T>& h) {
+    T* p = nullptr;
+    EXPECT_EQ(cudaMalloc(&p, h.size() * sizeof(T)), cudaSuccess);
+    cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    return p;
+}
+
+template <typename T>
+std::vector<T> host(const T* p, size_t n) {
+    std::vector<T> h(n);
+    cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+    return h;
+}
+
+uint16_t rand_half(std::mt19937& rng, int emin, int emax) {
+    std::uniform_int_distribution<int> e(emin, emax), m(0, 1023), s(0, 1);
+    return static_cast<uint16_t>((s(rng) << 15) | (e(rng) << 10) | m(rng));
+}
+
+void put16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
+
+// Строка весов из K/256 суперблоков со случайными квантами и разумными масштабами.
+std::vector<uint8_t> make_row(int qt, int K, std::mt19937& rng) {
+    const int sbb = qb::sb_bytes(qt);
+    std::vector<uint8_t> row(static_cast<size_t>(K / 256) * sbb);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& x : row) x = static_cast<uint8_t>(byte(rng));
+    for (int s = 0; s < K / 256; ++s) {
+        uint8_t* b = row.data() + static_cast<size_t>(s) * sbb;
+        switch (qt) {
+            case qb::QT_Q4_K:
+            case qb::QT_Q5_K:
+                put16(b, rand_half(rng, 6, 10));
+                put16(b + 2, rand_half(rng, 6, 10) & 0x7FFF);
+                break;
+            case qb::QT_Q6_K: put16(b + 208, rand_half(rng, 6, 10)); break;
+            case qb::QT_Q8_0: for (int i = 0; i < 8; ++i) put16(b + 34 * i, rand_half(rng, 6, 10)); break;
+            case qb::QT_Q4_0: for (int i = 0; i < 8; ++i) put16(b + 18 * i, rand_half(rng, 8, 12)); break;
+            case qb::QT_F16: for (int i = 0; i < 256; ++i) put16(b + 2 * i, rand_half(rng, 10, 15)); break;
+        }
+    }
+    return row;
+}
+
+void check_matmul(int qt, int K, int N, const std::vector<int>& Bs) {
+    std::mt19937 rng(100 + qt * 7 + N);
+    const int sbb = qb::sb_bytes(qt);
+    const int64_t stride = static_cast<int64_t>(K / 256) * sbb;
+    std::vector<uint8_t> W;
+    std::vector<double> Wf(static_cast<size_t>(N) * K);
+    std::vector<float> tmp(K);
+    for (int n = 0; n < N; ++n) {
+        std::vector<uint8_t> r = make_row(qt, K, rng);
+        gg::dequantize(static_cast<gg::GGMLType>(qt), r.data(), tmp.data(), K);
+        for (int k = 0; k < K; ++k) Wf[static_cast<size_t>(n) * K + k] = tmp[k];
+        W.insert(W.end(), r.begin(), r.end());
+    }
+    uint8_t* dW = dev(W);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int B : Bs) {
+        std::vector<float> X(static_cast<size_t>(B) * K);
+        for (auto& v : X) v = nd(rng);
+        std::vector<double> ref(static_cast<size_t>(B) * N, 0.0);
+        for (int b = 0; b < B; ++b)
+            for (int n = 0; n < N; ++n) {
+                double s = 0;
+                // fp16 X (как в ядре): ошибка эталона меньше допуска на порядок
+                for (int k = 0; k < K; ++k) s += Wf[static_cast<size_t>(n) * K + k] * X[static_cast<size_t>(b) * K + k];
+                ref[static_cast<size_t>(b) * N + n] = s;
+            }
+        float* dX = dev(X);
+        void* dXh = nullptr;
+        cudaMalloc(&dXh, static_cast<size_t>((B + 15) / 16 * 16) * K * 2);
+        const int64_t wsf = at::cuda::batched_quant_workspace_floats(B, K, N);
+        float* dws = nullptr;
+        if (wsf) cudaMalloc(&dws, wsf * sizeof(float));
+        std::vector<float> ones(static_cast<size_t>(B) * N, 1.0f), junk(static_cast<size_t>(B) * N, 1e30f);
+        float* dY = dev(junk);
+        float* dYa = dev(ones);
+        at::cuda::launch_batch_x_to_half(dX, dXh, B, K, nullptr);
+        ASSERT_TRUE(at::cuda::launch_batched_quant_matmul(qt, dW, stride, dXh, dY, dws, wsf, B, K, N, false, nullptr));
+        ASSERT_TRUE(at::cuda::launch_batched_quant_matmul(qt, dW, stride, dXh, dYa, dws, wsf, B, K, N, true, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> Y = host(dY, ones.size()), Ya = host(dYa, ones.size());
+        for (int b = 0; b < B; ++b) {
+            double num = 0, numa = 0, den = 0;
+            for (int n = 0; n < N; ++n) {
+                const size_t i = static_cast<size_t>(b) * N + n;
+                num += (Y[i] - ref[i]) * (Y[i] - ref[i]);
+                numa += (Ya[i] - 1.0 - ref[i]) * (Ya[i] - 1.0 - ref[i]);
+                den += ref[i] * ref[i];
+            }
+            const double e = std::sqrt(num / den), ea = std::sqrt(numa / den);
+            ASSERT_LT(e, 5e-3) << "type " << qt << " K " << K << " N " << N << " B " << B << " row " << b;
+            ASSERT_LT(ea, 5e-3) << "accumulate: type " << qt << " K " << K << " N " << N << " B " << B << " row " << b;
+        }
+        cudaFree(dX); cudaFree(dXh); cudaFree(dY); cudaFree(dYa);
+        if (dws) cudaFree(dws);
+    }
+    cudaFree(dW);
+}
+
+}  // namespace
+
+TEST(BatchDecodeCuda, QuantMatmulAllTypes) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    at::cuda::batched_quant_init();
+    const std::vector<int> Bs = {1, 2, 15, 16, 17, 40, 64};
+    for (int qt : {qb::QT_Q4_K, qb::QT_Q5_K, qb::QT_Q6_K, qb::QT_Q8_0, qb::QT_Q4_0, qb::QT_F16}) {
+        check_matmul(qt, 256, 64, Bs);      // одна часть, одна плитка строк
+        check_matmul(qt, 2560, 100, Bs);    // N не кратно 64, split-K
+        check_matmul(qt, 1024, 1000, {3, 33});
+        if (::testing::Test::HasFatalFailure()) return;
+    }
+    EXPECT_FALSE(at::cuda::launch_batched_quant_matmul(3, nullptr, 0, nullptr, nullptr, nullptr, 0, 2, 256, 16, false, nullptr));
+    EXPECT_FALSE(at::cuda::batched_quant_supported(qb::QT_Q4_K, 300));
+}
+
+TEST(BatchDecodeCuda, FlashDecodePerSlot) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    for (int hd : {64, 128, 256}) {
+        const int S = 3, ctx = 600, nh = 4, nkv = 2, kv_dim = nkv * hd, B = 2;
+        std::mt19937 rng(hd);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<std::vector<float>> Kc(S, std::vector<float>(static_cast<size_t>(ctx) * kv_dim)),
+            Vc(S, std::vector<float>(static_cast<size_t>(ctx) * kv_dim));
+        std::vector<float*> kp(S), vp(S);
+        for (int s = 0; s < S; ++s) {
+            for (auto& v : Kc[s]) v = nd(rng);
+            for (auto& v : Vc[s]) v = nd(rng);
+            kp[s] = dev(Kc[s]);
+            vp[s] = dev(Vc[s]);
+        }
+        std::vector<int> slots = {2, 0}, pos = {599, 17};
+        std::vector<float> Q(static_cast<size_t>(B) * nh * hd);
+        for (auto& v : Q) v = nd(rng);
+        float** dkt = dev(kp);
+        float** dvt = dev(vp);
+        int* ds = dev(slots);
+        int* dp = dev(pos);
+        float* dQ = dev(Q);
+        const int sp = at::cuda::batch_flash_num_splits(ctx);
+        float *dO, *pO, *pL, *pM;
+        cudaMalloc(&dO, Q.size() * 4);
+        cudaMalloc(&pO, static_cast<size_t>(B) * sp * nh * hd * 4);
+        cudaMalloc(&pL, static_cast<size_t>(B) * sp * nh * 4);
+        cudaMalloc(&pM, static_cast<size_t>(B) * sp * nh * 4);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        at::cuda::launch_batch_flash_decode(dQ, dkt, dvt, ds, dp, dO, pO, pL, pM, B, nh, nkv, hd, ctx, scale, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> O = host(dO, Q.size());
+        for (int b = 0; b < B; ++b)
+            for (int h = 0; h < nh; ++h) {
+                const int kh = h / (nh / nkv), T = pos[b] + 1;
+                const auto& K = Kc[slots[b]];
+                const auto& V = Vc[slots[b]];
+                std::vector<double> sc(T);
+                double mx = -1e300;
+                for (int t = 0; t < T; ++t) {
+                    double d = 0;
+                    for (int i = 0; i < hd; ++i)
+                        d += Q[(static_cast<size_t>(b) * nh + h) * hd + i] * K[static_cast<size_t>(t) * kv_dim + kh * hd + i];
+                    sc[t] = d * scale;
+                    mx = std::max(mx, sc[t]);
+                }
+                double sum = 0;
+                for (auto& v : sc) { v = std::exp(v - mx); sum += v; }
+                for (int i = 0; i < hd; ++i) {
+                    double o = 0;
+                    for (int t = 0; t < T; ++t) o += sc[t] * V[static_cast<size_t>(t) * kv_dim + kh * hd + i];
+                    o /= sum;
+                    ASSERT_NEAR(O[(static_cast<size_t>(b) * nh + h) * hd + i], o, 1e-4)
+                        << "hd " << hd << " row " << b << " head " << h << " dim " << i;
+                }
+            }
+        for (int s = 0; s < S; ++s) { cudaFree(kp[s]); cudaFree(vp[s]); }
+        cudaFree(dkt); cudaFree(dvt); cudaFree(ds); cudaFree(dp); cudaFree(dQ);
+        cudaFree(dO); cudaFree(pO); cudaFree(pL); cudaFree(pM);
+    }
+}
+
+TEST(BatchDecodeCuda, QkNormRopeKvWriteMatchesSingle) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    for (bool neox : {false, true})
+        for (bool qkn : {false, true}) {
+            const int S = 2, ctx = 40, nh = 8, nkv = 2, hd = 128, q_dim = nh * hd, kv_dim = nkv * hd, B = 2;
+            std::mt19937 rng(neox * 2 + qkn);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<float> Q(static_cast<size_t>(B) * q_dim), K(static_cast<size_t>(B) * kv_dim),
+                V(static_cast<size_t>(B) * kv_dim), qn(hd), kn(hd);
+            for (auto* v : {&Q, &K, &V, &qn, &kn}) for (auto& x : *v) x = nd(rng);
+            std::vector<int> slots = {1, 0}, pos = {33, 5};
+            std::vector<float> zero(static_cast<size_t>(ctx) * kv_dim, 0.0f);
+            std::vector<float*> kp = {dev(zero), dev(zero)}, vp = {dev(zero), dev(zero)};
+            float** dkt = dev(kp);
+            float** dvt = dev(vp);
+            int* ds = dev(slots);
+            int* dp = dev(pos);
+            float *dQ = dev(Q), *dK = dev(K), *dV = dev(V), *dqn = dev(qn), *dkn = dev(kn);
+            at::cuda::launch_batch_qknorm_rope_kvwrite(dQ, dK, dV, qkn ? dqn : nullptr, qkn ? dkn : nullptr, dkt, dvt,
+                                                       ds, dp, B, nh, nkv, hd, 1e6f, 1e-6f, false, neox, 1.0f, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> Qb = host(dQ, Q.size());
+            for (int b = 0; b < B; ++b) {
+                std::vector<float> q1(Q.begin() + b * q_dim, Q.begin() + (b + 1) * q_dim),
+                    k1(K.begin() + b * kv_dim, K.begin() + (b + 1) * kv_dim),
+                    v1(V.begin() + b * kv_dim, V.begin() + (b + 1) * kv_dim);
+                float *rq = dev(q1), *rk = dev(k1), *rv = dev(v1), *rkc = dev(zero), *rvc = dev(zero);
+                at::cuda::launch_fused_qknorm_rope_kvwrite(rq, rk, rv, qkn ? dqn : nullptr, qkn ? dkn : nullptr, rkc, rvc,
+                                                           nh, nkv, hd, pos[b], 1e6f, 1e-6f, false, pos[b], neox, nullptr, 1.0f);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                std::vector<float> qr = host(rq, q1.size()), kcr = host(rkc, zero.size()), vcr = host(rvc, zero.size());
+                std::vector<float> kcb = host(kp[slots[b]], zero.size()), vcb = host(vp[slots[b]], zero.size());
+                for (int i = 0; i < q_dim; ++i) ASSERT_NEAR(Qb[b * q_dim + i], qr[i], 1e-5) << "q " << i;
+                const size_t off = static_cast<size_t>(pos[b]) * kv_dim;
+                for (int i = 0; i < kv_dim; ++i) {
+                    ASSERT_NEAR(kcb[off + i], kcr[off + i], 1e-5) << "k cache " << i;
+                    ASSERT_EQ(vcb[off + i], vcr[off + i]) << "v cache " << i;
+                }
+                for (float* p : {rq, rk, rv, rkc, rvc}) cudaFree(p);
+            }
+            for (float* p : {kp[0], kp[1], vp[0], vp[1], dQ, dK, dV, dqn, dkn}) cudaFree(p);
+            cudaFree(dkt); cudaFree(dvt); cudaFree(ds); cudaFree(dp);
+        }
+}
+
+TEST(BatchDecodeCuda, PenaltyArgmaxMatchesCpu) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    const int B = 4, V = 5003, PM = 8;
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> L(static_cast<size_t>(B) * V);
+    for (auto& v : L) v = nd(rng);
+    L[0 * V + 4000] = 9.0f; L[0 * V + 17] = 9.0f;                 // равенство: меньший индекс
+    for (int i = 0; i < V; ++i) L[1 * V + i] = std::nanf("");      // все NaN → -1
+    L[2 * V + 100] = 50.0f; L[2 * V + 3] = 49.0f;                  // штраф 100 → выигрывает 3
+    L[2 * V + 7] = std::nanf("");
+    for (int i = 0; i < V; ++i) L[3 * V + i] = -INFINITY;          // все -inf → -1
+    std::vector<int> pt(B * PM, 0), pc = {0, 0, 2, 0};
+    pt[2 * PM + 0] = 100; pt[2 * PM + 1] = 5;
+    std::vector<float> pen = {1.0f, 1.0f, 1.3f, 1.0f};
+    float* dL = dev(L);
+    int *dpt = dev(pt), *dpc = dev(pc), *dout;
+    float* dpen = dev(pen);
+    cudaMalloc(&dout, B * 4);
+    at::cuda::launch_batch_penalty_argmax(dL, B, V, dpt, dpc, dpen, PM, dout, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<int> out = host(dout, B);
+    std::vector<float> Lp = host(dL, L.size());
+    EXPECT_EQ(out[0], 17);
+    EXPECT_EQ(out[1], -1);
+    EXPECT_EQ(out[2], 3);
+    EXPECT_EQ(out[3], -1);
+    EXPECT_FLOAT_EQ(Lp[2 * V + 100], 50.0f / 1.3f);
+    const float l5 = L[2 * V + 5];
+    EXPECT_FLOAT_EQ(Lp[2 * V + 5], l5 > 0 ? l5 / 1.3f : l5 * 1.3f);
+    cudaFree(dL); cudaFree(dpt); cudaFree(dpc); cudaFree(dpen); cudaFree(dout);
+}

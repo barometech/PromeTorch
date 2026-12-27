@@ -49,6 +49,7 @@ public:
         // Configure device
         models_.set_device(device);
         models_.set_use_fp16_weights(fp16_weights);
+        models_.set_batch(config_.parallel, config_.ctx_per_request);
 
         // Scan for available models
         std::cout << std::endl;

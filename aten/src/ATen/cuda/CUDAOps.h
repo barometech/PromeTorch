@@ -878,5 +878,41 @@ ATEN_CUDA_API void launch_activation_grad(ActivationGrad op, const float* x, con
 
 ATEN_CUDA_API void launch_dropout_mask(float* out, int64_t n, double p, uint64_t seed, cudaStream_t stream = nullptr);
 
+// ============================================================================
+// Батчевый декод GGUF (BatchDecode.cu): один шаг генерации для B запросов,
+// у каждого своя ячейка KV-кэша (slot) и позиция. d_k_tab/d_v_tab — таблицы
+// указателей на кэш ячеек данного слоя [число ячеек].
+// ============================================================================
+ATEN_CUDA_API bool batched_quant_supported(uint32_t qtype, int64_t K);
+ATEN_CUDA_API int batched_quant_max_batch();
+ATEN_CUDA_API void batched_quant_init();
+// X fp32 [B, K] → fp16 [ceil(B/16)*16, K] (лишние строки — нули).
+ATEN_CUDA_API void launch_batch_x_to_half(const float* x, void* xh, int B, int K,
+                                          cudaStream_t stream = nullptr);
+ATEN_CUDA_API int64_t batched_quant_workspace_floats(int B, int64_t K, int64_t N);
+// Y[b, n] (=|+=) W[n, :] · X[b, :]; false — тип или размер не поддержан (ничего не запущено).
+ATEN_CUDA_API bool launch_batched_quant_matmul(
+    uint32_t qtype, const void* W, int64_t row_stride_bytes,
+    const void* xh, float* Y, float* workspace, int64_t workspace_floats,
+    int B, int K, int N, bool accumulate, cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_batch_embedding(const float* emb, float* out, const int* d_tokens,
+                                          int B, int H, cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_batch_bias_add(float* y, const float* bias, int B, int N,
+                                         cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_batch_qknorm_rope_kvwrite(
+    float* Q, float* K, const float* V, const float* q_norm_w, const float* k_norm_w,
+    float* const* d_k_tab, float* const* d_v_tab, const int* d_slots, const int* d_pos,
+    int B, int n_heads, int n_kv_heads, int head_dim, float rope_freq_base, float eps,
+    bool add_one, bool neox, float rope_scale, cudaStream_t stream = nullptr);
+ATEN_CUDA_API int batch_flash_num_splits(int max_seq);
+ATEN_CUDA_API void launch_batch_flash_decode(
+    const float* Q, const float* const* d_k_tab, const float* const* d_v_tab,
+    const int* d_slots, const int* d_pos, float* O, float* pO, float* pL, float* pM,
+    int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale,
+    cudaStream_t stream = nullptr);
+ATEN_CUDA_API void launch_batch_penalty_argmax(float* logits, int B, int V, const int* d_pen_tok,
+                                               const int* d_pen_cnt, const float* d_pen,
+                                               int pen_max, int* d_out, cudaStream_t stream = nullptr);
+
 } // namespace cuda
 } // namespace at
