@@ -47,6 +47,40 @@ jobs:
         working-directory: build
         run: ctest --output-on-failure -R '^aten_tests([.]|_NOT_BUILT$)' --no-tests=error --timeout 300
 
+  # CUDA без видеокарты: только сборка nvcc. Ловит ошибки компиляции ядер на каждой правке;
+  # верность и скорость ядер этим не проверяются — только на карте. sm_75 и sm_80: на sm_80+
+  # собираются ядра на mma.sync, ниже — их запасной путь.
+  build-linux-cuda:
+    runs-on: ubuntu-latest
+    name: Linux CUDA build (nvcc, compile only)
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++ git python3-pip
+          pip3 install cmake ninja
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPT_USE_CUDA=ON \
+            -DPT_USE_CUDNN=OFF \
+            -DPT_BUILD_TESTS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="75;80"
+
+      - name: Build libraries, server and CUDA test binaries
+        run: |
+          targets=""
+          for t in torch_autograd promeserve attention_tests quant_format_tests gguf_inference_tests batch_decode_cuda_tests; do
+            if cmake --build build --target help | grep -q "^$t:"; then targets="$targets $t"; fi
+          done
+          echo "targets:$targets"
+          cmake --build build --target $targets -j "$(nproc)"
+
   # Examples собираются отдельной advisory-job: видны в списке проверок, но
   # НЕ валят основной build (они зависят от per-platform toolchain, часть —
   # known-broken, например train_mnist_cnn 12.55% random acc). Раньше были
