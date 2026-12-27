@@ -4517,6 +4517,8 @@ private:
     void* prefill_bq_xh_ = nullptr;
     float* prefill_bq_ws_ = nullptr;
     int* emb_tok_dev_ = nullptr;       // токены префилла на карте (embedding_lookup)
+    Tensor prefill_xh_src_;            // чей fp16 лежит в prefill_x_fp16_ (HGEMM префилла)
+    int64_t prefill_xh_K_ = 0;
     int64_t emb_tok_cap_ = 0;
     int64_t prefill_bq_xh_cap_ = 0, prefill_bq_ws_cap_ = 0;
 
@@ -4560,6 +4562,7 @@ private:
         prefill_bq_xh_cap_ = prefill_bq_ws_cap_ = 0;
         if (emb_tok_dev_) { cudaFree(emb_tok_dev_); emb_tok_dev_ = nullptr; }
         emb_tok_cap_ = 0;
+        prefill_xh_src_ = Tensor();
     }
 
 #endif  // PT_BATCH_DECODE
@@ -8499,6 +8502,9 @@ public:
                     if (prefill_x_fp16_cap_ < xneed) {
                         if (prefill_x_fp16_) cudaFree(prefill_x_fp16_);
                         cudaMalloc(&prefill_x_fp16_, xneed); prefill_x_fp16_cap_ = xneed;
+#ifdef PT_BATCH_DECODE
+                        prefill_xh_src_ = Tensor();
+#endif
                     }
 #ifdef PT_BATCH_DECODE
                     // веса в fp16 построчно (запись подряд), HGEMM с транспонированными
@@ -8506,10 +8512,18 @@ public:
                     static const bool old_dq = []{ const char* e=std::getenv("PT_OLD_DEQUANT"); return e && e[0]=='1'; }();
                     if (!old_dq && at::cuda::launch_dequant_rows_to_fp16(qw.quant_type, qw.gpu_data, qw.row_stride_bytes,
                                                                          prefill_w_fp16_, K, N, nullptr)) {
+                        // q/k/v и gate/up получают один и тот же x: fp16-копия берётся
+                        // повторно (ссылка на x держится — его память не отдаётся другому тензору)
+                        const bool x_ready = prefill_xh_src_.defined() &&
+                                             prefill_xh_src_.data_ptr<float>() == a.data_ptr<float>() &&
+                                             prefill_xh_src_.numel() == a.numel() && prefill_xh_K_ == K;
                         at::cuda::launch_hgemm_wrows(prefill_w_fp16_, a.data_ptr<float>(),
-                            output.mutable_data_ptr<float>(), (int)M, K, N, prefill_x_fp16_, nullptr);
+                            output.mutable_data_ptr<float>(), (int)M, K, N, prefill_x_fp16_, nullptr, x_ready);
+                        prefill_xh_src_ = a;
+                        prefill_xh_K_ = K;
                         return output;
                     }
+                    prefill_xh_src_ = Tensor();   // прежний путь пишет в prefill_x_fp16_ сам
 #endif
                     if (qw.is_q4k()) {   // прежний путь — только Q4_K
                         at::cuda::launch_dequant_q4k_to_fp16(qw.gpu_data, prefill_w_fp16_,

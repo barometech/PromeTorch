@@ -985,10 +985,11 @@ namespace {
 void bd_to_half(const float* src, __half* dst, int64_t n, cudaStream_t s);   // ниже
 }  // namespace
 
-// y[M, N] = x[M, K] · W^T, W — fp16 [N, K] построчно; x переводится в fp16 в x_fp16_buf (>= M*K).
+// y[M, N] = x[M, K] · W^T, W — fp16 [N, K] построчно; x переводится в fp16 в x_fp16_buf (>= M*K),
+// если x_ready == false (иначе x_fp16_buf уже содержит x в fp16).
 ATEN_CUDA_API void launch_hgemm_wrows(const void* W_fp16, const float* x, float* y, int M, int K, int N,
-                                      void* x_fp16_buf, cudaStream_t stream) {
-    bd_to_half(x, static_cast<__half*>(x_fp16_buf), static_cast<int64_t>(M) * K, stream);
+                                      void* x_fp16_buf, cudaStream_t stream, bool x_ready) {
+    if (!x_ready) bd_to_half(x, static_cast<__half*>(x_fp16_buf), static_cast<int64_t>(M) * K, stream);
     cublasHandle_t h = CuBLASHandle::get();
     cublasSetStream(h, stream);
     const float alpha = 1.0f, beta = 0.0f;
