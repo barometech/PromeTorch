@@ -673,20 +673,34 @@ ATEN_CUDA_API bool launch_batched_quant_matmul(
     splits = (nsb + sb_per_split - 1) / sb_per_split;   // без пустых частей
 
     const __half* X = static_cast<const __half*>(xh);
-    // Q4_K / Q6_K при B <= 32 — ядро на mma из регистров; PT_BQ_V4=1 — прежнее.
+    // Q4_K / Q6_K — ядро на mma из регистров (sm_80+); PT_BQ_V4=1 — прежнее.
     static const bool v4_only = [] {
         const char* e = std::getenv("PT_BQ_V4");
         return e && e[0] == '1';
     }();
     const int qt = static_cast<int>(qtype);
-    if (!v4_only && B <= 32 && bd_mma_ok() &&
+    if (!v4_only && bd_mma_ok() &&
         ((qt == qb::QT_Q4_K && (row_stride_bytes % 4) == 0) || (qt == qb::QT_Q6_K && (row_stride_bytes % 2) == 0))) {
-        const int NB = (B + 7) / 8;
-        if (qt == qb::QT_Q4_K)
-            bd_launch_mma_nb<qb::QT_Q4_K>(NB, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream);
-        else
-            bd_launch_mma_nb<qb::QT_Q6_K>(NB, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream);
-    } else
+        // Больше 32 строк — кусками по 32 тем же ядром: строка результата не
+        // зависит от размера батча (части split-K и их сложение — по куску).
+        for (int b0 = 0; b0 < B; b0 += 32) {
+            const int Bc = B - b0 < 32 ? B - b0 : 32;
+            const int NB = (Bc + 7) / 8;
+            const __half* Xc = X + static_cast<int64_t>(b0) * K;
+            float* Yc = Y + static_cast<int64_t>(b0) * N;
+            if (qt == qb::QT_Q4_K)
+                bd_launch_mma_nb<qb::QT_Q4_K>(NB, W, row_stride_bytes, Xc, Yc, workspace, Bc, K, N, splits, sb_per_split, accumulate, stream);
+            else
+                bd_launch_mma_nb<qb::QT_Q6_K>(NB, W, row_stride_bytes, Xc, Yc, workspace, Bc, K, N, splits, sb_per_split, accumulate, stream);
+            if (splits > 1) {
+                const int64_t total = static_cast<int64_t>(Bc) * N;
+                int blocks = static_cast<int>((total + 255) / 256);
+                if (blocks > 4096) blocks = 4096;
+                bd_splitk_reduce_kernel<<<blocks, 256, 0, stream>>>(workspace, Yc, splits, Bc, N, accumulate ? 1 : 0);
+            }
+        }
+        return true;
+    }
     switch (static_cast<int>(qtype)) {
         case qb::QT_Q4_K: bd_launch_mm_nt<qb::QT_Q4_K>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;
         case qb::QT_Q5_K: bd_launch_mm_nt<qb::QT_Q5_K>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;

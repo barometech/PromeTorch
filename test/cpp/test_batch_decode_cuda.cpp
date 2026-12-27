@@ -2,7 +2,8 @@
 // test_batch_decode_cuda.cpp — ядра батчевого декода GGUF (BatchDecode.cu)
 // против эталона на процессоре. Нужна видеокарта (без неё тесты пропускаются).
 //   * умножение квантованных весов на B строк: все типы, B от 1 до 64,
-//     N не кратное 64, части split-K, запись и накопление;
+//     N не кратное 64, части split-K, запись и накопление; строка результата
+//     побитово не зависит от размера батча;
 //   * внимание по ячейкам (разные длины, пустые куски) — против softmax в double;
 //   * QK-norm + RoPE + запись в кэш — против прежнего одиночного ядра;
 //   * штраф повторов + argmax (NaN, равенства, -inf) — против процессора.
@@ -150,6 +151,58 @@ TEST(BatchDecodeCuda, QuantMatmulAllTypes) {
     }
     EXPECT_FALSE(at::cuda::launch_batched_quant_matmul(3, nullptr, 0, nullptr, nullptr, nullptr, 0, 2, 256, 16, false, nullptr));
     EXPECT_FALSE(at::cuda::batched_quant_supported(qb::QT_Q4_K, 300));
+}
+
+// Строка результата не зависит от размера батча: каждая из B строк побитово
+// равна счёту этой строки одной (B = 1). Иначе ответ запроса менялся бы от
+// того, сколько запросов идёт рядом (в т.ч. на границе 32/33 строк).
+TEST(BatchDecodeCuda, QuantMatmulRowsIndependentOfBatch) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    at::cuda::batched_quant_init();
+    const int K = 2560, N = 1000, BM = 64;
+    for (int qt : {qb::QT_Q4_K, qb::QT_Q5_K, qb::QT_Q6_K, qb::QT_Q8_0, qb::QT_Q4_0, qb::QT_F16}) {
+        std::mt19937 rng(7 + qt);
+        std::vector<uint8_t> W;
+        for (int n = 0; n < N; ++n) {
+            std::vector<uint8_t> r = make_row(qt, K, rng);
+            W.insert(W.end(), r.begin(), r.end());
+        }
+        const int64_t stride = static_cast<int64_t>(K / 256) * qb::sb_bytes(qt);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> X(static_cast<size_t>(BM) * K);
+        for (auto& v : X) v = nd(rng);
+        uint8_t* dW = dev(W);
+        float* dX = dev(X);
+        void* dXh = nullptr;
+        // запас 16 строк: ядро читает плитку X целиком и для одной строки со сдвигом r
+        cudaMalloc(&dXh, static_cast<size_t>(BM + 16) * K * 2);
+        cudaMemset(dXh, 0, static_cast<size_t>(BM + 16) * K * 2);
+        at::cuda::launch_batch_x_to_half(dX, dXh, BM, K, nullptr);
+        const int64_t wsf = at::cuda::batched_quant_workspace_floats(BM, K, N);
+        float* dws = nullptr;
+        if (wsf) cudaMalloc(&dws, wsf * sizeof(float));
+        float* dY = nullptr;
+        cudaMalloc(&dY, static_cast<size_t>(BM) * N * sizeof(float));
+        // по одной строке
+        std::vector<float> single(static_cast<size_t>(BM) * N);
+        for (int r = 0; r < BM; ++r) {
+            ASSERT_TRUE(at::cuda::launch_batched_quant_matmul(qt, dW, stride,
+                                                              static_cast<const uint8_t*>(dXh) + static_cast<size_t>(r) * K * 2,
+                                                              dY, dws, wsf, 1, K, N, false, nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            cudaMemcpy(single.data() + static_cast<size_t>(r) * N, dY, N * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        for (int B : {2, 7, 8, 9, 16, 17, 31, 32, 33, 40, 63, 64}) {
+            ASSERT_TRUE(at::cuda::launch_batched_quant_matmul(qt, dW, stride, dXh, dY, dws, wsf, B, K, N, false, nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> Y = host(dY, static_cast<size_t>(B) * N);
+            int diff = 0;
+            for (size_t i = 0; i < Y.size(); ++i) diff += std::memcmp(&Y[i], &single[i], sizeof(float)) != 0;
+            ASSERT_EQ(diff, 0) << "type " << qt << " B " << B << ": " << diff << " of " << Y.size() << " values differ";
+        }
+        cudaFree(dW); cudaFree(dX); cudaFree(dXh); cudaFree(dY);
+        if (dws) cudaFree(dws);
+    }
 }
 
 TEST(BatchDecodeCuda, FlashDecodePerSlot) {

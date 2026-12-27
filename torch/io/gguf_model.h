@@ -3979,7 +3979,8 @@ public:
         b1_batched_ = b1_auto_();
         bs.ready = true;
         std::cout << "[Batch] " << S << " slots x " << ctx << " positions, KV cache "
-                  << ((S * per_slot) >> 20) << " MB" << std::endl;
+                  << ((S * per_slot) >> 20) << " MB; single request: "
+                  << (b1_batched_ ? "batch kernels" : "legacy decode") << std::endl;
         return S;
 #else
         (void)H; (void)nh; (void)hd; (void)q_dim; (void)inter;
