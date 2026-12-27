@@ -906,6 +906,12 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
     uint32_t qtype, const void* W, int64_t row_stride_bytes,
     const void* xh, float* Y, const float* R, float* workspace, int64_t workspace_floats,
     int B, int K, int N, cudaStream_t stream = nullptr);
+// Префилл: веса GGML (типы batched_quant_supported) → fp16 [N, K] построчно; false — тип не поддержан.
+ATEN_CUDA_API bool launch_dequant_rows_to_fp16(uint32_t qtype, const void* W, int64_t row_stride_bytes,
+                                               void* out_fp16, int K, int N, cudaStream_t stream = nullptr);
+// y[M, N] = x[M, K] · W^T на тензорных ядрах (cuBLAS), W — fp16 [N, K] построчно; x_fp16_buf >= M*K half.
+ATEN_CUDA_API void launch_hgemm_wrows(const void* W_fp16, const float* x, float* y, int M, int K, int N,
+                                      void* x_fp16_buf, cudaStream_t stream = nullptr);
 // launch_rms_norm для B строк (побитово тот же fp32) + fp16 в xh [ceil(B/16)*16, H].
 ATEN_CUDA_API void launch_batch_rms_norm_half(const float* input, const float* weight, float* output, void* xh,
                                               int B, int hidden, float eps, bool add_one,

@@ -939,6 +939,66 @@ ATEN_CUDA_API void launch_batch_silu_mul_half(const float* gate, const float* up
 }
 
 // ----------------------------------------------------------------------------
+// Префилл: деквантизация весов в fp16 построчно [N, K] (варпа на суперблок:
+// 256 значений строки ложатся в свои 512 байт подряд) и HGEMM cuBLAS с
+// транспонированными весами. Прежний dequant_q4k_to_fp16 писал столбцами
+// (out[k * N + n]) — каждые 2 байта в свою строку кэша.
+// ----------------------------------------------------------------------------
+template <int QT>
+__global__ void bd_dequant_rows_f16_kernel(const uint8_t* __restrict__ W, int64_t rs, __half* __restrict__ out,
+                                           int K, int N) {
+    constexpr int SBB = qb::sb_bytes(QT);
+    const int nsb = K >> 8;
+    const int64_t sbi = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (sbi >= static_cast<int64_t>(N) * nsb) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = sbi / nsb;
+    const int sb = static_cast<int>(sbi % nsb);
+    float v[8];
+    int idx[8];
+    qb::dq8<QT>(W + row * rs + static_cast<int64_t>(sb) * SBB, lane, v, idx);
+    __half* o = out + row * K + static_cast<int64_t>(sb) * 256;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[idx[i]] = __float2half(v[i]);
+}
+
+ATEN_CUDA_API bool launch_dequant_rows_to_fp16(uint32_t qtype, const void* W, int64_t row_stride_bytes,
+                                               void* out_fp16, int K, int N, cudaStream_t stream) {
+    if (!batched_quant_supported(qtype, K) || N <= 0) return false;
+    const int64_t total = static_cast<int64_t>(N) * (K / 256);
+    const int blocks = static_cast<int>((total + 7) / 8);
+    const uint8_t* w = static_cast<const uint8_t*>(W);
+    __half* o = static_cast<__half*>(out_fp16);
+    switch (static_cast<int>(qtype)) {
+        case qb::QT_Q4_K: bd_dequant_rows_f16_kernel<qb::QT_Q4_K><<<blocks, 256, 0, stream>>>(w, row_stride_bytes, o, K, N); break;
+        case qb::QT_Q5_K: bd_dequant_rows_f16_kernel<qb::QT_Q5_K><<<blocks, 256, 0, stream>>>(w, row_stride_bytes, o, K, N); break;
+        case qb::QT_Q6_K: bd_dequant_rows_f16_kernel<qb::QT_Q6_K><<<blocks, 256, 0, stream>>>(w, row_stride_bytes, o, K, N); break;
+        case qb::QT_Q8_0: bd_dequant_rows_f16_kernel<qb::QT_Q8_0><<<blocks, 256, 0, stream>>>(w, row_stride_bytes, o, K, N); break;
+        case qb::QT_Q4_0: bd_dequant_rows_f16_kernel<qb::QT_Q4_0><<<blocks, 256, 0, stream>>>(w, row_stride_bytes, o, K, N); break;
+        case qb::QT_F16:  bd_dequant_rows_f16_kernel<qb::QT_F16><<<blocks, 256, 0, stream>>>(w, row_stride_bytes, o, K, N); break;
+        default: return false;
+    }
+    return true;
+}
+
+namespace {
+void bd_to_half(const float* src, __half* dst, int64_t n, cudaStream_t s);   // ниже
+}  // namespace
+
+// y[M, N] = x[M, K] · W^T, W — fp16 [N, K] построчно; x переводится в fp16 в x_fp16_buf (>= M*K).
+ATEN_CUDA_API void launch_hgemm_wrows(const void* W_fp16, const float* x, float* y, int M, int K, int N,
+                                      void* x_fp16_buf, cudaStream_t stream) {
+    bd_to_half(x, static_cast<__half*>(x_fp16_buf), static_cast<int64_t>(M) * K, stream);
+    cublasHandle_t h = CuBLASHandle::get();
+    cublasSetStream(h, stream);
+    const float alpha = 1.0f, beta = 0.0f;
+    // столбцовые обозначения cuBLAS: W — [K, N] (lda = K), op T даёт [N, K];
+    // x — [K, M] (ldb = K); C = [N, M] (ldc = N) — это y [M, N] построчно.
+    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, W_fp16, CUDA_R_16F, K, x_fp16_buf, CUDA_R_16F, K,
+                 &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+}
+
+// ----------------------------------------------------------------------------
 // Эмбеддинги: x[b] = emb[tokens[b]]
 // ----------------------------------------------------------------------------
 __global__ void bd_embedding_kernel(const float* __restrict__ emb, float* __restrict__ out,

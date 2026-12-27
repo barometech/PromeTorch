@@ -158,4 +158,6 @@ EXPORTS
 ?launch_batched_quant_matmul_res@cuda@at@@YA_NIPEBX_J0PEAMPEBM21HHHPEAUCUstream_st@@@Z
 ?launch_batch_rms_norm_half@cuda@at@@YAXPEBM0PEAMPEAXHHM_NPEAUCUstream_st@@@Z
 ?launch_batch_silu_mul_half@cuda@at@@YAXPEBM0PEAMPEAXH_J_NPEAUCUstream_st@@@Z
+?launch_dequant_rows_to_fp16@cuda@at@@YA_NIPEBX_JPEAXHHPEAUCUstream_st@@@Z
+?launch_hgemm_wrows@cuda@at@@YAXPEBXPEBMPEAMHHHPEAXPEAUCUstream_st@@@Z
 ?launch_prefill_attention@cuda@at@@YA_NPEBM00PEAMHHHHHHMHPEAPEAXPEA_KPEAUCUstream_st@@@Z

@@ -8455,6 +8455,17 @@ public:
                         if (prefill_x_fp16_) cudaFree(prefill_x_fp16_);
                         cudaMalloc(&prefill_x_fp16_, xneed); prefill_x_fp16_cap_ = xneed;
                     }
+#ifdef PT_BATCH_DECODE
+                    // веса в fp16 построчно (запись подряд), HGEMM с транспонированными
+                    // весами; PT_OLD_DEQUANT=1 — прежняя запись столбцами
+                    static const bool old_dq = []{ const char* e=std::getenv("PT_OLD_DEQUANT"); return e && e[0]=='1'; }();
+                    if (!old_dq && at::cuda::launch_dequant_rows_to_fp16(qw.quant_type, qw.gpu_data, qw.row_stride_bytes,
+                                                                         prefill_w_fp16_, K, N, nullptr)) {
+                        at::cuda::launch_hgemm_wrows(prefill_w_fp16_, a.data_ptr<float>(),
+                            output.mutable_data_ptr<float>(), (int)M, K, N, prefill_x_fp16_, nullptr);
+                        return output;
+                    }
+#endif
                     at::cuda::launch_dequant_q4k_to_fp16(qw.gpu_data, prefill_w_fp16_,
                         K, N, qw.row_stride_bytes, nullptr);
                     at::cuda::launch_cublas_hgemm(prefill_w_fp16_, a.data_ptr<float>(),

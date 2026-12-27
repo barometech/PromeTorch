@@ -314,6 +314,59 @@ TEST(BatchDecodeCuda, RmsNormAndSiluHalfMatchOld) {
     }
 }
 
+// Префилл: веса в fp16 построчно — против эталона gguf_dequant (в пределах
+// округления до fp16) для всех типов; HGEMM с транспонированными весами — против double.
+TEST(BatchDecodeCuda, DequantRowsAndHgemm) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    const int K = 512, N = 100, M = 37;
+    for (int qt : {qb::QT_Q4_K, qb::QT_Q5_K, qb::QT_Q6_K, qb::QT_Q8_0, qb::QT_Q4_0, qb::QT_F16}) {
+        std::mt19937 rng(21 + qt);
+        std::vector<uint8_t> W;
+        std::vector<float> ref(static_cast<size_t>(N) * K);
+        for (int n = 0; n < N; ++n) {
+            std::vector<uint8_t> r = make_row(qt, K, rng);
+            gg::dequantize(static_cast<gg::GGMLType>(qt), r.data(), ref.data() + static_cast<size_t>(n) * K, K);
+            W.insert(W.end(), r.begin(), r.end());
+        }
+        const int64_t stride = static_cast<int64_t>(K / 256) * qb::sb_bytes(qt);
+        uint8_t* dW = dev(W);
+        void* dWh = nullptr;
+        cudaMalloc(&dWh, static_cast<size_t>(N) * K * 2);
+        ASSERT_TRUE(at::cuda::launch_dequant_rows_to_fp16(qt, dW, stride, dWh, K, N, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> wh = host(static_cast<uint16_t*>(dWh), static_cast<size_t>(N) * K);
+        std::vector<float> wf(wh.size());
+        for (size_t i = 0; i < wh.size(); ++i) wf[i] = qb::h2f(wh[i]);
+        for (size_t i = 0; i < wf.size(); ++i)
+            ASSERT_LE(std::fabs(wf[i] - ref[i]), 1e-3f * std::fabs(ref[i]) + 1e-7f)
+                << "type " << qt << " at " << i << ": " << wf[i] << " vs " << ref[i];
+
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> X(static_cast<size_t>(M) * K);
+        for (auto& v : X) v = nd(rng);
+        float* dX = dev(X);
+        float* dY = nullptr;
+        cudaMalloc(&dY, static_cast<size_t>(M) * N * 4);
+        void* dXh = nullptr;
+        cudaMalloc(&dXh, static_cast<size_t>(M) * K * 2);
+        at::cuda::launch_hgemm_wrows(dWh, dX, dY, M, K, N, dXh, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> Y = host(dY, static_cast<size_t>(M) * N);
+        double num = 0, den = 0;
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                double r = 0;
+                for (int k = 0; k < K; ++k) r += static_cast<double>(wf[static_cast<size_t>(n) * K + k]) * X[static_cast<size_t>(m) * K + k];
+                const double d = Y[static_cast<size_t>(m) * N + n] - r;
+                num += d * d;
+                den += r * r;
+            }
+        ASSERT_LT(std::sqrt(num / den), 5e-3) << "hgemm type " << qt;
+        cudaFree(dW); cudaFree(dWh); cudaFree(dX); cudaFree(dY); cudaFree(dXh);
+    }
+    EXPECT_FALSE(at::cuda::launch_dequant_rows_to_fp16(3, nullptr, 0, nullptr, 256, 4, nullptr));
+}
+
 TEST(BatchDecodeCuda, FlashDecodePerSlot) {
     if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
     // ctx 3000: 16 кусков длиннее 64 позиций; 600 — куски по <= 64
