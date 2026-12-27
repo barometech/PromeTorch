@@ -525,12 +525,61 @@ TEST(BatchDecodeCuda, PenaltyArgmaxMatchesCpu) {
     cudaFree(dL); cudaFree(dpt); cudaFree(dpc); cudaFree(dpen); cudaFree(dout);
 }
 
+// Скользящее окно (swa): запрос на позиции p видит ключи [p - swa + 1, p] — против double.
+TEST(BatchDecodeCuda, PrefillAttentionSlidingWindow) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    for (int hd : {64, 128}) {
+        const int S = 80, past = 20, nh = 4, nkv = 2, swa = 33, T = S + past;
+        const int q_dim = nh * hd, kv_dim = nkv * hd;
+        std::mt19937 rng(77 + hd);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> Q(static_cast<size_t>(S) * q_dim), K(static_cast<size_t>(T) * kv_dim),
+            V(static_cast<size_t>(T) * kv_dim);
+        for (auto* v : {&Q, &K, &V}) for (auto& x : *v) x = nd(rng);
+        float *dQ = dev(Q), *dK = dev(K), *dV = dev(V), *dO;
+        cudaMalloc(&dO, Q.size() * 4);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        void* ws = nullptr;
+        size_t cap = 0;
+        ASSERT_TRUE(at::cuda::launch_prefill_attention(dQ, dK, dV, dO, S, T, nh, nkv, hd, past, scale, swa, &ws, &cap,
+                                                       nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> Og = host(dO, Q.size());
+        double num = 0, den = 0;
+        for (int i = 0; i < S; ++i)
+            for (int h = 0; h < nh; ++h) {
+                const int p = past + i, lo = std::max(0, p - swa + 1), g = h / (nh / nkv);
+                std::vector<double> w(p - lo + 1);
+                double mx = -1e300, sum = 0;
+                for (int t = lo; t <= p; ++t) {
+                    double d = 0;
+                    for (int k = 0; k < hd; ++k)
+                        d += static_cast<double>(Q[static_cast<size_t>(i) * q_dim + h * hd + k]) * K[static_cast<size_t>(t) * kv_dim + g * hd + k];
+                    w[t - lo] = d * scale;
+                    mx = std::max(mx, w[t - lo]);
+                }
+                for (auto& x : w) { x = std::exp(x - mx); sum += x; }
+                for (int k = 0; k < hd; ++k) {
+                    double o = 0;
+                    for (int t = lo; t <= p; ++t) o += w[t - lo] * V[static_cast<size_t>(t) * kv_dim + g * hd + k];
+                    o /= sum;
+                    const double d = Og[static_cast<size_t>(i) * q_dim + h * hd + k] - o;
+                    num += d * d;
+                    den += o * o;
+                }
+            }
+        EXPECT_LT(std::sqrt(num / den), 5e-3) << "hd " << hd;
+        cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO);
+        if (ws) cudaFree(ws);
+    }
+}
+
 TEST(BatchDecodeCuda, PrefillAttentionMatchesOldKernel) {
     if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
     struct Case { int S, past, nh, nkv, hd; };
     // последний случай делится на куски запросов (оценки > 256 МБ)
     for (Case c : {Case{37, 0, 8, 2, 128}, Case{100, 50, 4, 4, 64}, Case{64, 10, 8, 4, 256},
-                   Case{1, 200, 32, 8, 128}, Case{1000, 3096, 32, 8, 128}}) {
+                   Case{1, 200, 32, 8, 128}, Case{1000, 3096, 32, 8, 128}, Case{70, 30, 4, 2, 96}}) {
         const int T = c.S + c.past, q_dim = c.nh * c.hd, kv_dim = c.nkv * c.hd;
         std::mt19937 rng(c.S * 7 + c.hd);
         std::normal_distribution<float> nd(0.0f, 1.0f);

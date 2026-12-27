@@ -1409,6 +1409,180 @@ void bd_to_half(const float* src, __half* dst, int64_t n, cudaStream_t s) {
     bd_f32_to_f16_kernel<<<blocks, 256, 0, s>>>(src, dst, n);
 }
 
+// ----------------------------------------------------------------------------
+// Внимание префилла без матрицы оценок в глобальной памяти: блок — 64 запроса
+// одной головы (4 варпы по 16 строк), плитки по 64 ключа, Q·Kᵀ и P·V на
+// тензорных ядрах (wmma fp16, накопление fp32). Два прохода по ключам:
+// 1) максимум и сумма exp по строке; 2) точные веса P = exp(s - m) / l (fp16,
+// как у прежнего пути) и O += P·V. Накопитель O не пересчитывается — softmax
+// точный. Видимость: запрос на позиции p видит ключи [lo, p], lo — окно swa.
+// ----------------------------------------------------------------------------
+constexpr int FA_BQ = 64, FA_BK = 64, FA_SLD = FA_BK + 4, FA_PLD = FA_BK + 8;
+
+template <int HD>
+__host__ __device__ constexpr int fa_smem_bytes() {
+    return 3 * FA_BQ * (HD + 8) * 2          // Q, K, V (half)
+           + 4 * 16 * FA_SLD * 4             // оценки по варпам (float)
+           + 4 * 16 * FA_PLD * 2;            // веса по варпам (half)
+}
+
+template <int HD>
+__global__ void __launch_bounds__(128)
+bd_fa_prefill_kernel(const __half* __restrict__ Qh, const __half* __restrict__ Kh, const __half* __restrict__ Vh,
+                     float* __restrict__ O, int S, int n_heads, int n_kv_heads, int past, float scale, int swa) {
+    using namespace nvcuda;
+    constexpr int HDP = HD + 8;
+    constexpr int NT = HD / 16;
+    extern __shared__ __align__(128) unsigned char fa_smem[];
+    __half* Qs = reinterpret_cast<__half*>(fa_smem);
+    __half* Ks = Qs + FA_BQ * HDP;
+    __half* Vs = Ks + FA_BK * HDP;
+    float* Ss = reinterpret_cast<float*>(Vs + FA_BK * HDP);
+    __half* Ps = reinterpret_cast<__half*>(Ss + 4 * 16 * FA_SLD);
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int q0 = blockIdx.x * FA_BQ, h = blockIdx.y;
+    const int g = h / (n_heads / n_kv_heads);
+    const int64_t q_dim = static_cast<int64_t>(n_heads) * HD, kv_dim = static_cast<int64_t>(n_kv_heads) * HD;
+    const int T = past + S;
+    float* Sw = Ss + warp * 16 * FA_SLD;
+    __half* Pw = Ps + warp * 16 * FA_PLD;
+
+    // плитка Q (строки за S — нули)
+    constexpr int VPR = HD / 8;   // uint4 на строку
+    for (int i = tid; i < FA_BQ * VPR; i += 128) {
+        const int r = i / VPR, c = i % VPR;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (q0 + r < S) v = *reinterpret_cast<const uint4*>(Qh + static_cast<int64_t>(q0 + r) * q_dim + h * HD + c * 8);
+        *reinterpret_cast<uint4*>(Qs + r * HDP + c * 8) = v;
+    }
+    auto load_kv = [&](__half* dst, const __half* src, int kt) {
+        for (int i = tid; i < FA_BK * VPR; i += 128) {
+            const int r = i / VPR, c = i % VPR;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (kt + r < T) v = *reinterpret_cast<const uint4*>(src + static_cast<int64_t>(kt + r) * kv_dim + g * HD + c * 8);
+            *reinterpret_cast<uint4*>(dst + r * HDP + c * 8) = v;
+        }
+    };
+
+    // строка этой пары нитей: r = lane / 2, столбцы (lane & 1) * 32 .. + 31
+    const int r = lane >> 1, c0 = (lane & 1) * 32;
+    const int qi = q0 + warp * 16 + r;
+    const bool row_ok = qi < S;
+    const int p = past + qi;
+    const int lo = (swa > 0 && p - swa + 1 > 0) ? p - swa + 1 : 0;
+
+    // ключи блока: от окна первой строки до последней видимой позиции
+    const int qlast = min(q0 + FA_BQ, S) - 1;
+    const int p_first = past + q0;
+    const int k_lo = (swa > 0 && p_first - swa + 1 > 0) ? p_first - swa + 1 : 0;
+    const int k_hi = past + qlast;
+    const int kt_begin = k_lo / FA_BK * FA_BK;
+
+    // оценки варпы 16 × 64 в Sw (без масштаба)
+    auto scores = [&]() {
+#pragma unroll
+        for (int n = 0; n < FA_BK / 16; ++n) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(a, Qs + warp * 16 * HDP + k * 16, HDP);
+                wmma::load_matrix_sync(b, Ks + n * 16 * HDP + k * 16, HDP);
+                wmma::mma_sync(acc, a, b, acc);
+            }
+            wmma::store_matrix_sync(Sw + n * 16, acc, FA_SLD, wmma::mem_row_major);
+        }
+        __syncwarp();
+    };
+
+    // проход 1: максимум m и сумма l по строке (одинаковы у пары нитей)
+    float m = -FLT_MAX, l = 0.0f;
+    for (int kt = kt_begin; kt <= k_hi; kt += FA_BK) {
+        __syncthreads();
+        load_kv(Ks, Kh, kt);
+        __syncthreads();
+        scores();
+        float tm = -FLT_MAX;
+        for (int j = 0; j < 32; ++j) {
+            const int t = kt + c0 + j;
+            if (row_ok && t >= lo && t <= p) tm = fmaxf(tm, Sw[r * FA_SLD + c0 + j] * scale);
+        }
+        tm = fmaxf(tm, __shfl_xor_sync(0xFFFFFFFFu, tm, 1));
+        const float mn = fmaxf(m, tm);
+        float ts = 0.0f;
+        if (mn > -FLT_MAX)
+            for (int j = 0; j < 32; ++j) {
+                const int t = kt + c0 + j;
+                if (row_ok && t >= lo && t <= p) ts += expf(Sw[r * FA_SLD + c0 + j] * scale - mn);
+            }
+        ts += __shfl_xor_sync(0xFFFFFFFFu, ts, 1);
+        if (mn > -FLT_MAX) {
+            l = (m > -FLT_MAX ? l * expf(m - mn) : 0.0f) + ts;
+            m = mn;
+        }
+        __syncwarp();
+    }
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+
+    // проход 2: P = exp(s - m) / l, O += P·V
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) wmma::fill_fragment(o[n], 0.0f);
+    for (int kt = kt_begin; kt <= k_hi; kt += FA_BK) {
+        __syncthreads();
+        load_kv(Ks, Kh, kt);
+        load_kv(Vs, Vh, kt);
+        __syncthreads();
+        scores();
+        for (int j = 0; j < 32; ++j) {
+            const int t = kt + c0 + j;
+            float w = 0.0f;
+            if (row_ok && t >= lo && t <= p) w = expf(Sw[r * FA_SLD + c0 + j] * scale - m) * inv;
+            Pw[r * FA_PLD + c0 + j] = __float2half(w);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int k = 0; k < FA_BK / 16; ++k) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+            wmma::load_matrix_sync(a, Pw + k * 16, FA_PLD);
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
+                wmma::load_matrix_sync(b, Vs + k * 16 * HDP + n * 16, HDP);
+                wmma::mma_sync(o[n], a, b, o[n]);
+            }
+        }
+    }
+
+    // выход: через общую память (K и V больше не нужны), строки за S не пишутся
+    __syncthreads();
+    constexpr int OLD = HD + 4;
+    float* Ow = reinterpret_cast<float*>(Ks) + warp * 16 * OLD;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) wmma::store_matrix_sync(Ow + n * 16, o[n], OLD, wmma::mem_row_major);
+    __syncwarp();
+    for (int i = lane; i < 16 * HD; i += 32) {
+        const int rr = i / HD, d = i % HD;
+        const int q = q0 + warp * 16 + rr;
+        if (q < S) O[static_cast<int64_t>(q) * q_dim + h * HD + d] = Ow[rr * OLD + d];
+    }
+}
+
+template <int HD>
+void fa_launch(const __half* Qh, const __half* Kh, const __half* Vh, float* O, int S, int nh, int nkv, int past,
+               float scale, int swa, cudaStream_t s) {
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(bd_fa_prefill_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, fa_smem_bytes<HD>());
+        attr = true;
+    }
+    dim3 grid((S + FA_BQ - 1) / FA_BQ, nh);
+    bd_fa_prefill_kernel<HD><<<grid, 128, fa_smem_bytes<HD>(), s>>>(Qh, Kh, Vh, O, S, nh, nkv, past, scale, swa);
+}
+
 // строка оценок (h, i): позиция запроса p = qpos0 + i видит ключи [lo, p]
 __global__ void bd_prefill_softmax_kernel(const float* __restrict__ Sb, __half* __restrict__ Pb, int Cc,
                                           int Teff, int Tld, int qpos0, int swa) {
@@ -1446,6 +1620,42 @@ ATEN_CUDA_API bool launch_prefill_attention(const float* Q, const float* K, cons
     const int grp = n_heads / n_kv_heads;
     const int64_t q_dim = static_cast<int64_t>(n_heads) * head_dim;
     const int64_t kv_dim = static_cast<int64_t>(n_kv_heads) * head_dim;
+    auto al = [](size_t b) { return (b + 255) & ~size_t(255); };
+
+    // потоковое ядро (head_dim 64/96/128, sm_80+); PT_PREFILL_ATTN_CUBLAS=1 — прежний путь
+    static const bool force_cublas = [] {
+        const char* e = std::getenv("PT_PREFILL_ATTN_CUBLAS");
+        return e && e[0] == '1';
+    }();
+    if (!force_cublas && bd_mma_ok() && (head_dim == 64 || head_dim == 96 || head_dim == 128)) {
+        const size_t qh = static_cast<size_t>(S) * q_dim, kh = static_cast<size_t>(T) * kv_dim;
+        const size_t need = al(qh * 2) + 2 * al(kh * 2);
+        if (*ws_cap < need) {
+            if (*ws) cudaFree(*ws);
+            *ws = nullptr;
+            *ws_cap = 0;
+            if (cudaMalloc(ws, need) != cudaSuccess) {
+                *ws = nullptr;
+                cudaGetLastError();
+                return false;
+            }
+            *ws_cap = need;
+        }
+        char* base = static_cast<char*>(*ws);
+        __half* Qh = reinterpret_cast<__half*>(base);
+        __half* Kh = reinterpret_cast<__half*>(base + al(qh * 2));
+        __half* Vh = reinterpret_cast<__half*>(base + al(qh * 2) + al(kh * 2));
+        bd_to_half(Q, Qh, static_cast<int64_t>(qh), stream);
+        bd_to_half(K, Kh, static_cast<int64_t>(kh), stream);
+        bd_to_half(V, Vh, static_cast<int64_t>(kh), stream);
+        switch (head_dim) {
+            case 64: fa_launch<64>(Qh, Kh, Vh, O, S, n_heads, n_kv_heads, past, scale, swa, stream); break;
+            case 96: fa_launch<96>(Qh, Kh, Vh, O, S, n_heads, n_kv_heads, past, scale, swa, stream); break;
+            default: fa_launch<128>(Qh, Kh, Vh, O, S, n_heads, n_kv_heads, past, scale, swa, stream); break;
+        }
+        return true;
+    }
+
     const int Tld_max = (T + 7) & ~7;
     // кусок запросов: оценки fp32 + вероятности fp16 ≤ ~256 МБ
     const int64_t budget = int64_t(256) << 20;
@@ -1455,7 +1665,6 @@ ATEN_CUDA_API bool launch_prefill_attention(const float* Q, const float* K, cons
     if (C > S) C = S;
     const size_t qh = static_cast<size_t>(S) * q_dim, kh = static_cast<size_t>(T) * kv_dim;
     const size_t sc = static_cast<size_t>(n_heads) * C * Tld_max;
-    auto al = [](size_t b) { return (b + 255) & ~size_t(255); };
     const size_t need = al(qh * 2) + 2 * al(kh * 2) + al(sc * 4) + al(sc * 2);
     if (*ws_cap < need) {
         if (*ws) cudaFree(*ws);
