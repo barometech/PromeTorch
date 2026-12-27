@@ -63,17 +63,52 @@ __global__ void bd_x_to_half_kernel(const float* __restrict__ x, __half* __restr
 }
 
 // ----------------------------------------------------------------------------
-// Y[b, n] (=|+=) W[n, :] · X[b, :]   для b < B, n < N.
+// Части split-K сводит последний закончивший блок плитки 64 строк: счётчик
+// плитки cnt[blockIdx.x] (в начале workspace, обнуляется этим же блоком),
+// сумма — в том же порядке, что и раньше в отдельном ядре: R, затем части
+// 0..splits-1. Отдельного запуска сведения нет; результат не зависит от того,
+// какой блок пришёл последним.
+// ----------------------------------------------------------------------------
+constexpr int BD_CNT = 1024;   // счётчиков плиток (uint32) в начале workspace
+
+__device__ __noinline__ void bd_splitk_tail(const float* part, float* Y, const float* R, unsigned* cnt,
+                                               int B, int N) {
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned prev = atomicAdd(cnt + blockIdx.x, 1u);
+        last = prev == gridDim.y - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const int64_t total = static_cast<int64_t>(B) * N;
+    const int n0 = blockIdx.x * 64;
+    for (int e = threadIdx.x; e < 64 * B; e += blockDim.x) {
+        const int b = e >> 6, n = n0 + (e & 63);
+        if (n >= N) continue;
+        const int64_t i = static_cast<int64_t>(b) * N + n;
+        float s = R ? R[i] : 0.0f;
+        for (int k = 0; k < static_cast<int>(gridDim.y); ++k) s += __ldcg(part + k * total + i);
+        Y[i] = s;
+    }
+    if (threadIdx.x == 0) cnt[blockIdx.x] = 0;
+}
+
+// ----------------------------------------------------------------------------
+// Y[b, n] = R[b, n] + W[n, :] · X[b, :]   для b < B, n < N  (R может быть
+// nullptr или совпадать с Y).
 // Сетка: x — плитки по 64 строки (4 варпы × 16), y — части K (split-K).
-// part != nullptr: результат части пишется в part[split][B][N] (сумму сводит
-// bd_splitk_reduce_kernel), иначе прямо в Y.
+// part != nullptr: результат части пишется в part[split][B][N], сумму сводит
+// последний блок плитки (bd_splitk_tail), иначе прямо в Y.
 // ----------------------------------------------------------------------------
 template <int QT, int NT>
 __global__ void __launch_bounds__(BQ_WARPS * 32)
 bd_quant_mm_kernel(const uint8_t* __restrict__ W, int64_t row_stride,
-                   const __half* __restrict__ Xh, float* __restrict__ Y,
+                   const __half* __restrict__ Xh, float* Y,
                    float* __restrict__ part, int B, int K, int N,
-                   int sb_per_split, int accumulate) {
+                   int sb_per_split, const float* R, unsigned* cnt) {
     using namespace nvcuda;
     extern __shared__ __align__(32) unsigned char bd_smem[];
 
@@ -255,37 +290,26 @@ bd_quant_mm_kernel(const uint8_t* __restrict__ W, int64_t row_stride,
                 const float val = cs[e];
                 if (part) {
                     part[(static_cast<int64_t>(blockIdx.y) * B + b) * N + n] = val;
-                } else if (accumulate) {
-                    Y[static_cast<int64_t>(b) * N + n] += val;
                 } else {
-                    Y[static_cast<int64_t>(b) * N + n] = val;
+                    const int64_t i = static_cast<int64_t>(b) * N + n;
+                    Y[i] = (R ? R[i] : 0.0f) + val;
                 }
             }
         }
         __syncwarp();
     }
-}
-
-__global__ void bd_splitk_reduce_kernel(const float* __restrict__ part, float* __restrict__ Y,
-                                        int splits, int B, int N, int accumulate) {
-    const int64_t total = static_cast<int64_t>(B) * N;
-    for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < total;
-         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        float s = accumulate ? Y[i] : 0.0f;
-        for (int k = 0; k < splits; ++k) s += part[k * total + i];
-        Y[i] = s;
-    }
+    if (part) bd_splitk_tail(part, Y, R, cnt, B, N);
 }
 
 template <int QT, int NT>
 void bd_launch_mm(const void* W, int64_t row_stride, const __half* Xh, float* Y, float* part,
-                  int B, int K, int N, int splits, int sb_per_split, bool accumulate,
+                  int B, int K, int N, int splits, int sb_per_split, const float* R, unsigned* cnt,
                   cudaStream_t s) {
     const int smem = bq_smem(QT, NT);
     dim3 grid((N + BQ_WARPS * BQ_ROWS - 1) / (BQ_WARPS * BQ_ROWS), splits);
     bd_quant_mm_kernel<QT, NT><<<grid, BQ_WARPS * 32, smem, s>>>(
         static_cast<const uint8_t*>(W), row_stride, Xh, Y, splits > 1 ? part : nullptr,
-        B, K, N, sb_per_split, accumulate ? 1 : 0);
+        B, K, N, sb_per_split, R, cnt);
 }
 
 template <int QT>
@@ -299,12 +323,12 @@ void bd_set_attr() {
 template <int QT>
 void bd_launch_mm_nt(int NT, const void* W, int64_t row_stride, const __half* Xh, float* Y,
                      float* part, int B, int K, int N, int splits, int sb_per_split,
-                     bool accumulate, cudaStream_t s) {
+                     const float* R, unsigned* cnt, cudaStream_t s) {
     switch (NT) {
-        case 1: bd_launch_mm<QT, 1>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, accumulate, s); break;
-        case 2: bd_launch_mm<QT, 2>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, accumulate, s); break;
-        case 3: bd_launch_mm<QT, 3>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, accumulate, s); break;
-        default: bd_launch_mm<QT, 4>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, accumulate, s); break;
+        case 1: bd_launch_mm<QT, 1>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, R, cnt, s); break;
+        case 2: bd_launch_mm<QT, 2>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, R, cnt, s); break;
+        case 3: bd_launch_mm<QT, 3>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, R, cnt, s); break;
+        default: bd_launch_mm<QT, 4>(W, row_stride, Xh, Y, part, B, K, N, splits, sb_per_split, R, cnt, s); break;
     }
 }
 
@@ -424,8 +448,8 @@ __device__ __forceinline__ void to_h2(uint32_t bytes, __half2& lo, __half2& hi) 
 template <int QT, int NB>
 __global__ void __launch_bounds__(128)
 bd_mma_kernel(const uint8_t* __restrict__ W, int64_t row_stride, const __half* __restrict__ Xh,
-              float* __restrict__ Y, float* __restrict__ part, int B, int K, int N, int sb_per_split,
-              int accumulate) {
+              float* Y, float* __restrict__ part, int B, int K, int N, int sb_per_split,
+              const float* R, unsigned* cnt) {
     extern __shared__ __align__(16) unsigned char bd_mma_smem[];
     __half* xs = reinterpret_cast<__half*>(bd_mma_smem);   // [NB*8][BQ_WS_LD]
     constexpr int SBB = qb::sb_bytes(QT);
@@ -564,11 +588,15 @@ bd_mma_kernel(const uint8_t* __restrict__ W, int64_t row_stride, const __half* _
             const int n = (e < 2) ? rA : rB;
             if (b < B && n < N) {
                 const float val = acc[t][e];
-                if (part) part[(static_cast<int64_t>(blockIdx.y) * B + b) * N + n] = val;
-                else if (accumulate) Y[static_cast<int64_t>(b) * N + n] += val;
-                else Y[static_cast<int64_t>(b) * N + n] = val;
+                if (part) {
+                    part[(static_cast<int64_t>(blockIdx.y) * B + b) * N + n] = val;
+                } else {
+                    const int64_t i = static_cast<int64_t>(b) * N + n;
+                    Y[i] = (R ? R[i] : 0.0f) + val;
+                }
             }
         }
+    if (part) bd_splitk_tail(part, Y, R, cnt, B, N);
 }
 
 // m16n8k16 — с sm_80 (Ampere)
@@ -587,21 +615,21 @@ constexpr int bd_mma_smem_bytes(int nb) { return nb * 8 * BQ_WS_LD * 2; }
 
 template <int QT, int NB>
 void bd_launch_mma(const void* W, int64_t row_stride, const __half* Xh, float* Y, float* part, int B, int K,
-                   int N, int splits, int sb_per_split, bool accumulate, cudaStream_t s) {
+                   int N, int splits, int sb_per_split, const float* R, unsigned* cnt, cudaStream_t s) {
     dim3 grid((N + 63) / 64, splits);
     bd_mma_kernel<QT, NB><<<grid, 128, bd_mma_smem_bytes(NB), s>>>(static_cast<const uint8_t*>(W), row_stride, Xh, Y,
                                                              splits > 1 ? part : nullptr, B, K, N, sb_per_split,
-                                                             accumulate ? 1 : 0);
+                                                             R, cnt);
 }
 
 template <int QT>
 void bd_launch_mma_nb(int NB, const void* W, int64_t rs, const __half* X, float* Y, float* part, int B, int K, int N,
-                      int splits, int sps, bool acc, cudaStream_t s) {
+                      int splits, int sps, const float* R, unsigned* cnt, cudaStream_t s) {
     switch (NB) {
-        case 1: bd_launch_mma<QT, 1>(W, rs, X, Y, part, B, K, N, splits, sps, acc, s); break;
-        case 2: bd_launch_mma<QT, 2>(W, rs, X, Y, part, B, K, N, splits, sps, acc, s); break;
-        case 3: bd_launch_mma<QT, 3>(W, rs, X, Y, part, B, K, N, splits, sps, acc, s); break;
-        default: bd_launch_mma<QT, 4>(W, rs, X, Y, part, B, K, N, splits, sps, acc, s); break;
+        case 1: bd_launch_mma<QT, 1>(W, rs, X, Y, part, B, K, N, splits, sps, R, cnt, s); break;
+        case 2: bd_launch_mma<QT, 2>(W, rs, X, Y, part, B, K, N, splits, sps, R, cnt, s); break;
+        case 3: bd_launch_mma<QT, 3>(W, rs, X, Y, part, B, K, N, splits, sps, R, cnt, s); break;
+        default: bd_launch_mma<QT, 4>(W, rs, X, Y, part, B, K, N, splits, sps, R, cnt, s); break;
     }
 }
 
@@ -648,15 +676,19 @@ ATEN_CUDA_API int64_t batched_quant_workspace_floats(int B, int64_t K, int64_t N
     int64_t splits = (target + gx - 1) / gx;
     if (splits > nsb) splits = nsb;
     if (splits < 1) splits = 1;
-    return splits > 1 ? splits * B * N : 0;
+    if (gx > BD_CNT) splits = 1;
+    return splits > 1 ? BD_CNT + splits * B * N : 0;
 }
 
 // xh — X в fp16 из launch_batch_x_to_half (ВЫЗВАТЬ ПЕРЕД ЭТОЙ ФУНКЦИЕЙ).
-// workspace — не меньше batched_quant_workspace_floats(B, K, N) чисел.
-ATEN_CUDA_API bool launch_batched_quant_matmul(
+// workspace — не меньше batched_quant_workspace_floats(B, K, N) чисел; первые
+// BD_CNT (1024) слов — счётчики плиток, ДОЛЖНЫ быть нулями после выделения
+// (cudaMemset); ядро само возвращает их в ноль. R — остаток: Y = R + W·X
+// (nullptr — без остатка, R == Y — накопление).
+ATEN_CUDA_API bool launch_batched_quant_matmul_res(
     uint32_t qtype, const void* W, int64_t row_stride_bytes,
-    const void* xh, float* Y, float* workspace, int64_t workspace_floats,
-    int B, int K, int N, bool accumulate, cudaStream_t stream) {
+    const void* xh, float* Y, const float* R, float* workspace, int64_t workspace_floats,
+    int B, int K, int N, cudaStream_t stream) {
     if (B < 1 || B > 64 || !batched_quant_supported(qtype, K) || N <= 0) return false;
     const int NT = (B + 15) / 16;
     const int nsb = K / 256;
@@ -665,12 +697,14 @@ ATEN_CUDA_API bool launch_batched_quant_matmul(
     int splits = static_cast<int>((target + gx - 1) / gx);
     if (splits > nsb) splits = nsb;
     if (splits < 1) splits = 1;
-    if (splits > 1 && (workspace == nullptr ||
-                       static_cast<int64_t>(splits) * B * N > workspace_floats)) {
+    if (splits > 1 && (workspace == nullptr || gx > BD_CNT ||
+                       BD_CNT + static_cast<int64_t>(splits) * B * N > workspace_floats)) {
         splits = 1;
     }
     const int sb_per_split = (nsb + splits - 1) / splits;
     splits = (nsb + sb_per_split - 1) / sb_per_split;   // без пустых частей
+    unsigned* cnt = splits > 1 ? reinterpret_cast<unsigned*>(workspace) : nullptr;
+    float* part = splits > 1 ? workspace + BD_CNT : nullptr;
 
     const __half* X = static_cast<const __half*>(xh);
     // Q4_K / Q6_K — ядро на mma из регистров (sm_80+); PT_BQ_V4=1 — прежнее.
@@ -688,36 +722,116 @@ ATEN_CUDA_API bool launch_batched_quant_matmul(
             const int NB = (Bc + 7) / 8;
             const __half* Xc = X + static_cast<int64_t>(b0) * K;
             float* Yc = Y + static_cast<int64_t>(b0) * N;
+            const float* Rc = R ? R + static_cast<int64_t>(b0) * N : nullptr;
             if (qt == qb::QT_Q4_K)
-                bd_launch_mma_nb<qb::QT_Q4_K>(NB, W, row_stride_bytes, Xc, Yc, workspace, Bc, K, N, splits, sb_per_split, accumulate, stream);
+                bd_launch_mma_nb<qb::QT_Q4_K>(NB, W, row_stride_bytes, Xc, Yc, part, Bc, K, N, splits, sb_per_split, Rc, cnt, stream);
             else
-                bd_launch_mma_nb<qb::QT_Q6_K>(NB, W, row_stride_bytes, Xc, Yc, workspace, Bc, K, N, splits, sb_per_split, accumulate, stream);
-            if (splits > 1) {
-                const int64_t total = static_cast<int64_t>(Bc) * N;
-                int blocks = static_cast<int>((total + 255) / 256);
-                if (blocks > 4096) blocks = 4096;
-                bd_splitk_reduce_kernel<<<blocks, 256, 0, stream>>>(workspace, Yc, splits, Bc, N, accumulate ? 1 : 0);
-            }
+                bd_launch_mma_nb<qb::QT_Q6_K>(NB, W, row_stride_bytes, Xc, Yc, part, Bc, K, N, splits, sb_per_split, Rc, cnt, stream);
         }
         return true;
     }
-    switch (static_cast<int>(qtype)) {
-        case qb::QT_Q4_K: bd_launch_mm_nt<qb::QT_Q4_K>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;
-        case qb::QT_Q5_K: bd_launch_mm_nt<qb::QT_Q5_K>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;
-        case qb::QT_Q6_K: bd_launch_mm_nt<qb::QT_Q6_K>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;
-        case qb::QT_Q8_0: bd_launch_mm_nt<qb::QT_Q8_0>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;
-        case qb::QT_Q4_0: bd_launch_mm_nt<qb::QT_Q4_0>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;
-        case qb::QT_F16:  bd_launch_mm_nt<qb::QT_F16>(NT, W, row_stride_bytes, X, Y, workspace, B, K, N, splits, sb_per_split, accumulate, stream); break;
+    switch (qt) {
+        case qb::QT_Q4_K: bd_launch_mm_nt<qb::QT_Q4_K>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
+        case qb::QT_Q5_K: bd_launch_mm_nt<qb::QT_Q5_K>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
+        case qb::QT_Q6_K: bd_launch_mm_nt<qb::QT_Q6_K>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
+        case qb::QT_Q8_0: bd_launch_mm_nt<qb::QT_Q8_0>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
+        case qb::QT_Q4_0: bd_launch_mm_nt<qb::QT_Q4_0>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
+        case qb::QT_F16:  bd_launch_mm_nt<qb::QT_F16>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
         default: return false;
     }
-    if (splits > 1) {
-        const int64_t total = static_cast<int64_t>(B) * N;
-        int blocks = static_cast<int>((total + 255) / 256);
-        if (blocks > 4096) blocks = 4096;
-        bd_splitk_reduce_kernel<<<blocks, 256, 0, stream>>>(workspace, Y, splits, B, N,
-                                                            accumulate ? 1 : 0);
-    }
     return true;
+}
+
+ATEN_CUDA_API bool launch_batched_quant_matmul(
+    uint32_t qtype, const void* W, int64_t row_stride_bytes,
+    const void* xh, float* Y, float* workspace, int64_t workspace_floats,
+    int B, int K, int N, bool accumulate, cudaStream_t stream) {
+    return launch_batched_quant_matmul_res(qtype, W, row_stride_bytes, xh, Y, accumulate ? Y : nullptr, workspace,
+                                           workspace_floats, B, K, N, stream);
+}
+
+// ----------------------------------------------------------------------------
+// RMSNorm строк (та же арифметика и то же дерево сложения, что launch_rms_norm)
+// с записью ещё и в fp16 [Bpad, H] для ядра умножения; строки B..Bpad-1 — нули.
+// ----------------------------------------------------------------------------
+__global__ void bd_rms_norm_half_kernel(const float* __restrict__ input, const float* __restrict__ weight,
+                                        float* __restrict__ output, __half* __restrict__ xh, int B, int hidden,
+                                        float eps, bool add_one) {
+    const int row = blockIdx.x;
+    __half* yh = xh + static_cast<int64_t>(row) * hidden;
+    if (row >= B) {
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) yh[i] = __float2half(0.0f);
+        return;
+    }
+    const float* x = input + static_cast<int64_t>(row) * hidden;
+    float* y = output + static_cast<int64_t>(row) * hidden;
+    extern __shared__ float bd_rms_sh[];
+    float local_sum = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float val = x[i];
+        local_sum += val * val;
+    }
+    bd_rms_sh[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) bd_rms_sh[threadIdx.x] += bd_rms_sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    float rms = rsqrtf(bd_rms_sh[0] / hidden + eps);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float w = add_one ? (1.0f + weight[i]) : weight[i];
+        const float v = x[i] * rms * w;
+        y[i] = v;
+        yh[i] = __float2half(v);
+    }
+}
+
+ATEN_CUDA_API void launch_batch_rms_norm_half(const float* input, const float* weight, float* output, void* xh,
+                                              int B, int hidden, float eps, bool add_one, cudaStream_t stream) {
+    // размер блока — как в launch_rms_norm (то же дерево сложения)
+    int block_size = 256;
+    if (hidden > 512) block_size = 512;
+    if (hidden > 1024) block_size = 1024;
+    if (block_size > hidden) block_size = hidden;
+    int bs = 1;
+    while (bs < block_size) bs <<= 1;
+    if (bs > 1024) bs = 1024;
+    const int Bpad = (B + 15) & ~15;
+    bd_rms_norm_half_kernel<<<Bpad, bs, bs * sizeof(float), stream>>>(input, weight, output,
+                                                                      static_cast<__half*>(xh), B, hidden, eps,
+                                                                      add_one);
+}
+
+// SiLU(gate)·up (или GeGLU) — формула launch_silu_mul; пишет fp32 и fp16 [Bpad, n].
+__global__ void bd_silu_mul_half_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                        float* __restrict__ output, __half* __restrict__ xh, int64_t nvalid,
+                                        int64_t npad, bool gelu) {
+    for (int64_t idx = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; idx < npad;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        if (idx >= nvalid) { xh[idx] = __float2half(0.0f); continue; }
+        float g = gate[idx];
+        float act;
+        if (gelu) {
+            const float c = 0.7978845608028654f;
+            float x3 = g * g * g;
+            act = 0.5f * g * (1.0f + tanhf(c * (g + 0.044715f * x3)));
+        } else {
+            act = g / (1.0f + expf(-g));
+        }
+        const float v = act * up[idx];
+        output[idx] = v;
+        xh[idx] = __float2half(v);
+    }
+}
+
+ATEN_CUDA_API void launch_batch_silu_mul_half(const float* gate, const float* up, float* output, void* xh, int B,
+                                              int64_t n, bool gelu, cudaStream_t stream) {
+    const int Bpad = (B + 15) & ~15;
+    const int64_t npad = static_cast<int64_t>(Bpad) * n;
+    int blocks = static_cast<int>((npad + 255) / 256);
+    if (blocks > 8192) blocks = 8192;
+    bd_silu_mul_half_kernel<<<blocks, 256, 0, stream>>>(gate, up, output, static_cast<__half*>(xh),
+                                                         static_cast<int64_t>(B) * n, npad, gelu);
 }
 
 // ----------------------------------------------------------------------------

@@ -891,12 +891,28 @@ ATEN_CUDA_API bool batched_quant_mma_available();
 // X fp32 [B, K] → fp16 [ceil(B/16)*16, K] (лишние строки — нули).
 ATEN_CUDA_API void launch_batch_x_to_half(const float* x, void* xh, int B, int K,
                                           cudaStream_t stream = nullptr);
+// Размер workspace умножения. Первые 1024 слова — счётчики плиток split-K:
+// после выделения workspace их надо обнулить (cudaMemset), дальше ядро само
+// возвращает их в ноль.
 ATEN_CUDA_API int64_t batched_quant_workspace_floats(int B, int64_t K, int64_t N);
 // Y[b, n] (=|+=) W[n, :] · X[b, :]; false — тип или размер не поддержан (ничего не запущено).
 ATEN_CUDA_API bool launch_batched_quant_matmul(
     uint32_t qtype, const void* W, int64_t row_stride_bytes,
     const void* xh, float* Y, float* workspace, int64_t workspace_floats,
     int B, int K, int N, bool accumulate, cudaStream_t stream = nullptr);
+// Y[b, n] = R[b, n] + W[n, :] · X[b, :]; R — nullptr (без остатка) или любой
+// буфер [B, N], в том числе Y.
+ATEN_CUDA_API bool launch_batched_quant_matmul_res(
+    uint32_t qtype, const void* W, int64_t row_stride_bytes,
+    const void* xh, float* Y, const float* R, float* workspace, int64_t workspace_floats,
+    int B, int K, int N, cudaStream_t stream = nullptr);
+// launch_rms_norm для B строк (побитово тот же fp32) + fp16 в xh [ceil(B/16)*16, H].
+ATEN_CUDA_API void launch_batch_rms_norm_half(const float* input, const float* weight, float* output, void* xh,
+                                              int B, int hidden, float eps, bool add_one,
+                                              cudaStream_t stream = nullptr);
+// launch_silu_mul для B строк по n (побитово тот же fp32) + fp16 в xh [ceil(B/16)*16, n].
+ATEN_CUDA_API void launch_batch_silu_mul_half(const float* gate, const float* up, float* output, void* xh, int B,
+                                              int64_t n, bool gelu, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_batch_embedding(const float* emb, float* out, const int* d_tokens,
                                           int B, int H, cudaStream_t stream = nullptr);
 ATEN_CUDA_API void launch_batch_bias_add(float* y, const float* bias, int B, int N,
