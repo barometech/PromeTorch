@@ -33,7 +33,8 @@ namespace {
 constexpr int BQ_WARPS = 4;          // варп в блоке
 constexpr int BQ_ROWS = 16;          // строк W на варпу
 constexpr int BQ_WS_LD = 256 + 8;    // шаг строки fp16-плитки W в общей памяти
-constexpr int BD_KV_CHUNK = 256;     // длина куска KV у flash-decode
+constexpr int BD_KV_CHUNK = 64;      // длина куска KV у flash-decode (короткий контекст — больше блоков)
+constexpr int BD_HD_MAX = 256;       // наибольший head_dim у flash-decode
 
 __host__ __device__ constexpr int raw_stride(int qt) {
     // байт на строку суперблока в общей памяти (кратно 16)
@@ -96,12 +97,33 @@ __device__ __noinline__ void bd_splitk_tail(const float* part, float* Y, const f
     if (threadIdx.x == 0) cnt[blockIdx.x] = 0;
 }
 
+// Сведение частей отдельным ядром — для большого B (сумма в том же порядке,
+// что и в bd_splitk_tail: результат побитово тот же).
+__global__ void bd_splitk_reduce_kernel(const float* __restrict__ part, float* Y, const float* R,
+                                        int splits, int B, int N) {
+    const int64_t total = static_cast<int64_t>(B) * N;
+    for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < total;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float s = R ? R[i] : 0.0f;
+        for (int k = 0; k < splits; ++k) s += part[k * total + i];
+        Y[i] = s;
+    }
+}
+
+void bd_splitk_reduce(const float* part, float* Y, const float* R, int splits, int B, int N, cudaStream_t s) {
+    const int64_t total = static_cast<int64_t>(B) * N;
+    int blocks = static_cast<int>((total + 255) / 256);
+    if (blocks > 4096) blocks = 4096;
+    bd_splitk_reduce_kernel<<<blocks, 256, 0, s>>>(part, Y, R, splits, B, N);
+}
+
 // ----------------------------------------------------------------------------
 // Y[b, n] = R[b, n] + W[n, :] · X[b, :]   для b < B, n < N  (R может быть
 // nullptr или совпадать с Y).
 // Сетка: x — плитки по 64 строки (4 варпы × 16), y — части K (split-K).
 // part != nullptr: результат части пишется в part[split][B][N], сумму сводит
-// последний блок плитки (bd_splitk_tail), иначе прямо в Y.
+// последний блок плитки (bd_splitk_tail, cnt != nullptr) или отдельное ядро
+// (cnt == nullptr), иначе прямо в Y.
 // ----------------------------------------------------------------------------
 template <int QT, int NT>
 __global__ void __launch_bounds__(BQ_WARPS * 32)
@@ -298,7 +320,7 @@ bd_quant_mm_kernel(const uint8_t* __restrict__ W, int64_t row_stride,
         }
         __syncwarp();
     }
-    if (part) bd_splitk_tail(part, Y, R, cnt, B, N);
+    if (part && cnt) bd_splitk_tail(part, Y, R, cnt, B, N);
 }
 
 template <int QT, int NT>
@@ -596,7 +618,7 @@ bd_mma_kernel(const uint8_t* __restrict__ W, int64_t row_stride, const __half* _
                 }
             }
         }
-    if (part) bd_splitk_tail(part, Y, R, cnt, B, N);
+    if (part && cnt) bd_splitk_tail(part, Y, R, cnt, B, N);
 }
 
 // m16n8k16 — с sm_80 (Ampere)
@@ -703,8 +725,15 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
     }
     const int sb_per_split = (nsb + splits - 1) / splits;
     splits = (nsb + sb_per_split - 1) / sb_per_split;   // без пустых частей
-    unsigned* cnt = splits > 1 ? reinterpret_cast<unsigned*>(workspace) : nullptr;
     float* part = splits > 1 ? workspace + BD_CNT : nullptr;
+    // Части сводит последний блок плитки при малом B (без запуска ядра сведения;
+    // 1 поток Qwen3-4B на A100: +3.7 %), при большом — отдельное ядро (у одного
+    // блока на плитку слишком много сложений: 16 потоков −10 %). Порядок
+    // сложения один — результат побитово тот же. PT_BQ_TAIL_MAXB — порог.
+    static const int tail_maxb = [] {
+        const char* e = std::getenv("PT_BQ_TAIL_MAXB");
+        return e ? std::atoi(e) : 4;
+    }();
 
     const __half* X = static_cast<const __half*>(xh);
     // Q4_K / Q6_K — ядро на mma из регистров (sm_80+); PT_BQ_V4=1 — прежнее.
@@ -723,13 +752,16 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
             const __half* Xc = X + static_cast<int64_t>(b0) * K;
             float* Yc = Y + static_cast<int64_t>(b0) * N;
             const float* Rc = R ? R + static_cast<int64_t>(b0) * N : nullptr;
+            unsigned* cnt = (part && Bc <= tail_maxb) ? reinterpret_cast<unsigned*>(workspace) : nullptr;
             if (qt == qb::QT_Q4_K)
                 bd_launch_mma_nb<qb::QT_Q4_K>(NB, W, row_stride_bytes, Xc, Yc, part, Bc, K, N, splits, sb_per_split, Rc, cnt, stream);
             else
                 bd_launch_mma_nb<qb::QT_Q6_K>(NB, W, row_stride_bytes, Xc, Yc, part, Bc, K, N, splits, sb_per_split, Rc, cnt, stream);
+            if (part && !cnt) bd_splitk_reduce(part, Yc, Rc, splits, Bc, N, stream);
         }
         return true;
     }
+    unsigned* cnt = (part && B <= tail_maxb) ? reinterpret_cast<unsigned*>(workspace) : nullptr;
     switch (qt) {
         case qb::QT_Q4_K: bd_launch_mm_nt<qb::QT_Q4_K>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
         case qb::QT_Q5_K: bd_launch_mm_nt<qb::QT_Q5_K>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
@@ -739,6 +771,7 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
         case qb::QT_F16:  bd_launch_mm_nt<qb::QT_F16>(NT, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream); break;
         default: return false;
     }
+    if (part && !cnt) bd_splitk_reduce(part, Y, R, splits, B, N, stream);
     return true;
 }
 
@@ -1015,6 +1048,7 @@ __global__ void bd_flash_partial_kernel(
     extern __shared__ float sm[];
     float* qs = sm;                 // [head_dim]
     float* sc = sm + head_dim;      // [BD_KV_CHUNK]
+    float* red = sc + BD_KV_CHUNK;  // [nwarps][head_dim] — суммы p·V по варпам
     __shared__ float wr[32];
     __shared__ float s_max, s_sum;
 
@@ -1053,11 +1087,33 @@ __global__ void bd_flash_partial_kernel(
     }
     __syncthreads();
 
-    // p·V: нить на измерение d, чтение строки V подряд.
+    // p·V: варпа на свои позиции (t = warp, warp + nwarps, ...), нити по d —
+    // строка V читается подряд всей варпой; суммы варп складываются в порядке 0..nwarps-1.
+    {
+        constexpr int J = BD_HD_MAX / 32;
+        float acc[J];
+#pragma unroll
+        for (int j = 0; j < J; ++j) acc[j] = 0.0f;
+        for (int t = warp; t < len; t += nwarps) {
+            const float p = sc[t];
+            const float* vr = Vc + static_cast<int64_t>(t0 + t) * kv_dim;
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+                const int d = lane + 32 * j;
+                if (d < head_dim) acc[j] += p * vr[d];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const int d = lane + 32 * j;
+            if (d < head_dim) red[warp * head_dim + d] = acc[j];
+        }
+    }
+    __syncthreads();
     for (int d = tid; d < head_dim; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int t = 0; t < len; ++t) acc += sc[t] * Vc[static_cast<int64_t>(t0 + t) * kv_dim + d];
-        pO[pidx * head_dim + d] = acc;
+        float o = 0.0f;
+        for (int w = 0; w < nwarps; ++w) o += red[w * head_dim + d];
+        pO[pidx * head_dim + d] = o;
     }
     if (tid == 0) { pM[pidx] = s_max; pL[pidx] = s_sum; }
 }
@@ -1112,7 +1168,7 @@ ATEN_CUDA_API void launch_batch_flash_decode(
     const int splits = batch_flash_num_splits(max_seq);
     const int block = 128;
     dim3 g1(splits, n_heads, B);
-    const int sm1 = (head_dim + BD_KV_CHUNK) * sizeof(float);
+    const int sm1 = (head_dim + BD_KV_CHUNK + (block / 32) * head_dim) * sizeof(float);
     bd_flash_partial_kernel<<<g1, block, sm1, stream>>>(
         Q, d_k_tab, d_v_tab, d_slots, d_pos, pO, pL, pM, n_heads, n_kv_heads, head_dim,
         splits, scale);

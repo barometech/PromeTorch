@@ -3794,6 +3794,7 @@ public:
         if (!token_embedding.defined() && !emb_gpu_.defined()) return no("no embedding table");
         if (config.num_kv_heads <= 0 || config.num_heads % config.num_kv_heads != 0)
             return no("heads are not divisible by KV heads");
+        if (config.head_dim > 256) return no("head_dim > 256");   // предел flash-decode батча
         auto on_gpu = [](const QuantizedWeight& q, const Tensor& f) {
             return (q.valid && q.gpu_data) || (f.defined() && f.is_cuda());
         };
