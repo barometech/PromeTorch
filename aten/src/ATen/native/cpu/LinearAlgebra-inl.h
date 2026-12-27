@@ -1089,7 +1089,7 @@ PT_OPS_API SVDResult svd(const Tensor& self, bool full_matrices) {
     PT_DISPATCH_FLOATING_TYPES(self.dtype(), "svd", [&] {
         const scalar_t* a = A.data_ptr<scalar_t>();
         std::vector<double> w(a, a + n * m), v, sigma;
-        detail::jacobi_svd(w, v, sigma, n, m, full_matrices);
+        detail::jacobi_svd(w, v, sigma, n, m, full_matrices, std::is_same<scalar_t, float>::value);
         std::transform(sigma.begin(), sigma.end(), S.mutable_data_ptr<scalar_t>(), [](double x) { return static_cast<scalar_t>(x); });
         std::transform(w.begin(), w.end(), left.mutable_data_ptr<scalar_t>(), [](double x) { return static_cast<scalar_t>(x); });
         std::transform(v.begin(), v.end(), right.mutable_data_ptr<scalar_t>(), [](double x) { return static_cast<scalar_t>(x); });
