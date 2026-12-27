@@ -213,7 +213,7 @@ inline void jacobi_svd(std::vector<double>& w, std::vector<double>& v, std::vect
                 double* y = col(j);
                 const double d = t * (y[k] + (k + 1 < m ? dot_short(x + k + 1, y + k + 1, m - k - 1) : 0.0));
                 y[k] -= d;
-                PT_IVDEP
+                PT_IVDEP_IN_LAMBDA   // MSVC: __pragma(loop) is refused inside a lambda
                 for (int64_t i = k + 1; i < m; ++i) y[i] -= d * x[i];
                 // Downdate the remaining norm; recompute it once cancellation ate most of it.
                 double& r = norm2[static_cast<size_t>(j)];
@@ -265,7 +265,7 @@ inline void jacobi_svd(std::vector<double>& w, std::vector<double>& v, std::vect
                 const double* x = col(k);
                 const double d = t * (y[k] + (k + 1 < m ? dot_short(x + k + 1, y + k + 1, m - k - 1) : 0.0));
                 y[k] -= d;
-                PT_IVDEP
+                PT_IVDEP_IN_LAMBDA
                 for (int64_t i = k + 1; i < m; ++i) y[i] -= d * x[i];
             }
         }
