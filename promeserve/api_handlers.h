@@ -20,6 +20,7 @@
 #include "promeserve/tool_call.h"
 #include "promeserve/mcp_client.h"
 #include "promeserve/web_assets.h"
+#include "promeserve/think_split.h"
 
 #include <string>
 #include <vector>
@@ -37,6 +38,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <tuple>
 #include <deque>
 #include <functional>
 #include <shared_mutex>
@@ -1045,7 +1047,7 @@ private:
                                prompt.find("[INST]") == std::string::npos);
         std::string actual_prompt = needs_template ? model->apply_chat_template(prompt) : prompt;
         return complete_(model.get(), model_name, actual_prompt, /*chat=*/false, stream, opt,
-                         ctx, writer, load_ms);
+                         ctx, writer, load_ms, body.has("think") && body["think"].as_bool(false));
     }
 
     // ========================================================================
@@ -1123,7 +1125,7 @@ private:
                                           stream, ctx, writer, load_ms);
         }
         return complete_(model.get(), model_name, formatted_prompt, /*chat=*/true, stream, opt,
-                         ctx, writer, load_ms);
+                         ctx, writer, load_ms, body.has("think") && body["think"].as_bool(false));
     }
 
     // ========================================================================
@@ -1919,7 +1921,7 @@ private:
     HttpResponse complete_(torch::io::GGUFModel* model, const std::string& model_name,
                            const std::string& prompt_text, bool chat, bool stream,
                            const GenOptions& opt, const RequestCtx& ctx,
-                           StreamWriter& writer, double load_ms) {
+                           StreamWriter& writer, double load_ms, bool split_think = false) {
         std::string created_at = iso8601_now();
         try {
             if (!batch_enabled_(model))   // у батча свои ячейки; кэш модели не трогать
@@ -1932,15 +1934,23 @@ private:
         std::vector<int32_t> input_tokens = model->tokenizer.encode(prompt_text, true);
         const std::string head = "{\"model\":\"" + json_escape(model_name) + "\"" +
                                  ",\"created_at\":\"" + created_at + "\"";
-        auto content_json = [chat](const std::string& text) {
+        // "think": true — размышления <think>…</think> отдельно (как Ollama 0.9+):
+        // message.thinking у /api/chat, thinking у /api/generate
+        auto content_json = [chat](const std::string& text, const std::string& thinking = std::string()) {
+            const std::string th = thinking.empty() ? std::string()
+                                                    : ",\"thinking\":\"" + json_escape(thinking) + "\"";
             if (chat) return ",\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                             json_escape(text) + "\"}";
-            return ",\"response\":\"" + json_escape(text) + "\"";
+                             json_escape(text) + "\"" + th + "}";
+            return ",\"response\":\"" + json_escape(text) + "\"" + th;
         };
+        promeserve::ThinkSplit splitter;
         std::function<bool(const std::string&)> emit;
         if (stream) {
             emit = [&](const std::string& piece) {
-                return writer.write(head + content_json(piece) + ",\"done\":false}\n");
+                if (!split_think) return writer.write(head + content_json(piece) + ",\"done\":false}\n");
+                const auto r = splitter.feed(piece);
+                if (r.first.empty() && r.second.empty()) return true;
+                return writer.write(head + content_json(r.second, r.first) + ",\"done\":false}\n");
             };
         }
 
@@ -1949,7 +1959,16 @@ private:
         GenStatus s = run_generation_(model, input_tokens, opt, ctx, emit, st, err);
         if (s != GenStatus::Ok) return fail_(s, err, writer);
 
-        std::string final_rec = head + content_json(stream ? std::string() : st.text) +
+        std::string final_text, final_think;
+        if (!stream) {
+            if (split_think) std::tie(final_think, final_text) = promeserve::ThinkSplit::split(st.text);
+            else final_text = st.text;
+        } else if (split_think) {
+            const auto r = splitter.flush();
+            if (!r.first.empty() || !r.second.empty())
+                writer.write(head + content_json(r.second, r.first) + ",\"done\":false}\n");
+        }
+        std::string final_rec = head + content_json(final_text, final_think) +
                                 ",\"done\":true" + metrics_json_(st, ctx, load_ms) + "}";
         double tok_per_sec = (st.eval_ms > 0) ? (st.eval_count / (st.eval_ms / 1000.0)) : 0;
         std::cout << (chat ? "[Chat] " : "[Generate] ") << st.eval_count << " tokens, "
@@ -2131,11 +2150,15 @@ private:
                                  (chat ? std::string(stream ? "chat.completion.chunk" : "chat.completion")
                                        : std::string("text_completion")) +
                                  "\",\"created\":" + created + ",\"model\":\"" + json_escape(model_name) + "\"";
-        auto choice = [chat](const std::string& text, const char* finish, bool first_chunk, bool delta) {
+        // чат: размышления <think>…</think> — в reasoning_content (как vLLM с
+        // разборщиком размышлений), в content — только ответ
+        auto choice = [chat](const std::string& text, const char* finish, bool first_chunk, bool delta,
+                             const std::string& reasoning = std::string()) {
             std::string c = "{\"index\":0,";
             if (chat) {
                 c += delta ? "\"delta\":{" : "\"message\":{";
                 if (first_chunk || !delta) c += "\"role\":\"assistant\",";
+                if (!reasoning.empty()) c += "\"reasoning_content\":\"" + json_escape(reasoning) + "\",";
                 c += "\"content\":\"" + json_escape(text) + "\"}";
             } else {
                 c += "\"text\":\"" + json_escape(text) + "\",\"logprobs\":null";
@@ -2146,12 +2169,18 @@ private:
 
         std::function<bool(const std::string&)> emit;
         bool first_chunk = true;
+        promeserve::ThinkSplit splitter;
         if (stream) {
             writer.set_header("Content-Type", "text/event-stream");
             writer.set_header("Cache-Control", "no-cache");
             emit = [&](const std::string& piece) {
+                std::string co = piece, re;
+                if (chat) {
+                    std::tie(re, co) = splitter.feed(piece);
+                    if (re.empty() && co.empty()) return true;
+                }
                 const bool ok = writer.write("data: " + head + ",\"choices\":[" +
-                                             choice(piece, nullptr, first_chunk, true) + "]}\n\n");
+                                             choice(co, nullptr, first_chunk, true, re) + "]}\n\n");
                 first_chunk = false;
                 return ok;
             };
@@ -2168,6 +2197,14 @@ private:
         std::cout << "[OpenAI] " << st.eval_count << " tokens, "
                   << (st.eval_ms > 0 ? st.eval_count / (st.eval_ms / 1000.0) : 0.0) << " tok/s" << std::endl;
         if (stream) {
+            if (chat) {
+                const auto r = splitter.flush();
+                if (!r.first.empty() || !r.second.empty()) {
+                    writer.write("data: " + head + ",\"choices\":[" +
+                                 choice(r.second, nullptr, first_chunk, true, r.first) + "]}\n\n");
+                    first_chunk = false;
+                }
+            }
             writer.write("data: " + head + ",\"choices\":[" + choice("", finish, first_chunk, true) + "]}\n\n");
             if (include_usage) writer.write("data: " + head + ",\"choices\":[]," + usage + "}\n\n");
             writer.write("data: [DONE]\n\n");
@@ -2177,7 +2214,9 @@ private:
             return r;
         }
         HttpResponse r;
-        r.set_json(head + ",\"choices\":[" + choice(st.text, finish, true, false) + "]," + usage + "}");
+        std::string text = st.text, reasoning;
+        if (chat) std::tie(reasoning, text) = promeserve::ThinkSplit::split(st.text);
+        r.set_json(head + ",\"choices\":[" + choice(text, finish, true, false, reasoning) + "]," + usage + "}");
         return r;
     }
 

@@ -1864,6 +1864,12 @@ if(PT_BUILD_TESTS)
     target_link_libraries(quant_blocks_tests PRIVATE GTest::gtest GTest::gtest_main)
     gtest_discover_tests(quant_blocks_tests)
 
+    # Отделение размышлений <think> от ответа (PromeServe) — на процессоре.
+    add_executable(think_split_tests test/cpp/test_think_split.cpp)
+    target_include_directories(think_split_tests PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(think_split_tests PRIVATE GTest::gtest GTest::gtest_main)
+    gtest_discover_tests(think_split_tests)
+
     # Ядра батчевого декода на видеокарте против эталона на процессоре
     # (без видеокарты тесты пропускаются).
     if(PT_USE_CUDA AND NOT PT_USE_ROCM)
