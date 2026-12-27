@@ -4419,6 +4419,16 @@ public:
     }
 
 private:
+    // Вес можно умножить через fp16-копию и HGEMM (префилл с длинным промптом).
+    bool hgemm_type_(const QuantizedWeight& q, int64_t K) const {
+#ifdef PT_BATCH_DECODE
+        static const bool old_dq = []{ const char* e=std::getenv("PT_OLD_DEQUANT"); return e && e[0]=='1'; }();
+        if (!old_dq && at::cuda::batched_quant_supported(q.quant_type, K)) return true;
+#endif
+        (void)K;
+        return q.is_q4k();
+    }
+
     std::vector<char> bq_state_;   // по типу GGML: 0 — не сверен, 1 — верно, 2 — откат
     bool b1_batched_ = false;      // одиночный запрос — ядрами батча
 
@@ -8429,7 +8439,10 @@ public:
                 // (bq_type_ok_). PT_NO_BATCH_PREFILL=1 — прежний путь.
                 static const bool no_bp = []{ const char* e=std::getenv("PT_NO_BATCH_PREFILL"); return e && e[0]=='1'; }();
                 static const bool all_bp = []{ const char* e=std::getenv("PT_BATCH_PREFILL_ALL"); return e && e[0]=='1'; }();
-                if (!no_bp && (M <= 64 || all_bp || !qw.is_q4k())) {
+                // длинный промпт (M > 64) — HGEMM для всех типов, что умеет
+                // launch_dequant_rows_to_fp16 (раньше только Q4_K: Q6_K шёл кусками по
+                // 64 строки и читал веса M/64 раз)
+                if (!no_bp && (M <= 64 || all_bp || !hgemm_type_(qw, K))) {
                     auto output = at::empty_cuda({M, N}, a.dtype(), a.device().index());
                     if (prefill_batched_matmul_(qw, a.data_ptr<float>(), output.mutable_data_ptr<float>(), M))
                         return output;
@@ -8443,7 +8456,7 @@ public:
                 // (крупный промпт). Для коротких промптов (M<16) batch GEMV дешевле
                 // и не греет GPU лишним dequant → без регресса decode.
                 static const bool no_hgemm = []{ const char* e=std::getenv("PT_NO_HGEMM_PREFILL"); return e && e[0]=='1'; }();
-                if (!no_hgemm && M >= 16 && qw.is_q4k() && qw.gpu_data) {
+                if (!no_hgemm && M >= 16 && hgemm_type_(qw, K) && qw.gpu_data) {
                     auto output = at::empty_cuda({M, N}, a.dtype(), a.device().index());
                     int64_t wneed = (int64_t)N * K * 2;   // FP16 вес [N,K]
                     if (prefill_w_fp16_cap_ < wneed) {
@@ -8466,11 +8479,13 @@ public:
                         return output;
                     }
 #endif
-                    at::cuda::launch_dequant_q4k_to_fp16(qw.gpu_data, prefill_w_fp16_,
-                        K, N, qw.row_stride_bytes, nullptr);
-                    at::cuda::launch_cublas_hgemm(prefill_w_fp16_, a.data_ptr<float>(),
-                        output.mutable_data_ptr<float>(), (int)M, K, N, prefill_x_fp16_, nullptr);
-                    return output;
+                    if (qw.is_q4k()) {   // прежний путь — только Q4_K
+                        at::cuda::launch_dequant_q4k_to_fp16(qw.gpu_data, prefill_w_fp16_,
+                            K, N, qw.row_stride_bytes, nullptr);
+                        at::cuda::launch_cublas_hgemm(prefill_w_fp16_, a.data_ptr<float>(),
+                            output.mutable_data_ptr<float>(), (int)M, K, N, prefill_x_fp16_, nullptr);
+                        return output;
+                    }
                 }
                 // Fallback (Q6_K/Q5_K/F16/Q4_0): batch GEMV — one per input row
                 auto output = at::empty_cuda({M, N}, a.dtype(), a.device().index());
