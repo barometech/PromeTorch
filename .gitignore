@@ -155,3 +155,6 @@ data/sft_corpus.txt
 
 # Локальный список приватных строк для scripts/privacy_check.py — НЕ коммитить
 .privacy-denylist
+
+# сборка сайта (лендинг + MkDocs) для GitHub Pages
+_site/

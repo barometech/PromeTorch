@@ -1,0 +1,332 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PROMETORCH · Эльбрус E8C2</title><link rel="icon" href="data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2016%2016%22%20width%3D%22128%22%20height%3D%22128%22%20shape-rendering%3D%22crispEdges%22%20role%3D%22img%22%20aria-label%3D%22PROMETORCH%22%3E%3Cpath%20fill%3D%22%231A1410%22%20d%3D%22M0%200h16v16h-16z%22/%3E%3Cpath%20fill%3D%22%23F5F0E8%22%20d%3D%22M4%203h7v1h1v6h-1v1h-5v2h-2zM6%205v4h4v-4z%22/%3E%3Cpath%20fill%3D%22%23FF5B1F%22%20d%3D%22M6%207h1v2h-1zM7%206h1v-1h1v2h-2zM9%207h1v2h-1z%22/%3E%3Cpath%20fill%3D%22%23FF8030%22%20d%3D%22M7%207h2v1h-2z%22/%3E%3Cpath%20fill%3D%22%23FFC247%22%20d%3D%22M7%208h2v1h-2z%22/%3E%3C/svg%3E"><style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Serif:wght@400;500;600&display=swap');
+
+:root{
+  --ember:#FF5B1F;--ember-hot:#E64810;--ember-soft:#FFE3D2;--ember-deep:#9A2A05;
+  --spark:#FFC247;--spark-deep:#B5862A;
+  --steam:#F5F0E8;--steam-2:#ECE5D9;--paper:#FFFEFC;
+  --iron:#6B6862;--iron-soft:#BAB4AA;
+  --forge:#1A1410;--coal:#0B0907;--soot:#2A211A;
+  --volt:#2A6FDB;--volt-soft:#E2ECFB;--volt-deep:#0D3A82;
+  --glow:#1F8A5B;--glow-soft:#DCEFE5;
+  --char:#B23A1F;--char-soft:#F5D9D0;
+  --border:rgba(26,20,16,0.14);
+  --border-strong:rgba(26,20,16,0.30);
+  --border-on-dark:rgba(245,240,232,0.14);
+  --font-sans:'IBM Plex Sans',system-ui,sans-serif;
+  --font-mono:'IBM Plex Mono',ui-monospace,Menlo,monospace;
+  --font-serif:'IBM Plex Serif',Georgia,serif;
+}
+
+*{box-sizing:border-box;}
+html,body{margin:0;padding:0;}
+body{
+  font-family:var(--font-sans);font-size:16px;line-height:1.55;color:var(--forge);
+  background:var(--steam);
+  background-image:
+    linear-gradient(to right,rgba(26,20,16,0.04) 1px,transparent 1px),
+    linear-gradient(to bottom,rgba(26,20,16,0.04) 1px,transparent 1px);
+  background-size:24px 24px;
+  -webkit-font-smoothing:antialiased;
+}
+
+a{color:var(--ember-hot);text-decoration:none;border-bottom:1px solid transparent;}
+a:hover{border-bottom-color:currentColor;}
+
+.eye{font-family:var(--font-mono);font-size:11px;font-weight:500;text-transform:uppercase;
+  letter-spacing:0.14em;color:var(--iron);}
+.iron{color:var(--iron);}
+.ember{color:var(--ember);}
+.ember-hot{color:var(--ember-hot);}
+.volt{color:var(--volt);}
+.glow{color:var(--glow);}
+.mono{font-family:var(--font-mono);letter-spacing:-0.01em;}
+.serif{font-family:var(--font-serif);}
+
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px;}
+
+/* ===================== Header ===================== */
+.hdr{position:sticky;top:0;z-index:30;
+  background:rgba(245,240,232,0.86);backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--border);}
+.hdr__in{display:grid;grid-template-columns:auto 1fr auto;align-items:center;
+  gap:32px;height:64px;}
+.hdr__brand{display:flex;align-items:center;gap:12px;font-weight:600;font-size:15px;
+  letter-spacing:0.04em;color:var(--forge);border-bottom:none;white-space:nowrap;}
+.hdr__brand svg{flex-shrink:0;}
+.hdr__ver{font-family:var(--font-mono);font-size:11px;color:var(--iron);
+  padding:2px 6px;border:1px solid var(--border);border-radius:2px;font-weight:400;letter-spacing:0;}
+.hdr__nav{display:flex;gap:2px;flex-wrap:nowrap;}
+.hdr__nav a{font-family:var(--font-sans);font-size:13px;font-weight:500;color:var(--forge);
+  padding:6px 12px;border-radius:2px;border:none;letter-spacing:0;white-space:nowrap;}
+.hdr__nav a:hover{background:var(--steam-2);color:var(--ember-hot);}
+.hdr__nav a.on{background:var(--forge);color:var(--steam);}
+.hdr__actions{display:flex;gap:10px;align-items:center;}
+.lang{font-family:var(--font-mono);font-size:11px;font-weight:500;letter-spacing:0.06em;
+  text-transform:uppercase;border:1px solid var(--border);padding:0;display:flex;border-radius:2px;
+  overflow:hidden;background:var(--paper);}
+.lang button{font-family:inherit;font-size:inherit;font-weight:inherit;letter-spacing:inherit;
+  text-transform:inherit;border:none;background:transparent;color:var(--iron);
+  padding:5px 10px;cursor:pointer;}
+.lang button.on{background:var(--forge);color:var(--steam);}
+
+/* ===================== Buttons & chips ===================== */
+.btn{display:inline-flex;align-items:center;gap:6px;font-family:var(--font-sans);
+  font-size:13px;font-weight:500;padding:8px 14px;border-radius:4px;cursor:pointer;
+  letter-spacing:0.01em;border:1px solid transparent;text-decoration:none;white-space:nowrap;}
+.btn--primary{background:var(--ember);color:var(--paper);border-color:var(--ember);}
+.btn--primary:hover{background:var(--ember-hot);border-color:var(--ember-hot);}
+.btn--secondary{background:var(--paper);color:var(--forge);border-color:var(--border-strong);}
+.btn--secondary:hover{background:var(--steam-2);}
+.btn--ghost{background:transparent;color:var(--forge);text-decoration:underline;text-underline-offset:3px;padding-left:0;padding-right:0;}
+
+.chip{display:inline-flex;align-items:center;font-family:var(--font-mono);font-size:11px;
+  font-weight:500;letter-spacing:0.06em;text-transform:uppercase;padding:3px 9px;
+  border:1px solid var(--border);border-radius:2px;color:var(--forge);background:transparent;
+  text-decoration:none;white-space:nowrap;}
+.chip--pill{border-radius:9999px;padding:3px 11px;}
+.chip--volt{border-color:var(--volt);color:var(--volt);background:var(--volt-soft);}
+.chip--glow{border-color:var(--glow);color:var(--glow);background:var(--glow-soft);}
+.chip--spark{border-color:#B5862A;color:#7A5713;background:#FBEFD3;}
+.chip--char{border-color:var(--char);color:var(--char);background:var(--char-soft);}
+.chip--ember{border-color:var(--ember);color:var(--ember-deep);background:var(--ember-soft);}
+.chip--fill{background:var(--forge);color:var(--steam);border-color:var(--forge);}
+
+/* ===================== Section ===================== */
+.sec{padding:56px 0;}
+.sec--dark{background:var(--forge);color:var(--steam);}
+.sec--deep{background:var(--steam-2);border-top:1px solid var(--border);border-bottom:1px solid var(--border);}
+.sec__eye{margin-bottom:8px;}
+.sec__title{font-family:var(--font-sans);font-weight:600;font-size:36px;letter-spacing:-0.018em;
+  line-height:1.12;margin:0 0 20px;text-wrap:pretty;color:inherit;}
+.sec__lede{font-size:17px;line-height:1.55;max-width:64ch;margin:0 0 32px;}
+.sec--dark .sec__lede,.sec--dark .iron{color:rgba(245,240,232,0.65);}
+.sec--dark .eye{color:rgba(245,240,232,0.55);}
+.sec--dark a{color:var(--ember);}
+
+/* ===================== Hero ===================== */
+.hero{padding:64px 0 32px;}
+.hero__title{font-family:var(--font-serif);font-weight:500;font-size:84px;
+  line-height:0.95;letter-spacing:-0.028em;margin:14px 0 18px;text-wrap:pretty;}
+.hero__title small{font-size:0.28em;font-family:var(--font-mono);font-weight:500;
+  letter-spacing:0.04em;text-transform:uppercase;color:var(--iron);display:block;margin-top:6px;}
+.hero__lede{font-size:18px;line-height:1.55;max-width:62ch;margin:0 0 24px;}
+.hero__grid{display:grid;grid-template-columns:1.1fr 1fr;gap:48px;align-items:start;}
+.hero__chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 24px;}
+.hero__cta{display:flex;gap:14px;align-items:center;flex-wrap:wrap;}
+
+/* ===================== Stats ===================== */
+.stat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;}
+.card{background:var(--paper);border:1px solid var(--border);padding:20px 22px;color:var(--forge);}
+.card--accent{position:relative;padding-top:24px;}
+.card--accent::before{content:'';position:absolute;left:0;top:0;right:0;height:4px;background:var(--ember);}
+.stat-card__num{font-family:var(--font-serif);font-weight:500;font-size:64px;line-height:1;
+  letter-spacing:-0.025em;margin:10px 0 8px;font-variant-numeric:tabular-nums;color:var(--forge);}
+.stat-card__num .suf{color:var(--ember);}
+.stat-card__num .suf-sm{font-size:0.4em;color:var(--iron);font-family:var(--font-mono);
+  font-weight:500;margin-left:4px;}
+.stat-card__note{font-size:13px;color:var(--iron);line-height:1.5;}
+
+/* ===================== Code block ===================== */
+.code{background:var(--coal);color:var(--steam);border:1px solid var(--border);border-radius:4px;
+  overflow:hidden;font-family:var(--font-mono);}
+.code__bar{display:flex;justify-content:space-between;padding:10px 14px;
+  background:var(--soot);font-size:11px;letter-spacing:0.06em;text-transform:uppercase;
+  color:var(--steam);}
+.code__lang{color:var(--iron-soft);}
+.code pre{margin:0;padding:18px;font-size:13px;line-height:1.65;letter-spacing:-0.01em;overflow-x:auto;}
+.code .kw{color:var(--ember);}
+.code .nb{color:var(--volt);}
+.code .cm{color:#B8B0A4;}
+.code .st{color:#A5C97A;}
+.code .fn{color:#FFC247;}
+
+/* ===================== Table ===================== */
+.tbl{font-family:var(--font-mono);font-size:13px;background:var(--paper);
+  border:1px solid var(--border);overflow:hidden;color:var(--forge);}
+.tbl__head,.tbl__row{display:grid;padding:10px 18px;border-bottom:1px solid var(--border);}
+.tbl__head{background:var(--steam-2);font-size:10px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);border-bottom-color:var(--border-strong);}
+.tbl__row:last-child{border-bottom:none;}
+.tbl__row:hover{background:var(--steam-2);}
+.tbl__num{font-weight:500;}
+.st-pass{color:var(--glow);font-weight:500;}
+.st-partial{color:var(--spark-deep);font-weight:500;}
+.st-fail{color:var(--char);font-weight:500;}
+
+/* ===================== Bar chart ===================== */
+.bars{display:flex;flex-direction:column;gap:8px;}
+.bar-row{display:grid;grid-template-columns:minmax(80px,170px) minmax(80px,1fr) minmax(56px,auto);gap:14px;align-items:center;
+  font-family:var(--font-mono);font-size:13px;}
+.bar-row__label{font-weight:500;text-align:right;color:var(--forge);letter-spacing:-0.01em;
+  display:flex;align-items:center;justify-content:flex-end;gap:8px;}
+.bar-row__sub{color:var(--iron);font-size:11px;font-weight:400;}
+.bar-row__track{height:32px;background:var(--steam-2);position:relative;border:1px solid var(--border);overflow:hidden;}
+.sec--dark .bar-row__track{background:var(--soot);border-color:var(--border-on-dark);}
+.bar-row__fill{height:100%;background:var(--ember);position:relative;}
+.bar-row__fill--alt{background:var(--iron);}
+.bar-row__fill--volt{background:var(--volt);}
+.bar-row__fill--glow{background:var(--glow);}
+.bar-row__value{font-weight:500;color:var(--forge);font-variant-numeric:tabular-nums;}
+.sec--dark .bar-row__label,
+.sec--dark .bar-row__value{color:var(--steam);}
+
+/* ===================== Limitations ===================== */
+.limit-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;}
+.limit-card{background:var(--paper);border:1px solid var(--border);padding:16px 18px;position:relative;color:var(--forge);}
+.limit-card::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--spark);}
+.limit-card__t{font-family:var(--font-mono);font-size:13px;font-weight:500;letter-spacing:-0.01em;margin-bottom:6px;color:var(--forge);}
+.limit-card__d{font-size:13px;color:var(--iron);line-height:1.55;}
+
+/* ===================== Vendor cards ===================== */
+.vendor-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;}
+.vendor-card{display:block;background:var(--paper);border:1px solid var(--border);
+  padding:24px;text-decoration:none;color:var(--forge);border-bottom:1px solid var(--border);}
+.vendor-card:hover{border-color:var(--ember);}
+.vendor-card__eye{font-family:var(--font-mono);font-size:11px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:12px;}
+.vendor-card__title{font-family:var(--font-sans);font-weight:600;font-size:24px;letter-spacing:-0.01em;margin:0 0 8px;}
+.vendor-card__stat{font-family:var(--font-serif);font-weight:500;font-size:56px;line-height:1;
+  letter-spacing:-0.025em;margin:12px 0 8px;color:var(--forge);font-variant-numeric:tabular-nums;}
+.vendor-card__stat .suf{color:var(--ember);margin-left:2px;}
+.vendor-card__stat .suf-sm{font-size:0.36em;color:var(--iron);font-family:var(--font-mono);font-weight:500;margin-left:6px;letter-spacing:0;}
+.vendor-card__note{font-size:13px;color:var(--iron);line-height:1.5;}
+.vendor-card__more{margin-top:14px;font-family:var(--font-mono);font-size:11px;font-weight:500;
+  letter-spacing:0.06em;text-transform:uppercase;color:var(--ember-hot);}
+
+/* ===================== Footer ===================== */
+.ftr{background:var(--forge);color:var(--steam);border-top:1px solid var(--border-on-dark);}
+.ftr__in{padding:36px 0;display:grid;grid-template-columns:1fr auto;gap:24px;align-items:center;}
+.ftr__line{font-family:var(--font-mono);font-size:12px;letter-spacing:0.04em;}
+.ftr__line.iron{color:rgba(245,240,232,0.55);}
+
+.divider{height:1px;background:var(--border);margin:48px 0;}
+.sec--dark .divider{background:var(--border-on-dark);}
+
+/* ===================== Two-column section ===================== */
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:start;}
+.two-col--asym{grid-template-columns:1.2fr 1fr;}
+
+/* ===================== Donut wrap ===================== */
+.coverage{display:grid;grid-template-columns:240px 1fr;gap:32px;align-items:center;
+  background:var(--paper);border:1px solid var(--border);padding:28px;}
+
+/* ===================== Misc ===================== */
+.kbd{font-family:var(--font-mono);font-size:11px;background:var(--steam-2);
+  padding:1px 5px;border-radius:2px;border:1px solid var(--border);}
+.spec-grid{display:grid;grid-template-columns:1fr 1fr;gap:0;background:var(--paper);
+  border:1px solid var(--border);font-family:var(--font-mono);font-size:13px;}
+.spec-grid > div{padding:10px 14px;border-bottom:1px solid var(--border);}
+.spec-grid > div:nth-child(odd){background:var(--steam-2);font-size:10px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);border-right:1px solid var(--border);}
+.spec-grid > div:nth-last-child(-n+2){border-bottom:none;}
+
+/* ===================== Pixel flame motif (decorative) ===================== */
+.pixel-flame{display:inline-block;vertical-align:middle;}
+
+.hdr__brand{border:none}.hdr__date{font-family:var(--font-mono);font-size:11px;color:var(--iron);padding:2px 6px;border:1px solid var(--border);border-radius:2px}.bar-row__fill--grey{background:var(--iron-soft)}.pair{display:flex;flex-direction:column;gap:4px}.pair .bar-row__track{height:20px}.ratio{font-family:var(--font-mono);font-weight:500}.legend{display:flex;gap:18px;flex-wrap:wrap;margin-top:16px;font-family:var(--font-mono);font-size:11px;color:var(--iron)}.legend i{display:inline-block;width:14px;height:10px;margin-right:6px}.note{font-size:13px;color:var(--iron);max-width:70ch;margin-top:14px}.sec--dark .card{color:var(--forge)}.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.bits{display:grid;grid-template-columns:repeat(32,1fr);gap:2px}.bits i{height:34px;background:var(--ember)}.bits i.f{background:var(--spark)}.bits i.s{background:var(--forge)}@media(max-width:900px){.hero__grid,.two-col,.stat-grid,.vendor-grid,.limit-grid,.kv{grid-template-columns:1fr!important}.hero__title{font-size:56px}.bar-row{grid-template-columns:110px 1fr 90px}.hdr__nav{display:none}}@media(max-width:1100px){.hero__grid,.two-col{grid-template-columns:1fr!important}}.bar-row__label{min-width:0;font-size:12px;text-align:right}</style><style>
+/* PromeTorch · дополнения хендоффа. Подключать ПОСЛЕ site.css.
+   Десктоп от 901 px внешне не меняется, кроме логотипа, шрифта в блоках кода и полей футера. */
+
+/* --- Логотип в шапке: вордмарк, на узком экране знак PT --- */
+.hdr__brand svg{display:block}
+.hdr__brand .lg-mark{display:none}
+
+/* --- Правки вёрстки --- */
+.code pre{font-family:var(--font-mono)}          /* <pre> брал системный моноширинный */
+.ftr__in{padding:36px 24px}                       /* .ftr__in обнулял боковые поля .wrap */
+[id]{scroll-margin-top:80px}                      /* якоря не уходят под липкую шапку 64 px */
+
+/* --- Состояния --- */
+.btn,.hdr__nav a,.lang button,.vendor-card,.tbl__row,.input{
+  transition:background-color 120ms ease-out,border-color 120ms ease-out,color 120ms ease-out}
+.btn:active{transform:translateY(1px)}
+.btn--ghost:hover{color:var(--ember-hot)}
+.btn--danger{background:var(--char);border-color:var(--char);color:var(--paper)}
+.btn[disabled],.btn[aria-disabled=true]{background:var(--steam-2);border-color:var(--border);color:var(--iron);cursor:not-allowed;transform:none}
+:is(a,button,input,select,summary,[tabindex]):focus-visible{outline:2px solid var(--ember-hot);outline-offset:2px}
+:is(.sec--dark,.ftr,.code) :focus-visible{outline-color:var(--ember)}
+.lang button:focus-visible{outline-offset:-2px}
+.lang button.on:focus-visible{outline-color:var(--ember)}
+
+/* --- Поля форм (есть в карточке component-form, на сайте пока не стоят) --- */
+.label{display:block;font:500 11px/1.5 var(--font-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--iron);margin-bottom:4px}
+.input{font:400 14px/1.4 var(--font-mono);color:var(--forge);background:var(--paper);border:1px solid var(--border-strong);border-radius:2px;padding:8px 10px;width:100%}
+.input:hover{border-color:var(--iron)}
+.input[aria-invalid=true]{border-color:var(--char)}
+.input:disabled{background:var(--steam-2);color:var(--iron);cursor:not-allowed}
+.hint{font-size:13px;line-height:1.5;color:var(--iron);margin-top:4px}
+.hint--error{color:var(--char)}
+
+/* --- 900 px и уже: меню второй строкой, раньше оно пропадало совсем --- */
+@media(max-width:900px){
+  [id]{scroll-margin-top:120px}
+  .hdr__in{height:auto;grid-template-columns:auto 1fr;gap:0 16px;padding-top:12px}
+  .hdr__actions{justify-self:end}
+  .hdr__date{display:none}
+  .hdr__nav{display:flex;order:3;grid-column:1/-1;margin:10px -24px 0;padding:4px 12px 8px;overflow-x:auto;scrollbar-width:none}
+  .hdr__nav::-webkit-scrollbar{display:none}
+  .ftr__in{grid-template-columns:1fr;gap:16px}
+  .hero__title small{line-height:1.2}               /* подпись в две строки не слипается */
+}
+/* --- 600 px и уже --- */
+@media(max-width:600px){
+  .hdr__brand .lg-word{display:none}
+  .two-col>*,.hero__grid>*,.stat-grid>*,.vendor-grid>*{min-width:0}   /* широкая схема не растягивает сетку */
+  .hdr__brand .lg-mark{display:block}
+  .bar-row{grid-template-columns:1fr auto;gap:4px 12px}
+  .bar-row__label{justify-content:flex-start;text-align:left}
+  .bar-row>.bar-row__track,.bar-row>.pair{grid-column:1/-1;grid-row:2}
+  .card:has(>svg[width="100%"]){overflow-x:auto}
+  .card>svg[width="100%"]{min-width:560px}
+}
+@media(max-width:359px){.card--accent .stat-card__num{font-size:36px!important}}
+/* --- Палец --- */
+@media(pointer:coarse){
+  .btn,.hdr__nav a,.lang button{min-height:44px}
+  .hdr__nav a{display:inline-flex;align-items:center}
+  .lang button{min-width:44px}
+}
+@media(max-width:900px) and (pointer:coarse){[id]{scroll-margin-top:140px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+</style><link rel="icon" href="favicon.ico" sizes="48x48">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<meta name="theme-color" content="#F5F0E8">
+<meta property="og:title" content="PROMETORCH: PyTorch-совместимый фреймворк для Эльбруса, A100 и NM Card">
+<meta property="og:image" content="https://barometech.github.io/PromeTorch/og-image.png">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="css/handoff.css">
+</head><body data-screen-label="elbrus"><header class="hdr"><div class="wrap hdr__in"><a href="index.html" class="hdr__brand" aria-label="PROMETORCH, на главную"><svg viewBox="0 0 99 10" width="198" height="20" shape-rendering="crispEdges" class="lg-word" aria-hidden="true"><path fill="#1A1410" d="M0 0h7v1h1v6h-1v1h-5v2h-2zM2 2v4h4v-4zM10 0h7v1h1v6h-1v2h1v1h-2v-1h-1v-1h-3v2h-2zM12 2v4h4v-4zM20 1h1v-1h6v1h1v8h-1v1h-6v-1h-1zM22 2v6h4v-6zM30 0h2v1h1v1h1v1h2v-1h1v-1h1v-1h2v10h-2v-6h-1v1h-1v1h-2v-1h-1v-1h-1v6h-2zM42 0h7v2h-5v2h4v2h-4v2h5v2h-7zM51 0h8v2h-3v8h-2v-8h-3zM61 1h1v-1h6v1h1v8h-1v1h-6v-1h-1zM63 2v6h4v-6zM71 0h7v1h1v6h-1v2h1v1h-2v-1h-1v-1h-3v2h-2zM73 2v4h4v-4zM81 1h1v-1h6v1h1v2h-2v-1h-4v6h4v-1h2v2h-1v1h-6v-1h-1zM91 0h2v4h4v-4h2v10h-2v-4h-4v4h-2z"/><path fill="#FF5B1F" d="M2 4h1v2h-1zM3 3h1v-1h1v2h-2zM5 4h1v2h-1z"/><path fill="#FF8030" d="M3 4h2v1h-2z"/><path fill="#FFC247" d="M3 5h2v1h-2z"/></svg><svg viewBox="0 0 17 10" width="51" height="30" shape-rendering="crispEdges" class="lg-mark" aria-hidden="true"><path fill="#1A1410" d="M0 0h7v1h1v6h-1v1h-5v2h-2zM2 2v4h4v-4zM9 0h8v2h-3v8h-2v-8h-3z"/><path fill="#FF5B1F" d="M2 4h1v2h-1zM3 3h1v-1h1v2h-2zM5 4h1v2h-1z"/><path fill="#FF8030" d="M3 4h2v1h-2z"/><path fill="#FFC247" d="M3 5h2v1h-2z"/></svg></a><nav class="hdr__nav" aria-label="Платформы"><a href="index.html" class="" data-ru="Главная" data-en="Home">Главная</a><a href="elbrus.html" class="on" aria-current="page" data-ru="Эльбрус" data-en="Elbrus">Эльбрус</a><a href="a100.html" class="" data-ru="A100" data-en="A100">A100</a><a href="nmcard.html" class="" data-ru="NM Card" data-en="NM Card">NM Card</a><a href="cpu.html" class="" data-ru="CPU" data-en="CPU">CPU</a><a href="docs/" class="" data-ru="Документация" data-en="Docs">Документация</a></nav><div class="hdr__actions"><span class="hdr__date">2026-07-21</span><div class="lang" role="group" aria-label="Язык / Language"><button data-lang="ru" class="on">RU</button><button data-lang="en">EN</button></div><a class="btn btn--secondary" href="https://github.com/barometech/PromeTorch">GitHub →</a></div></div></header><main><section class="hero"><div class="wrap"><div class="eye">эльбрус 8c2 · vliw · e2k · <span class="chip chip--glow">runtime-verified</span></div><div class="hero__grid" style="margin-top:14px"><div><h1 class="hero__title"><span class="ember">6.1×</span><small><span  data-ru="быстрее PyTorch 2.7.1 · MNIST MLP" data-en="faster than PyTorch 2.7.1 · MNIST MLP">быстрее PyTorch 2.7.1 · MNIST MLP</span></small></h1><p class="hero__lede" data-ru="Сервер МЦСТ: 4× Эльбрус-8C2, 32 ядра, 1500 МГц. MNIST MLP 784→512→256→128→10, 1 эпоха: 2.76 с против 16.8 с у PyTorch 2.7.1. Node-local EML_MT даёт 1 840 GFLOPS — 80% пика. Это узкая задача: на реальных transformer-нагрузках преимущества PyTorch сохраняются." data-en="MCST server: 4× Elbrus-8C2, 32 cores, 1500 MHz. MNIST MLP 784→512→256→128→10, 1 epoch: 2.76 s vs 16.8 s for PyTorch 2.7.1. Node-local EML_MT delivers 1 840 GFLOPS — 80 % of peak. It is a narrow task: PyTorch keeps its edge on real transformer workloads.">Сервер МЦСТ: 4× Эльбрус-8C2, 32 ядра, 1500 МГц. MNIST MLP 784→512→256→128→10, 1 эпоха: 2.76 с против 16.8 с у PyTorch 2.7.1. Node-local EML_MT даёт 1 840 GFLOPS — 80% пика. Это узкая задача: на реальных transformer-нагрузках преимущества PyTorch сохраняются.</p><div class="hero__chips"><span class="chip chip--pill chip--volt">VLIW E8C2</span><span class="chip chip--pill ">4 × 8C2 · 32 ядра</span><span class="chip chip--pill ">1500 МГц</span><span class="chip chip--pill ">EML_MT BLAS</span><span class="chip chip--pill ">LCC 1.29</span></div><div class="hero__cta"><a class="btn btn--primary" href="#path" data-ru="Путь оптимизации →" data-en="Optimization path →">Путь оптимизации →</a><a class="btn btn--ghost" href="#llm" data-ru="LLM-инференс →" data-en="LLM inference →">LLM-инференс →</a></div></div><div><div class="card card--accent"><div class="eye"><span  data-ru="ключевые цифры" data-en="key numbers">ключевые цифры</span></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:18px 24px;margin-top:14px"><div><div class="stat-card__num" style="font-size:48px">2.76<span class="suf">s</span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="MNIST, 1 эпоха (PyTorch — 16.8 s)" data-en="MNIST, 1 epoch (PyTorch — 16.8 s)">MNIST, 1 эпоха (PyTorch — 16.8 s)</div></div><div><div class="stat-card__num" style="font-size:48px">1840<span class="suf"></span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="GFLOPS, 80% пика 2304" data-en="GFLOPS, 80 % of 2304 peak">GFLOPS, 80% пика 2304</div></div><div><div class="stat-card__num" style="font-size:48px">11.4<span class="suf"></span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="tok/s, qwen3:4b, lossless" data-en="tok/s, qwen3:4b, lossless">tok/s, qwen3:4b, lossless</div></div><div><div class="stat-card__num" style="font-size:48px">×6.3<span class="suf"></span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="к llama.cpp 32t (1.82 tok/s)" data-en="vs llama.cpp 32t (1.82 tok/s)">к llama.cpp 32t (1.82 tok/s)</div></div></div></div></div></div></div></section><section class="sec sec--deep"><div class="wrap"><div class="sec__eye eye">vliw</div><h2 class="sec__title"><span  data-ru="Широкая инструкция: до 6 операций за такт" data-en="Wide word: up to 6 ops per cycle">Широкая инструкция: до 6 операций за такт</span></h2><p class="sec__lede"><span  data-ru="E2K не переупорядочивает инструкции на лету — расписание строит компилятор. Дизассемблирование q8_soa4_gemv показало пик 6 операций за такт на 6-канальном VLIW. Схема ниже иллюстративная, не реальный дамп." data-en="E2K does not reorder at runtime — the compiler builds the schedule. Disassembly of q8_soa4_gemv showed a peak of 6 ops per cycle on the 6-wide VLIW. The diagram is illustrative, not a real dump.">E2K не переупорядочивает инструкции на лету — расписание строит компилятор. Дизассемблирование q8_soa4_gemv показало пик 6 операций за такт на 6-канальном VLIW. Схема ниже иллюстративная, не реальный дамп.</span></p><div class="card" style="padding:28px;"><svg viewBox="0 0 700 232" width="100%" role="img" aria-label="Схема VLIW: 4 такта по 6 каналов, операции load, fma, alu, store, nop" style="max-width:700px"><text x="60" y="44" text-anchor="end" font-family="IBM Plex Mono" font-size="11" fill="#6B6862"><tspan  data-ru="такт" data-en="cycle">такт</tspan> 1</text><rect x="72" y="20" width="96" height="40" fill="#2A6FDB"/><text x="120" y="45" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">load</text><rect x="176" y="20" width="96" height="40" fill="#2A6FDB"/><text x="224" y="45" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">load</text><rect x="280" y="20" width="96" height="40" fill="#FF5B1F"/><text x="328" y="45" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="384" y="20" width="96" height="40" fill="#FF5B1F"/><text x="432" y="45" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="488" y="20" width="96" height="40" fill="#6B6862"/><text x="536" y="45" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">alu</text><rect x="592" y="20" width="96" height="40" fill="#2A6FDB"/><text x="640" y="45" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">load</text><text x="60" y="96" text-anchor="end" font-family="IBM Plex Mono" font-size="11" fill="#6B6862"><tspan  data-ru="такт" data-en="cycle">такт</tspan> 2</text><rect x="72" y="72" width="96" height="40" fill="#2A6FDB"/><text x="120" y="97" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">load</text><rect x="176" y="72" width="96" height="40" fill="#FF5B1F"/><text x="224" y="97" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="280" y="72" width="96" height="40" fill="#FF5B1F"/><text x="328" y="97" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="384" y="72" width="96" height="40" fill="#FF5B1F"/><text x="432" y="97" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="488" y="72" width="96" height="40" fill="#FF5B1F"/><text x="536" y="97" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="592" y="72" width="96" height="40" fill="#2A6FDB"/><text x="640" y="97" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">load</text><text x="60" y="148" text-anchor="end" font-family="IBM Plex Mono" font-size="11" fill="#6B6862"><tspan  data-ru="такт" data-en="cycle">такт</tspan> 3</text><rect x="72" y="124" width="96" height="40" fill="#6B6862"/><text x="120" y="149" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">alu</text><rect x="176" y="124" width="96" height="40" fill="#FF5B1F"/><text x="224" y="149" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="280" y="124" width="96" height="40" fill="#FF5B1F"/><text x="328" y="149" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="384" y="124" width="96" height="40" fill="#FF5B1F"/><text x="432" y="149" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="488" y="124" width="96" height="40" fill="#1A1410"/><text x="536" y="149" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">store</text><rect x="592" y="124" width="96" height="40" fill="#ECE5D9"/><text x="640" y="149" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#6B6862">nop</text><text x="60" y="200" text-anchor="end" font-family="IBM Plex Mono" font-size="11" fill="#6B6862"><tspan  data-ru="такт" data-en="cycle">такт</tspan> 4</text><rect x="72" y="176" width="96" height="40" fill="#2A6FDB"/><text x="120" y="201" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">load</text><rect x="176" y="176" width="96" height="40" fill="#FF5B1F"/><text x="224" y="201" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="280" y="176" width="96" height="40" fill="#6B6862"/><text x="328" y="201" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">alu</text><rect x="384" y="176" width="96" height="40" fill="#FF5B1F"/><text x="432" y="201" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">fma</text><rect x="488" y="176" width="96" height="40" fill="#2A6FDB"/><text x="536" y="201" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">load</text><rect x="592" y="176" width="96" height="40" fill="#1A1410"/><text x="640" y="201" text-anchor="middle" font-family="IBM Plex Mono" font-size="13" font-weight="500" fill="#FFFEFC">store</text></svg><div class="legend"><span><i style="background:var(--ember)"></i>fma</span><span><i style="background:var(--iron)"></i>load / store / alu</span></div></div></div></section><section class="sec "><div class="wrap"><div class="sec__eye eye">mnist · path</div><h2 class="sec__title"><span  data-ru="От 126 с до 2.76 с" data-en="From 126 s to 2.76 s">От 126 с до 2.76 с</span></h2><p class="sec__lede"><span  data-ru="MNIST MLP-4, SGD, batch 64, 1 эпоха. Каждая строка — отдельная оптимизация; последняя — NUMA-aware EML_MT. PyTorch 2.7.1 на той же задаче — 16.8 с." data-en="MNIST MLP-4, SGD, batch 64, 1 epoch. Each row is one optimization; the last is NUMA-aware EML_MT. PyTorch 2.7.1 on the same task: 16.8 s.">MNIST MLP-4, SGD, batch 64, 1 эпоха. Каждая строка — отдельная оптимизация; последняя — NUMA-aware EML_MT. PyTorch 2.7.1 на той же задаче — 16.8 с.</span></p><div id="path"><div class="card" style="padding:28px;"><div class="bars"><div class="bar-row"><div class="bar-row__label"><span>Scalar baseline</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="100.0%" style="width:100.0%"></div></div><div class="bar-row__value">126.3 s</div></div><div class="bar-row"><div class="bar-row__label"><span>+ EML BLAS</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="95.5%" style="width:95.5%"></div></div><div class="bar-row__value">120.6 s</div></div><div class="bar-row"><div class="bar-row__label"><span>+ Memory pool</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="96.1%" style="width:96.1%"></div></div><div class="bar-row__value">121.4 s</div></div><div class="bar-row"><div class="bar-row__label"><span>+ Fused ops</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="77.0%" style="width:77.0%"></div></div><div class="bar-row__value">97.3 s</div></div><div class="bar-row"><div class="bar-row__label"><span>+ SIMD SGD</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="35.9%" style="width:35.9%"></div></div><div class="bar-row__value">45.4 s</div></div><div class="bar-row"><div class="bar-row__label"><span>+ Direct EML</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="34.6%" style="width:34.6%"></div></div><div class="bar-row__value">43.7 s</div></div><div class="bar-row"><div class="bar-row__label"><span>+ Manual backward</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="17.4%" style="width:17.4%"></div></div><div class="bar-row__value">22 s</div></div><div class="bar-row"><div class="bar-row__label"><span>Финал</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="12.0%" style="width:12.0%"></div></div><div class="bar-row__value">15.2 s</div></div><div class="bar-row"><div class="bar-row__label"><span>+ NUMA (node-local EML_MT)</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="2.2%" style="width:2.2%"></div></div><div class="bar-row__value">2.76 s</div></div><div class="bar-row"><div class="bar-row__label"><span>PyTorch 2.7.1</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="13.3%" style="width:13.3%"></div></div><div class="bar-row__value">16.8 s</div></div></div></div></div></div></section><section class="sec sec--deep"><div class="wrap"><div class="sec__eye eye">llm · qwen3:4b q4_k_m</div><h2 class="sec__title"><span  data-ru="LLM на Эльбрусе: PromeTorch TP-4 против llama.cpp" data-en="LLM on Elbrus: PromeTorch TP-4 vs llama.cpp">LLM на Эльбрусе: PromeTorch TP-4 против llama.cpp</span></h2><p class="sec__lede"><span  data-ru="Tensor parallel по 4 NUMA-узлам, Q8 SoA4 (qpmaddubsh). Честный baseline: llama.cpp 32 потока, numactl --interleave=all." data-en="Tensor parallel over 4 NUMA nodes, Q8 SoA4 (qpmaddubsh). Fair baseline: llama.cpp 32 threads, numactl --interleave=all.">Tensor parallel по 4 NUMA-узлам, Q8 SoA4 (qpmaddubsh). Честный baseline: llama.cpp 32 потока, numactl --interleave=all.</span></p><div id="llm" class="two-col"><div><div class="card" style="padding:28px;"><div class="bars"><div class="bar-row"><div class="bar-row__label"><span>qwen3-1.7B</span></div><div class="pair"><div class="bar-row__track"><div class="bar-row__fill" data-width="100.0%" style="width:100.0%"></div></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="15.8%" style="width:15.8%"></div></div></div><div class="bar-row__value"><span class="ember-hot">17.1</span> / 2.71<div class="ratio iron" style="font-size:11px">×6.3</div></div></div><div class="bar-row"><div class="bar-row__label"><span>qwen3-4B</span></div><div class="pair"><div class="bar-row__track"><div class="bar-row__fill" data-width="63.7%" style="width:63.7%"></div></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="10.6%" style="width:10.6%"></div></div></div><div class="bar-row__value"><span class="ember-hot">10.9</span> / 1.82<div class="ratio iron" style="font-size:11px">×6.0</div></div></div><div class="bar-row"><div class="bar-row__label"><span>mistral-7B</span></div><div class="pair"><div class="bar-row__track"><div class="bar-row__fill" data-width="49.7%" style="width:49.7%"></div></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="10.2%" style="width:10.2%"></div></div></div><div class="bar-row__value"><span class="ember-hot">8.5</span> / 1.74<div class="ratio iron" style="font-size:11px">×4.9</div></div></div><div class="bar-row"><div class="bar-row__label"><span>gemma3-4B</span></div><div class="pair"><div class="bar-row__track"><div class="bar-row__fill" data-width="39.2%" style="width:39.2%"></div></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="7.6%" style="width:7.6%"></div></div></div><div class="bar-row__value"><span class="ember-hot">6.7</span> / 1.3<div class="ratio iron" style="font-size:11px">×5.2</div></div></div><div class="bar-row"><div class="bar-row__label"><span>phi3.5-mini</span></div><div class="pair"><div class="bar-row__track"><div class="bar-row__fill" data-width="37.4%" style="width:37.4%"></div></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="12.2%" style="width:12.2%"></div></div></div><div class="bar-row__value"><span class="ember-hot">6.4</span> / 2.08<div class="ratio iron" style="font-size:11px">×3.1</div></div></div></div><div class="legend"><span><i style="background:var(--ember)"></i>PromeTorch TP-4, tok/s</span><span><i style="background:var(--iron)"></i>llama.cpp 32t, tok/s</span></div></div></div><div><div class="card" style="padding:28px;"><div class="eye" style="margin-bottom:12px">qwen3:4b · <span  data-ru="лестница tok/s" data-en="tok/s ladder">лестница tok/s</span></div><div class="bars"><div class="bar-row"><div class="bar-row__label"><span>llama.cpp, 32t</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="21.3%" style="width:21.3%"></div></div><div class="bar-row__value">3.3</div></div><div class="bar-row"><div class="bar-row__label"><span>1 процесс, 24t</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="33.5%" style="width:33.5%"></div></div><div class="bar-row__value">5.2</div></div><div class="bar-row"><div class="bar-row__label"><span>TP-4 + Q8 SoA4</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="60.6%" style="width:60.6%"></div></div><div class="bar-row__value">9.4</div></div><div class="bar-row"><div class="bar-row__label"><span>+ ThreadPool, NUMA</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="63.9%" style="width:63.9%"></div></div><div class="bar-row__value">9.9</div></div><div class="bar-row"><div class="bar-row__label"><span>+ 8t / rank</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="68.4%" style="width:68.4%"></div></div><div class="bar-row__value">10.6</div></div><div class="bar-row"><div class="bar-row__label"><span>+ fused gate+up</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="69.7%" style="width:69.7%"></div></div><div class="bar-row__value">10.8</div></div><div class="bar-row"><div class="bar-row__label"><span>+ fused SiLU+Q8, triple QKV</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="73.5%" style="width:73.5%"></div></div><div class="bar-row__value">11.4</div></div><div class="bar-row"><div class="bar-row__label"><span>LayerSkip 6 (lossy)</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="85.2%" style="width:85.2%"></div></div><div class="bar-row__value">13.2</div></div><div class="bar-row"><div class="bar-row__label"><span>LayerSkip 12 (lossy)</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--grey" data-width="100.0%" style="width:100.0%"></div></div><div class="bar-row__value">15.5</div></div></div><p class="note"><span  data-ru="Потолок lossless — 11.4 tok/s: подтверждён дизассемблированием, микробенчем batched GEMM и busy-spin пробой. Серые строки — lossy (пропуск слоёв)." data-en="Lossless ceiling is 11.4 tok/s: confirmed by disassembly, a batched-GEMM microbench and a busy-spin probe. Grey rows are lossy (layer skipping).">Потолок lossless — 11.4 tok/s: подтверждён дизассемблированием, микробенчем batched GEMM и busy-spin пробой. Серые строки — lossy (пропуск слоёв).</span></p></div></div></div></div></section><section class="sec "><div class="wrap"><div class="sec__eye eye">pir</div><h2 class="sec__title"><span  data-ru="PIR: своя LM без attention, обучение на Эльбрусе" data-en="PIR: an attention-free LM trained on Elbrus">PIR: своя LM без attention, обучение на Эльбрусе</span></h2><p class="sec__lede"><span  data-ru="Диагональный selective scan (родня Mamba / HGRN / RWKV), O(T). 4-процессный Local SGD по NUMA-узлам с усреднением весов через /dev/shm — NCCL и gloo на Эльбрусе нет." data-en="Diagonal selective scan (Mamba / HGRN / RWKV family), O(T). 4-process Local SGD across NUMA nodes with weight averaging via /dev/shm — no NCCL or gloo on Elbrus.">Диагональный selective scan (родня Mamba / HGRN / RWKV), O(T). 4-процессный Local SGD по NUMA-узлам с усреднением весов через /dev/shm — NCCL и gloo на Эльбрусе нет.</span></p><div class="stat-grid kv"><div class="card card--accent"><div class="stat-card__num">13.5<span class="suf-sm">M</span></div><div class="stat-card__note" data-ru="параметров, BPE 16k, русская Википедия" data-en="parameters, BPE 16k, Russian Wikipedia">параметров, BPE 16k, русская Википедия</div></div><div class="card card--accent"><div class="stat-card__num">4450<span class="suf-sm"></span></div><div class="stat-card__note" data-ru="tok/s суммарно на 32 ядрах" data-en="tok/s total on 32 cores">tok/s суммарно на 32 ядрах</div></div><div class="card card--accent"><div class="stat-card__num">360<span class="suf-sm"></span></div><div class="stat-card__note" data-ru="GFLOPS, 0.46 с / шаг" data-en="GFLOPS, 0.46 s / step">GFLOPS, 0.46 с / шаг</div></div><div class="card card--accent"><div class="stat-card__num">5.89<span class="suf-sm"></span></div><div class="stat-card__note" data-ru="loss 9.68 → 5.89 за 5000 шагов" data-en="loss 9.68 → 5.89 over 5000 steps">loss 9.68 → 5.89 за 5000 шагов</div></div></div></div></section><section class="sec sec--dark"><div class="wrap"><div class="sec__eye eye">⚠️ <span  data-ru="ограничения на эльбрусе" data-en="elbrus limits">ограничения на эльбрусе</span></div><h2 class="sec__title"><span  data-ru="Что не так" data-en="What is off">Что не так</span></h2><div class="limit-grid"><div class="limit-card"><div class="limit-card__t">TP-4 и 8B+ модели</div><div class="limit-card__d" data-ru="qwen3-8B, llama3-8B, qwen3-14B не влезают в TP-4 (OOM); идут в single-process на 2.6 / 2.7 / 1.5 tok/s." data-en="qwen3-8B, llama3-8B, qwen3-14B run out of memory under TP-4; single-process gives 2.6 / 2.7 / 1.5 tok/s.">qwen3-8B, llama3-8B, qwen3-14B не влезают в TP-4 (OOM); идут в single-process на 2.6 / 2.7 / 1.5 tok/s.</div></div><div class="limit-card"><div class="limit-card__t">PT_PIN_THREADS=1</div><div class="limit-card__d" data-ru="Нельзя включать в TP-режиме: воркеры пинятся вне cpuset, скорость падает до 1.4 tok/s." data-en="Do not set it in TP mode: workers get pinned outside their cpuset and speed drops to 1.4 tok/s.">Нельзя включать в TP-режиме: воркеры пинятся вне cpuset, скорость падает до 1.4 tok/s.</div></div><div class="limit-card"><div class="limit-card__t">Русский на 7B</div><div class="limit-card__d" data-ru="Нужен PT_PER_BLOCK_SCALE=1: без него argmax промахивается по кириллическому словарю." data-en="Needs PT_PER_BLOCK_SCALE=1; otherwise argmax misses Cyrillic vocab ids.">Нужен PT_PER_BLOCK_SCALE=1: без него argmax промахивается по кириллическому словарю.</div></div><div class="limit-card"><div class="limit-card__t">LayerSkip</div><div class="limit-card__d" data-ru="15.5 tok/s только с потерей качества текста; по умолчанию выключено." data-en="15.5 tok/s comes with degraded text; off by default.">15.5 tok/s только с потерей качества текста; по умолчанию выключено.</div></div><div class="limit-card"><div class="limit-card__t">Узкий выигрыш</div><div class="limit-card__d" data-ru="6.1× — на MNIST MLP. На общих transformer-нагрузках PyTorch быстрее." data-en="6.1× is for MNIST MLP. PyTorch stays faster on general transformer workloads.">6.1× — на MNIST MLP. На общих transformer-нагрузках PyTorch быстрее.</div></div><div class="limit-card"><div class="limit-card__t">Байкал-М / С</div><div class="limit-card__d" data-ru="Кросс-компиляция есть, на железе не проверено." data-en="Cross-compile exists, untested on hardware.">Кросс-компиляция есть, на железе не проверено.</div></div></div></div></section><section class="sec"><div class="wrap" style="text-align:center"><div class="sec__eye eye"><span  data-ru="дальше" data-en="next">дальше</span></div><h2 class="sec__title"><span  data-ru="Другие платформы" data-en="Other platforms">Другие платформы</span></h2><div style="display:flex;gap:14px;justify-content:center;flex-wrap:wrap"><a class="btn btn--primary" href="a100.html" data-ru="NVIDIA A100 →" data-en="NVIDIA A100 →">NVIDIA A100 →</a><a class="btn btn--secondary" href="nmcard.html" data-ru="NM Card →" data-en="NM Card →">NM Card →</a><a class="btn btn--secondary" href="cpu.html" data-ru="CPU x86 →" data-en="CPU x86 →">CPU x86 →</a></div></div></section></main><footer class="ftr"><div class="wrap ftr__in"><div><div class="ftr__line"><span  data-ru="1 разработчик · 236K строк · 1000+ тестов · ~35–45% покрытия PyTorch" data-en="1 dev · 236K LOC · 1000+ tests · ~35–45 % PyTorch surface">1 разработчик · 236K строк · 1000+ тестов · ~35–45% покрытия PyTorch</span></div><div class="ftr__line iron"><span  data-ru="© barometech · BSD-3 + атрибуция + запрет перепродажи фреймворка" data-en="© barometech · BSD-3 + attribution + no resale of the framework">© barometech · BSD-3 + атрибуция + запрет перепродажи фреймворка</span></div></div><div class="ftr__line iron"><span  data-ru="данные: RESULTS.md, замер 2026-07-21" data-en="data: RESULTS.md, measured 2026-07-21">данные: RESULTS.md, замер 2026-07-21</span></div></div></footer><script>
+(function(){
+  function applyLang(lang){
+    document.documentElement.lang = lang;
+    document.querySelectorAll('[data-ru]').forEach(el => {
+      const text = el.getAttribute('data-' + lang);
+      if (text != null) el.textContent = text;
+    });
+    document.querySelectorAll('[data-html-ru]').forEach(el => {
+      const html = el.getAttribute('data-html-' + lang);
+      if (html != null) el.innerHTML = html;
+    });
+    document.querySelectorAll('.lang button').forEach(b => {
+      b.classList.toggle('on', b.dataset.lang === lang);
+      b.setAttribute('aria-pressed', b.dataset.lang === lang);
+    });
+    try { localStorage.setItem('pt-lang', lang); } catch(e){}
+  }
+  function init(){
+    let lang = 'ru';
+    try { lang = localStorage.getItem('pt-lang') || 'ru'; } catch(e){}
+    applyLang(lang);
+    document.querySelectorAll('.lang button').forEach(b => {
+      b.addEventListener('click', () => applyLang(b.dataset.lang));
+    });
+    
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script></body></html>

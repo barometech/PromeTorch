@@ -1,0 +1,57 @@
+<!doctype html>
+<!-- @dsCard group="Components" name="Components · form fields" subtitle="Input, select, checkboxes with mono labels" viewport="700x280" --><html lang="en"><head><meta charset="utf-8">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Serif:wght@400;500;600&display=swap');
+:root{
+  --ember:#FF5B1F;--ember-hot:#E64810;--ember-soft:#FFE3D2;--ember-deep:#9A2A05;
+  --steam:#F5F0E8;--steam-2:#ECE5D9;--paper:#FFFEFC;
+  --iron:#6B6862;--iron-soft:#BAB4AA;
+  --forge:#1A1410;--coal:#0B0907;--soot:#2A211A;
+  --volt:#2A6FDB;--volt-soft:#E2ECFB;
+  --glow:#1F8A5B;--glow-soft:#DCEFE5;
+  --spark:#FFC247;--spark-soft:#FBEFD3;
+  --char:#B23A1F;--char-soft:#F5D9D0;
+  --border:rgba(26,20,16,0.14);--border-on-dark:rgba(245,240,232,0.14);
+  --font-sans:'IBM Plex Sans',system-ui,sans-serif;
+  --font-mono:'IBM Plex Mono',ui-monospace,Menlo,monospace;
+  --font-serif:'IBM Plex Serif',Georgia,serif;
+}
+html,body{margin:0;padding:0;}
+body{font-family:var(--font-sans);color:var(--forge);background:var(--steam);
+  -webkit-font-smoothing:antialiased;font-size:14px;line-height:1.5;}
+.eye{font-family:var(--font-mono);font-size:10px;font-weight:500;
+  text-transform:uppercase;letter-spacing:0.14em;color:var(--iron);}
+.chip{display:inline-flex;align-items:center;font-family:var(--font-mono);
+  font-size:11px;font-weight:500;letter-spacing:0.06em;text-transform:uppercase;
+  padding:4px 10px;border:1px solid var(--border);border-radius:2px;color:var(--forge);background:transparent;}
+.chip-pill{border-radius:9999px;}
+.chip-fill{background:var(--forge);color:var(--steam);border-color:var(--forge);}
+.chip-volt{border-color:var(--volt);color:var(--volt);background:var(--volt-soft);}
+.chip-glow{border-color:var(--glow);color:var(--glow);background:var(--glow-soft);}
+.chip-spark{border-color:#B5862A;color:#7A5713;background:var(--spark-soft);}
+.chip-char{border-color:var(--char);color:var(--char);background:var(--char-soft);}
+.chip-ember{border-color:var(--ember);color:var(--ember-deep);background:var(--ember-soft);}
+
+  body{background:var(--steam);}
+  .card{box-sizing:border-box;padding:24px;width:700px;}
+  
+</style></head><body><div class="card">
+<div style="display:flex;flex-direction:column;gap:10px;max-width:420px;">
+  <label style="font-family:var(--font-mono);font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:var(--iron);">model</label>
+  <input value="qwen3-4b" style="font-family:var(--font-mono);font-size:14px;padding:8px 10px;border:1px solid var(--border);border-radius:2px;background:var(--paper);">
+
+  <label style="font-family:var(--font-mono);font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:var(--iron);margin-top:4px;">device</label>
+  <select style="font-family:var(--font-mono);font-size:14px;padding:8px 10px;border:1px solid var(--border);border-radius:2px;background:var(--paper);">
+    <option>cuda:0  (a100 80gb)</option>
+    <option>elbrus:0  (e8c2 vliw)</option>
+    <option>nmcard:0  (mini · emulator)</option>
+    <option>cpu</option>
+  </select>
+
+  <div style="display:flex;gap:14px;align-items:center;margin-top:6px;">
+    <label style="display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer;"><input type="checkbox" checked> verify against pytorch</label>
+    <label style="display:flex;gap:6px;align-items:center;font-size:13px;cursor:pointer;"><input type="checkbox"> emit onnx</label>
+  </div>
+</div>
+<div class="eye" style="margin-top:14px;">form fields · 2px radius · mono labels in eyebrow style</div>
+</div></body></html>

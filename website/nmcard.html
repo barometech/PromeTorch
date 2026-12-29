@@ -1,0 +1,332 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PROMETORCH · NM Card Mini</title><link rel="icon" href="data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2016%2016%22%20width%3D%22128%22%20height%3D%22128%22%20shape-rendering%3D%22crispEdges%22%20role%3D%22img%22%20aria-label%3D%22PROMETORCH%22%3E%3Cpath%20fill%3D%22%231A1410%22%20d%3D%22M0%200h16v16h-16z%22/%3E%3Cpath%20fill%3D%22%23F5F0E8%22%20d%3D%22M4%203h7v1h1v6h-1v1h-5v2h-2zM6%205v4h4v-4z%22/%3E%3Cpath%20fill%3D%22%23FF5B1F%22%20d%3D%22M6%207h1v2h-1zM7%206h1v-1h1v2h-2zM9%207h1v2h-1z%22/%3E%3Cpath%20fill%3D%22%23FF8030%22%20d%3D%22M7%207h2v1h-2z%22/%3E%3Cpath%20fill%3D%22%23FFC247%22%20d%3D%22M7%208h2v1h-2z%22/%3E%3C/svg%3E"><style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Serif:wght@400;500;600&display=swap');
+
+:root{
+  --ember:#FF5B1F;--ember-hot:#E64810;--ember-soft:#FFE3D2;--ember-deep:#9A2A05;
+  --spark:#FFC247;--spark-deep:#B5862A;
+  --steam:#F5F0E8;--steam-2:#ECE5D9;--paper:#FFFEFC;
+  --iron:#6B6862;--iron-soft:#BAB4AA;
+  --forge:#1A1410;--coal:#0B0907;--soot:#2A211A;
+  --volt:#2A6FDB;--volt-soft:#E2ECFB;--volt-deep:#0D3A82;
+  --glow:#1F8A5B;--glow-soft:#DCEFE5;
+  --char:#B23A1F;--char-soft:#F5D9D0;
+  --border:rgba(26,20,16,0.14);
+  --border-strong:rgba(26,20,16,0.30);
+  --border-on-dark:rgba(245,240,232,0.14);
+  --font-sans:'IBM Plex Sans',system-ui,sans-serif;
+  --font-mono:'IBM Plex Mono',ui-monospace,Menlo,monospace;
+  --font-serif:'IBM Plex Serif',Georgia,serif;
+}
+
+*{box-sizing:border-box;}
+html,body{margin:0;padding:0;}
+body{
+  font-family:var(--font-sans);font-size:16px;line-height:1.55;color:var(--forge);
+  background:var(--steam);
+  background-image:
+    linear-gradient(to right,rgba(26,20,16,0.04) 1px,transparent 1px),
+    linear-gradient(to bottom,rgba(26,20,16,0.04) 1px,transparent 1px);
+  background-size:24px 24px;
+  -webkit-font-smoothing:antialiased;
+}
+
+a{color:var(--ember-hot);text-decoration:none;border-bottom:1px solid transparent;}
+a:hover{border-bottom-color:currentColor;}
+
+.eye{font-family:var(--font-mono);font-size:11px;font-weight:500;text-transform:uppercase;
+  letter-spacing:0.14em;color:var(--iron);}
+.iron{color:var(--iron);}
+.ember{color:var(--ember);}
+.ember-hot{color:var(--ember-hot);}
+.volt{color:var(--volt);}
+.glow{color:var(--glow);}
+.mono{font-family:var(--font-mono);letter-spacing:-0.01em;}
+.serif{font-family:var(--font-serif);}
+
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px;}
+
+/* ===================== Header ===================== */
+.hdr{position:sticky;top:0;z-index:30;
+  background:rgba(245,240,232,0.86);backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--border);}
+.hdr__in{display:grid;grid-template-columns:auto 1fr auto;align-items:center;
+  gap:32px;height:64px;}
+.hdr__brand{display:flex;align-items:center;gap:12px;font-weight:600;font-size:15px;
+  letter-spacing:0.04em;color:var(--forge);border-bottom:none;white-space:nowrap;}
+.hdr__brand svg{flex-shrink:0;}
+.hdr__ver{font-family:var(--font-mono);font-size:11px;color:var(--iron);
+  padding:2px 6px;border:1px solid var(--border);border-radius:2px;font-weight:400;letter-spacing:0;}
+.hdr__nav{display:flex;gap:2px;flex-wrap:nowrap;}
+.hdr__nav a{font-family:var(--font-sans);font-size:13px;font-weight:500;color:var(--forge);
+  padding:6px 12px;border-radius:2px;border:none;letter-spacing:0;white-space:nowrap;}
+.hdr__nav a:hover{background:var(--steam-2);color:var(--ember-hot);}
+.hdr__nav a.on{background:var(--forge);color:var(--steam);}
+.hdr__actions{display:flex;gap:10px;align-items:center;}
+.lang{font-family:var(--font-mono);font-size:11px;font-weight:500;letter-spacing:0.06em;
+  text-transform:uppercase;border:1px solid var(--border);padding:0;display:flex;border-radius:2px;
+  overflow:hidden;background:var(--paper);}
+.lang button{font-family:inherit;font-size:inherit;font-weight:inherit;letter-spacing:inherit;
+  text-transform:inherit;border:none;background:transparent;color:var(--iron);
+  padding:5px 10px;cursor:pointer;}
+.lang button.on{background:var(--forge);color:var(--steam);}
+
+/* ===================== Buttons & chips ===================== */
+.btn{display:inline-flex;align-items:center;gap:6px;font-family:var(--font-sans);
+  font-size:13px;font-weight:500;padding:8px 14px;border-radius:4px;cursor:pointer;
+  letter-spacing:0.01em;border:1px solid transparent;text-decoration:none;white-space:nowrap;}
+.btn--primary{background:var(--ember);color:var(--paper);border-color:var(--ember);}
+.btn--primary:hover{background:var(--ember-hot);border-color:var(--ember-hot);}
+.btn--secondary{background:var(--paper);color:var(--forge);border-color:var(--border-strong);}
+.btn--secondary:hover{background:var(--steam-2);}
+.btn--ghost{background:transparent;color:var(--forge);text-decoration:underline;text-underline-offset:3px;padding-left:0;padding-right:0;}
+
+.chip{display:inline-flex;align-items:center;font-family:var(--font-mono);font-size:11px;
+  font-weight:500;letter-spacing:0.06em;text-transform:uppercase;padding:3px 9px;
+  border:1px solid var(--border);border-radius:2px;color:var(--forge);background:transparent;
+  text-decoration:none;white-space:nowrap;}
+.chip--pill{border-radius:9999px;padding:3px 11px;}
+.chip--volt{border-color:var(--volt);color:var(--volt);background:var(--volt-soft);}
+.chip--glow{border-color:var(--glow);color:var(--glow);background:var(--glow-soft);}
+.chip--spark{border-color:#B5862A;color:#7A5713;background:#FBEFD3;}
+.chip--char{border-color:var(--char);color:var(--char);background:var(--char-soft);}
+.chip--ember{border-color:var(--ember);color:var(--ember-deep);background:var(--ember-soft);}
+.chip--fill{background:var(--forge);color:var(--steam);border-color:var(--forge);}
+
+/* ===================== Section ===================== */
+.sec{padding:56px 0;}
+.sec--dark{background:var(--forge);color:var(--steam);}
+.sec--deep{background:var(--steam-2);border-top:1px solid var(--border);border-bottom:1px solid var(--border);}
+.sec__eye{margin-bottom:8px;}
+.sec__title{font-family:var(--font-sans);font-weight:600;font-size:36px;letter-spacing:-0.018em;
+  line-height:1.12;margin:0 0 20px;text-wrap:pretty;color:inherit;}
+.sec__lede{font-size:17px;line-height:1.55;max-width:64ch;margin:0 0 32px;}
+.sec--dark .sec__lede,.sec--dark .iron{color:rgba(245,240,232,0.65);}
+.sec--dark .eye{color:rgba(245,240,232,0.55);}
+.sec--dark a{color:var(--ember);}
+
+/* ===================== Hero ===================== */
+.hero{padding:64px 0 32px;}
+.hero__title{font-family:var(--font-serif);font-weight:500;font-size:84px;
+  line-height:0.95;letter-spacing:-0.028em;margin:14px 0 18px;text-wrap:pretty;}
+.hero__title small{font-size:0.28em;font-family:var(--font-mono);font-weight:500;
+  letter-spacing:0.04em;text-transform:uppercase;color:var(--iron);display:block;margin-top:6px;}
+.hero__lede{font-size:18px;line-height:1.55;max-width:62ch;margin:0 0 24px;}
+.hero__grid{display:grid;grid-template-columns:1.1fr 1fr;gap:48px;align-items:start;}
+.hero__chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 24px;}
+.hero__cta{display:flex;gap:14px;align-items:center;flex-wrap:wrap;}
+
+/* ===================== Stats ===================== */
+.stat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;}
+.card{background:var(--paper);border:1px solid var(--border);padding:20px 22px;color:var(--forge);}
+.card--accent{position:relative;padding-top:24px;}
+.card--accent::before{content:'';position:absolute;left:0;top:0;right:0;height:4px;background:var(--ember);}
+.stat-card__num{font-family:var(--font-serif);font-weight:500;font-size:64px;line-height:1;
+  letter-spacing:-0.025em;margin:10px 0 8px;font-variant-numeric:tabular-nums;color:var(--forge);}
+.stat-card__num .suf{color:var(--ember);}
+.stat-card__num .suf-sm{font-size:0.4em;color:var(--iron);font-family:var(--font-mono);
+  font-weight:500;margin-left:4px;}
+.stat-card__note{font-size:13px;color:var(--iron);line-height:1.5;}
+
+/* ===================== Code block ===================== */
+.code{background:var(--coal);color:var(--steam);border:1px solid var(--border);border-radius:4px;
+  overflow:hidden;font-family:var(--font-mono);}
+.code__bar{display:flex;justify-content:space-between;padding:10px 14px;
+  background:var(--soot);font-size:11px;letter-spacing:0.06em;text-transform:uppercase;
+  color:var(--steam);}
+.code__lang{color:var(--iron-soft);}
+.code pre{margin:0;padding:18px;font-size:13px;line-height:1.65;letter-spacing:-0.01em;overflow-x:auto;}
+.code .kw{color:var(--ember);}
+.code .nb{color:var(--volt);}
+.code .cm{color:#B8B0A4;}
+.code .st{color:#A5C97A;}
+.code .fn{color:#FFC247;}
+
+/* ===================== Table ===================== */
+.tbl{font-family:var(--font-mono);font-size:13px;background:var(--paper);
+  border:1px solid var(--border);overflow:hidden;color:var(--forge);}
+.tbl__head,.tbl__row{display:grid;padding:10px 18px;border-bottom:1px solid var(--border);}
+.tbl__head{background:var(--steam-2);font-size:10px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);border-bottom-color:var(--border-strong);}
+.tbl__row:last-child{border-bottom:none;}
+.tbl__row:hover{background:var(--steam-2);}
+.tbl__num{font-weight:500;}
+.st-pass{color:var(--glow);font-weight:500;}
+.st-partial{color:var(--spark-deep);font-weight:500;}
+.st-fail{color:var(--char);font-weight:500;}
+
+/* ===================== Bar chart ===================== */
+.bars{display:flex;flex-direction:column;gap:8px;}
+.bar-row{display:grid;grid-template-columns:minmax(80px,170px) minmax(80px,1fr) minmax(56px,auto);gap:14px;align-items:center;
+  font-family:var(--font-mono);font-size:13px;}
+.bar-row__label{font-weight:500;text-align:right;color:var(--forge);letter-spacing:-0.01em;
+  display:flex;align-items:center;justify-content:flex-end;gap:8px;}
+.bar-row__sub{color:var(--iron);font-size:11px;font-weight:400;}
+.bar-row__track{height:32px;background:var(--steam-2);position:relative;border:1px solid var(--border);overflow:hidden;}
+.sec--dark .bar-row__track{background:var(--soot);border-color:var(--border-on-dark);}
+.bar-row__fill{height:100%;background:var(--ember);position:relative;}
+.bar-row__fill--alt{background:var(--iron);}
+.bar-row__fill--volt{background:var(--volt);}
+.bar-row__fill--glow{background:var(--glow);}
+.bar-row__value{font-weight:500;color:var(--forge);font-variant-numeric:tabular-nums;}
+.sec--dark .bar-row__label,
+.sec--dark .bar-row__value{color:var(--steam);}
+
+/* ===================== Limitations ===================== */
+.limit-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;}
+.limit-card{background:var(--paper);border:1px solid var(--border);padding:16px 18px;position:relative;color:var(--forge);}
+.limit-card::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--spark);}
+.limit-card__t{font-family:var(--font-mono);font-size:13px;font-weight:500;letter-spacing:-0.01em;margin-bottom:6px;color:var(--forge);}
+.limit-card__d{font-size:13px;color:var(--iron);line-height:1.55;}
+
+/* ===================== Vendor cards ===================== */
+.vendor-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;}
+.vendor-card{display:block;background:var(--paper);border:1px solid var(--border);
+  padding:24px;text-decoration:none;color:var(--forge);border-bottom:1px solid var(--border);}
+.vendor-card:hover{border-color:var(--ember);}
+.vendor-card__eye{font-family:var(--font-mono);font-size:11px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:12px;}
+.vendor-card__title{font-family:var(--font-sans);font-weight:600;font-size:24px;letter-spacing:-0.01em;margin:0 0 8px;}
+.vendor-card__stat{font-family:var(--font-serif);font-weight:500;font-size:56px;line-height:1;
+  letter-spacing:-0.025em;margin:12px 0 8px;color:var(--forge);font-variant-numeric:tabular-nums;}
+.vendor-card__stat .suf{color:var(--ember);margin-left:2px;}
+.vendor-card__stat .suf-sm{font-size:0.36em;color:var(--iron);font-family:var(--font-mono);font-weight:500;margin-left:6px;letter-spacing:0;}
+.vendor-card__note{font-size:13px;color:var(--iron);line-height:1.5;}
+.vendor-card__more{margin-top:14px;font-family:var(--font-mono);font-size:11px;font-weight:500;
+  letter-spacing:0.06em;text-transform:uppercase;color:var(--ember-hot);}
+
+/* ===================== Footer ===================== */
+.ftr{background:var(--forge);color:var(--steam);border-top:1px solid var(--border-on-dark);}
+.ftr__in{padding:36px 0;display:grid;grid-template-columns:1fr auto;gap:24px;align-items:center;}
+.ftr__line{font-family:var(--font-mono);font-size:12px;letter-spacing:0.04em;}
+.ftr__line.iron{color:rgba(245,240,232,0.55);}
+
+.divider{height:1px;background:var(--border);margin:48px 0;}
+.sec--dark .divider{background:var(--border-on-dark);}
+
+/* ===================== Two-column section ===================== */
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:start;}
+.two-col--asym{grid-template-columns:1.2fr 1fr;}
+
+/* ===================== Donut wrap ===================== */
+.coverage{display:grid;grid-template-columns:240px 1fr;gap:32px;align-items:center;
+  background:var(--paper);border:1px solid var(--border);padding:28px;}
+
+/* ===================== Misc ===================== */
+.kbd{font-family:var(--font-mono);font-size:11px;background:var(--steam-2);
+  padding:1px 5px;border-radius:2px;border:1px solid var(--border);}
+.spec-grid{display:grid;grid-template-columns:1fr 1fr;gap:0;background:var(--paper);
+  border:1px solid var(--border);font-family:var(--font-mono);font-size:13px;}
+.spec-grid > div{padding:10px 14px;border-bottom:1px solid var(--border);}
+.spec-grid > div:nth-child(odd){background:var(--steam-2);font-size:10px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);border-right:1px solid var(--border);}
+.spec-grid > div:nth-last-child(-n+2){border-bottom:none;}
+
+/* ===================== Pixel flame motif (decorative) ===================== */
+.pixel-flame{display:inline-block;vertical-align:middle;}
+
+.hdr__brand{border:none}.hdr__date{font-family:var(--font-mono);font-size:11px;color:var(--iron);padding:2px 6px;border:1px solid var(--border);border-radius:2px}.bar-row__fill--grey{background:var(--iron-soft)}.pair{display:flex;flex-direction:column;gap:4px}.pair .bar-row__track{height:20px}.ratio{font-family:var(--font-mono);font-weight:500}.legend{display:flex;gap:18px;flex-wrap:wrap;margin-top:16px;font-family:var(--font-mono);font-size:11px;color:var(--iron)}.legend i{display:inline-block;width:14px;height:10px;margin-right:6px}.note{font-size:13px;color:var(--iron);max-width:70ch;margin-top:14px}.sec--dark .card{color:var(--forge)}.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.bits{display:grid;grid-template-columns:repeat(32,1fr);gap:2px}.bits i{height:34px;background:var(--ember)}.bits i.f{background:var(--spark)}.bits i.s{background:var(--forge)}@media(max-width:900px){.hero__grid,.two-col,.stat-grid,.vendor-grid,.limit-grid,.kv{grid-template-columns:1fr!important}.hero__title{font-size:56px}.bar-row{grid-template-columns:110px 1fr 90px}.hdr__nav{display:none}}@media(max-width:1100px){.hero__grid,.two-col{grid-template-columns:1fr!important}}.bar-row__label{min-width:0;font-size:12px;text-align:right}</style><style>
+/* PromeTorch · дополнения хендоффа. Подключать ПОСЛЕ site.css.
+   Десктоп от 901 px внешне не меняется, кроме логотипа, шрифта в блоках кода и полей футера. */
+
+/* --- Логотип в шапке: вордмарк, на узком экране знак PT --- */
+.hdr__brand svg{display:block}
+.hdr__brand .lg-mark{display:none}
+
+/* --- Правки вёрстки --- */
+.code pre{font-family:var(--font-mono)}          /* <pre> брал системный моноширинный */
+.ftr__in{padding:36px 24px}                       /* .ftr__in обнулял боковые поля .wrap */
+[id]{scroll-margin-top:80px}                      /* якоря не уходят под липкую шапку 64 px */
+
+/* --- Состояния --- */
+.btn,.hdr__nav a,.lang button,.vendor-card,.tbl__row,.input{
+  transition:background-color 120ms ease-out,border-color 120ms ease-out,color 120ms ease-out}
+.btn:active{transform:translateY(1px)}
+.btn--ghost:hover{color:var(--ember-hot)}
+.btn--danger{background:var(--char);border-color:var(--char);color:var(--paper)}
+.btn[disabled],.btn[aria-disabled=true]{background:var(--steam-2);border-color:var(--border);color:var(--iron);cursor:not-allowed;transform:none}
+:is(a,button,input,select,summary,[tabindex]):focus-visible{outline:2px solid var(--ember-hot);outline-offset:2px}
+:is(.sec--dark,.ftr,.code) :focus-visible{outline-color:var(--ember)}
+.lang button:focus-visible{outline-offset:-2px}
+.lang button.on:focus-visible{outline-color:var(--ember)}
+
+/* --- Поля форм (есть в карточке component-form, на сайте пока не стоят) --- */
+.label{display:block;font:500 11px/1.5 var(--font-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--iron);margin-bottom:4px}
+.input{font:400 14px/1.4 var(--font-mono);color:var(--forge);background:var(--paper);border:1px solid var(--border-strong);border-radius:2px;padding:8px 10px;width:100%}
+.input:hover{border-color:var(--iron)}
+.input[aria-invalid=true]{border-color:var(--char)}
+.input:disabled{background:var(--steam-2);color:var(--iron);cursor:not-allowed}
+.hint{font-size:13px;line-height:1.5;color:var(--iron);margin-top:4px}
+.hint--error{color:var(--char)}
+
+/* --- 900 px и уже: меню второй строкой, раньше оно пропадало совсем --- */
+@media(max-width:900px){
+  [id]{scroll-margin-top:120px}
+  .hdr__in{height:auto;grid-template-columns:auto 1fr;gap:0 16px;padding-top:12px}
+  .hdr__actions{justify-self:end}
+  .hdr__date{display:none}
+  .hdr__nav{display:flex;order:3;grid-column:1/-1;margin:10px -24px 0;padding:4px 12px 8px;overflow-x:auto;scrollbar-width:none}
+  .hdr__nav::-webkit-scrollbar{display:none}
+  .ftr__in{grid-template-columns:1fr;gap:16px}
+  .hero__title small{line-height:1.2}               /* подпись в две строки не слипается */
+}
+/* --- 600 px и уже --- */
+@media(max-width:600px){
+  .hdr__brand .lg-word{display:none}
+  .two-col>*,.hero__grid>*,.stat-grid>*,.vendor-grid>*{min-width:0}   /* широкая схема не растягивает сетку */
+  .hdr__brand .lg-mark{display:block}
+  .bar-row{grid-template-columns:1fr auto;gap:4px 12px}
+  .bar-row__label{justify-content:flex-start;text-align:left}
+  .bar-row>.bar-row__track,.bar-row>.pair{grid-column:1/-1;grid-row:2}
+  .card:has(>svg[width="100%"]){overflow-x:auto}
+  .card>svg[width="100%"]{min-width:560px}
+}
+@media(max-width:359px){.card--accent .stat-card__num{font-size:36px!important}}
+/* --- Палец --- */
+@media(pointer:coarse){
+  .btn,.hdr__nav a,.lang button{min-height:44px}
+  .hdr__nav a{display:inline-flex;align-items:center}
+  .lang button{min-width:44px}
+}
+@media(max-width:900px) and (pointer:coarse){[id]{scroll-margin-top:140px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+</style><link rel="icon" href="favicon.ico" sizes="48x48">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<meta name="theme-color" content="#F5F0E8">
+<meta property="og:title" content="PROMETORCH: PyTorch-совместимый фреймворк для Эльбруса, A100 и NM Card">
+<meta property="og:image" content="https://barometech.github.io/PromeTorch/og-image.png">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="css/handoff.css">
+</head><body data-screen-label="nmcard"><header class="hdr"><div class="wrap hdr__in"><a href="index.html" class="hdr__brand" aria-label="PROMETORCH, на главную"><svg viewBox="0 0 99 10" width="198" height="20" shape-rendering="crispEdges" class="lg-word" aria-hidden="true"><path fill="#1A1410" d="M0 0h7v1h1v6h-1v1h-5v2h-2zM2 2v4h4v-4zM10 0h7v1h1v6h-1v2h1v1h-2v-1h-1v-1h-3v2h-2zM12 2v4h4v-4zM20 1h1v-1h6v1h1v8h-1v1h-6v-1h-1zM22 2v6h4v-6zM30 0h2v1h1v1h1v1h2v-1h1v-1h1v-1h2v10h-2v-6h-1v1h-1v1h-2v-1h-1v-1h-1v6h-2zM42 0h7v2h-5v2h4v2h-4v2h5v2h-7zM51 0h8v2h-3v8h-2v-8h-3zM61 1h1v-1h6v1h1v8h-1v1h-6v-1h-1zM63 2v6h4v-6zM71 0h7v1h1v6h-1v2h1v1h-2v-1h-1v-1h-3v2h-2zM73 2v4h4v-4zM81 1h1v-1h6v1h1v2h-2v-1h-4v6h4v-1h2v2h-1v1h-6v-1h-1zM91 0h2v4h4v-4h2v10h-2v-4h-4v4h-2z"/><path fill="#FF5B1F" d="M2 4h1v2h-1zM3 3h1v-1h1v2h-2zM5 4h1v2h-1z"/><path fill="#FF8030" d="M3 4h2v1h-2z"/><path fill="#FFC247" d="M3 5h2v1h-2z"/></svg><svg viewBox="0 0 17 10" width="51" height="30" shape-rendering="crispEdges" class="lg-mark" aria-hidden="true"><path fill="#1A1410" d="M0 0h7v1h1v6h-1v1h-5v2h-2zM2 2v4h4v-4zM9 0h8v2h-3v8h-2v-8h-3z"/><path fill="#FF5B1F" d="M2 4h1v2h-1zM3 3h1v-1h1v2h-2zM5 4h1v2h-1z"/><path fill="#FF8030" d="M3 4h2v1h-2z"/><path fill="#FFC247" d="M3 5h2v1h-2z"/></svg></a><nav class="hdr__nav" aria-label="Платформы"><a href="index.html" class="" data-ru="Главная" data-en="Home">Главная</a><a href="elbrus.html" class="" data-ru="Эльбрус" data-en="Elbrus">Эльбрус</a><a href="a100.html" class="" data-ru="A100" data-en="A100">A100</a><a href="nmcard.html" class="on" aria-current="page" data-ru="NM Card" data-en="NM Card">NM Card</a><a href="cpu.html" class="" data-ru="CPU" data-en="CPU">CPU</a><a href="docs/" class="" data-ru="Документация" data-en="Docs">Документация</a></nav><div class="hdr__actions"><span class="hdr__date">2026-07-21</span><div class="lang" role="group" aria-label="Язык / Language"><button data-lang="ru" class="on">RU</button><button data-lang="en">EN</button></div><a class="btn btn--secondary" href="https://github.com/barometech/PromeTorch">GitHub →</a></div></div></header><main><section class="hero"><div class="wrap"><div class="eye">nm card mini · k1879vm8ya · <span class="chip chip--spark">эмулятор</span></div><div class="hero__grid" style="margin-top:14px"><div><h1 class="hero__title"><span class="ember">88.94%</span><small><span  data-ru="MNIST · Q16.16 fixed-point · 16 виртуальных ядер NMC4" data-en="MNIST · Q16.16 fixed-point · 16 virtual NMC4 cores">MNIST · Q16.16 fixed-point · 16 виртуальных ядер NMC4</span></small></h1><p class="hero__lede" data-ru="PromeTorch — единственный известный training-фреймворк, нативно нацеленный на NM Card Mini (Q16.16 через устройство PrivateUse1). MLP 784→256→128→10, SGD lr 0.01, batch 64, 3 эпохи: 88.94% за 52.68 с. Физическая карта определяется драйвером nm_card_pci.sys, но по протоколу безопасности запуск на ней не выполнялся — это прогон эмулятора." data-en="PromeTorch is the only known training framework that natively targets NM Card Mini (Q16.16 via a PrivateUse1 device). MLP 784→256→128→10, SGD lr 0.01, batch 64, 3 epochs: 88.94 % in 52.68 s. The physical card is detected by the nm_card_pci.sys driver, but per the safety protocol nothing was run on it — this is an emulator run.">PromeTorch — единственный известный training-фреймворк, нативно нацеленный на NM Card Mini (Q16.16 через устройство PrivateUse1). MLP 784→256→128→10, SGD lr 0.01, batch 64, 3 эпохи: 88.94% за 52.68 с. Физическая карта определяется драйвером nm_card_pci.sys, но по протоколу безопасности запуск на ней не выполнялся — это прогон эмулятора.</p><div class="hero__chips"><span class="chip chip--pill chip--volt">EMULATOR</span><span class="chip chip--pill ">NM Card Mini</span><span class="chip chip--pill ">NM Quad · 4×NM6408</span><span class="chip chip--pill ">Q16.16</span></div><div class="hero__cta"><a class="btn btn--primary" href="#q1616" data-ru="Формат Q16.16 →" data-en="Q16.16 format →">Формат Q16.16 →</a><a class="btn btn--ghost" href="#quad" data-ru="NM Quad →" data-en="NM Quad →">NM Quad →</a></div></div><div><div class="card card--accent"><div class="eye"><span  data-ru="ключевые цифры" data-en="key numbers">ключевые цифры</span></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:18px 24px;margin-top:14px"><div><div class="stat-card__num" style="font-size:48px">52.7<span class="suf">s</span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="всего, ~17.6 с на эпоху" data-en="total, ~17.6 s / epoch">всего, ~17.6 с на эпоху</div></div><div><div class="stat-card__num" style="font-size:48px">3420<span class="suf"></span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="samples/s" data-en="samples/s">samples/s</div></div><div><div class="stat-card__num" style="font-size:48px">32/32<span class="suf"></span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="тестов backend проходят" data-en="backend tests pass">тестов backend проходят</div></div><div><div class="stat-card__num" style="font-size:48px">1<span class="suf">core</span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="инференс на реальной карте проверен ранее" data-en="inference on the real card verified earlier">инференс на реальной карте проверен ранее</div></div></div></div></div></div></div></section><section class="sec sec--deep"><div class="wrap"><div class="sec__eye eye">q1616</div><h2 class="sec__title"><span  data-ru="Q16.16: как карта хранит числа" data-en="Q16.16: how the card stores numbers">Q16.16: как карта хранит числа</span></h2><p class="sec__lede"><span  data-ru="32-битное слово с фиксированной точкой: знак и 15 бит целой части, 16 бит дробной. Диапазон ≈ ±32 768, шаг 2⁻¹⁶ ≈ 1.5·10⁻⁵. Вместо float — целочисленная арифметика." data-en="A 32-bit fixed-point word: sign plus 15 integer bits, 16 fractional bits. Range ≈ ±32 768, step 2⁻¹⁶ ≈ 1.5·10⁻⁵. Integer arithmetic instead of float.">32-битное слово с фиксированной точкой: знак и 15 бит целой части, 16 бит дробной. Диапазон ≈ ±32 768, шаг 2⁻¹⁶ ≈ 1.5·10⁻⁵. Вместо float — целочисленная арифметика.</span></p><div id="q1616"><div class="card" style="padding:28px;"><div class="bits"><i class="s"></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i></div><div style="display:grid;grid-template-columns:1fr 1fr;margin-top:8px;font-family:var(--font-mono);font-size:11px;color:var(--iron)"><div>◀ <span  data-ru="знак + 15 бит целой части" data-en="sign + 15 integer bits">знак + 15 бит целой части</span></div><div style="text-align:right"><span  data-ru="16 бит дробной части" data-en="16 fractional bits">16 бит дробной части</span> ▶</div></div><div class="legend"><span><i style="background:var(--ember)"></i>sign / integer</span><span><i style="background:var(--iron)"></i>fractional</span></div></div></div></div></section><section class="sec "><div class="wrap"><div class="sec__eye eye">path</div><h2 class="sec__title"><span  data-ru="Путь тензора" data-en="Tensor path">Путь тензора</span></h2><p class="sec__lede"><span  data-ru="Тот же autograd-движок, что на CPU и CUDA; отличается только backend. Реальная карта — лесенка 1→2→4→16 ядер и только с одобрения пользователя." data-en="The same autograd engine as on CPU and CUDA; only the backend differs. The physical card follows a 1→2→4→16 core staircase, and only with user approval.">Тот же autograd-движок, что на CPU и CUDA; отличается только backend. Реальная карта — лесенка 1→2→4→16 ядер и только с одобрения пользователя.</span></p><div class="card" style="padding:28px;"><svg viewBox="0 0 760 140" width="100%" role="img" aria-label="Схема пути тензора: PromeTorch autograd, device PrivateUse1, backend nmcard, затем эмулятор (16 виртуальных NMC4) или физическая карта (1 ядро, инференс)" font-family="IBM Plex Mono" font-size="12"><rect x="10" y="30" width="170" height="70" fill="#1A1410" stroke="#1A1410"/><text x="95" y="58" text-anchor="middle" fill="#F5F0E8" font-weight="500">PromeTorch</text><text x="95" y="78" text-anchor="middle" fill="#F5F0E8" font-weight="500">autograd</text><rect x="210" y="30" width="170" height="70" fill="#ECE5D9" stroke="#1A1410"/><text x="295" y="58" text-anchor="middle" fill="#1A1410" font-weight="500">device</text><text x="295" y="78" text-anchor="middle" fill="#1A1410" font-weight="500">PrivateUse1</text><rect x="410" y="30" width="170" height="70" fill="#FF5B1F" stroke="#1A1410"/><text x="495" y="58" text-anchor="middle" fill="#FFFEFC" font-weight="500">backend</text><text x="495" y="78" text-anchor="middle" fill="#FFFEFC" font-weight="500">nmcard</text><line x1="180" y1="65" x2="210" y2="65" stroke="#1A1410" stroke-width="2"/><line x1="380" y1="65" x2="410" y2="65" stroke="#1A1410" stroke-width="2"/><rect x="600" y="8" width="150" height="50" fill="#DCEFE5" stroke="#1F8A5B"/><text x="675" y="30" text-anchor="middle" fill="#1F8A5B" font-weight="500">эмулятор</text><text x="675" y="47" text-anchor="middle" fill="#1F8A5B">16 виртуальных NMC4</text><rect x="600" y="76" width="150" height="50" fill="#FBEFD3" stroke="#B5862A"/><text x="675" y="98" text-anchor="middle" fill="#7A5713" font-weight="500">физическая карта</text><text x="675" y="115" text-anchor="middle" fill="#7A5713">1 ядро, инференс</text><line x1="580" y1="65" x2="600" y2="33" stroke="#1A1410" stroke-width="2"/><line x1="580" y1="65" x2="600" y2="101" stroke="#1A1410" stroke-width="2"/></svg></div></div></section><section class="sec sec--deep"><div class="wrap"><div class="sec__eye eye">nm quad · 4×nm6408</div><h2 class="sec__title"><span  data-ru="NM Quad: 64 ядра NMC4, 16 стабильных" data-en="NM Quad: 64 NMC4 cores, 16 stable">NM Quad: 64 ядра NMC4, 16 стабильных</span></h2><p class="sec__lede"><span  data-ru="Профиль на удалённой плате партнёра. SIMD-ускорение nmpp MM — в 100× относительно собственного скалярного C++ (не относительно cuBLAS или PyTorch). В 64-ядерном режиме упирается в DDR и зависает." data-en="Profiled on a partner’s remote board. nmpp MM SIMD speedup is 100× versus our own scalar C++ (not versus cuBLAS or PyTorch). The 64-core mode hits DDR contention and hangs.">Профиль на удалённой плате партнёра. SIMD-ускорение nmpp MM — в 100× относительно собственного скалярного C++ (не относительно cuBLAS или PyTorch). В 64-ядерном режиме упирается в DDR и зависает.</span></p><div id="quad" class="two-col"><div><div class="card" style="padding:28px;"><div class="eye" style="margin-bottom:12px">nanoGPT · TinyStories · <span  data-ru="финальный loss (меньше — лучше)" data-en="final loss (lower is better)">финальный loss (меньше — лучше)</span></div><div class="bars"><div class="bar-row"><div class="bar-row__label"><span>1 слой, 1000 шагов, 1 MB</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="91.0%" style="width:91.0%"></div></div><div class="bar-row__value">2.73</div></div><div class="bar-row"><div class="bar-row__label"><span>1 слой, 4 чипа</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="80.3%" style="width:80.3%"></div></div><div class="bar-row__value">2.41</div></div><div class="bar-row"><div class="bar-row__label"><span>1 слой × 16 ядер</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="84.0%" style="width:84.0%"></div></div><div class="bar-row__value">2.52</div></div><div class="bar-row"><div class="bar-row__label"><span>1 слой + AdamW + 4 MB</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="79.0%" style="width:79.0%"></div></div><div class="bar-row__value">2.37</div></div><div class="bar-row"><div class="bar-row__label"><span>2 слоя, середина обучения</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="75.7%" style="width:75.7%"></div></div><div class="bar-row__value">2.27</div></div><div class="bar-row"><div class="bar-row__label"><span>2 слоя, 16 ядер × 2000 шагов</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="82.0%" style="width:82.0%"></div></div><div class="bar-row__value">2.46</div></div></div><p class="note"><span  data-ru="Byte-level трансформер: forward, backward и AdamW целиком на NMC4 (nmc-gcc 4.8.3). 2-слойная генерация — биграммы (he, it, at, is)." data-en="Byte-level transformer: forward, backward and AdamW entirely on NMC4 (nmc-gcc 4.8.3). The 2-layer model generates bigrams (he, it, at, is).">Byte-level трансформер: forward, backward и AdamW целиком на NMC4 (nmc-gcc 4.8.3). 2-слойная генерация — биграммы (he, it, at, is).</span></p></div></div><div><div class="card" style="padding:28px;"><div class="eye" style="margin-bottom:12px">Qwen3-4B · <span  data-ru="фундамент на 1 ядре NMC4" data-en="foundation on 1 NMC4 core">фундамент на 1 ядре NMC4</span></div><div class="tbl" style="border:none"><div class="tbl__head" style="grid-template-columns:1.6fr 1.2fr .7fr"><div><span  data-ru="компонент" data-en="component">компонент</span></div><div><span  data-ru="точность" data-en="accuracy">точность</span></div><div><span  data-ru="время" data-en="time">время</span></div></div><div class="tbl__row" style="grid-template-columns:1.6fr 1.2fr .7fr"><div>Q4_K dequant</div><div class="iron">bit-exact</div><div class="tbl__num">< 1 ms</div></div><div class="tbl__row" style="grid-template-columns:1.6fr 1.2fr .7fr"><div>Q4_K GEMV, K=2560</div><div class="iron">max diff 3.6e-07</div><div class="tbl__num">24.9 ms</div></div><div class="tbl__row" style="grid-template-columns:1.6fr 1.2fr .7fr"><div>Q6_K GEMV, K=2560</div><div class="iron">bit-exact</div><div class="tbl__num">81 ms</div></div><div class="tbl__row" style="grid-template-columns:1.6fr 1.2fr .7fr"><div>RMSNorm, K=2560</div><div class="iron">max diff 3e-08</div><div class="tbl__num">< 1 ms</div></div><div class="tbl__row" style="grid-template-columns:1.6fr 1.2fr .7fr"><div>Attention, 1 голова</div><div class="iron">max diff 1.5e-08</div><div class="tbl__num">56 ms</div></div><div class="tbl__row" style="grid-template-columns:1.6fr 1.2fr .7fr"><div>Полный слой Qwen (18 операций)</div><div class="iron">функционально, diff 0.05</div><div class="tbl__num">3 052 ms</div></div></div><p class="note"><span  data-ru="Оценка: ~78 мин на токен на одном ядре, ~5 мин на 16 ядрах, ~1 токен/мин с SIMD-ассемблером. Это заготовка, не инференс." data-en="Estimate: ~78 min per token on one core, ~5 min on 16, ~1 token/min with SIMD asm. This is a foundation, not usable inference.">Оценка: ~78 мин на токен на одном ядре, ~5 мин на 16 ядрах, ~1 токен/мин с SIMD-ассемблером. Это заготовка, не инференс.</span></p></div></div></div></div></section><section class="sec sec--dark"><div class="wrap"><div class="sec__eye eye">⚠️ <span  data-ru="ограничения nm card" data-en="nm card limits">ограничения nm card</span></div><h2 class="sec__title"><span  data-ru="Чего здесь нет" data-en="What is missing">Чего здесь нет</span></h2><div class="limit-grid"><div class="limit-card"><div class="limit-card__t">Реальная карта</div><div class="limit-card__d" data-ru="Обучающих запусков на железе не было: только эмулятор и 1-ядерный инференс." data-en="No training runs on hardware: only the emulator and 1-core inference.">Обучающих запусков на железе не было: только эмулятор и 1-ядерный инференс.</div></div><div class="limit-card"><div class="limit-card__t">Скорость — не измерена</div><div class="limit-card__d" data-ru="Цифры 52.68 с и 3 420 samples/s — эмуляция, не время карты." data-en="52.68 s and 3 420 samples/s are emulation, not card timing.">Цифры 52.68 с и 3 420 samples/s — эмуляция, не время карты.</div></div><div class="limit-card"><div class="limit-card__t">NM Quad: 16 из 64</div><div class="limit-card__d" data-ru="64-ядерный режим — DDR contention и hang." data-en="64-core mode causes DDR contention and hangs.">64-ядерный режим — DDR contention и hang.</div></div><div class="limit-card"><div class="limit-card__t">705 tok/s — микробенч</div><div class="limit-card__d" data-ru="Игрушечный GPT (D=128, L=2, V=65), loss 4.45: модель не сходится, это throughput." data-en="Toy GPT (D=128, L=2, V=65), loss 4.45: not converging, a throughput microbench.">Игрушечный GPT (D=128, L=2, V=65), loss 4.45: модель не сходится, это throughput.</div></div><div class="limit-card"><div class="limit-card__t">4-ядерный GEMV</div><div class="limit-card__d" data-ru="Первая строка каждого ядра дрейфует (max diff 0.37); остальные 28 — bit-exact." data-en="The first row of each core drifts (max diff 0.37); the other 28 are bit-exact.">Первая строка каждого ядра дрейфует (max diff 0.37); остальные 28 — bit-exact.</div></div><div class="limit-card"><div class="limit-card__t">Нет gradient sync</div><div class="limit-card__d" data-ru="Обучение на 16 ядрах — независимый ансамбль, не синхронный SGD." data-en="16-core training is an independent ensemble, not synchronous SGD.">Обучение на 16 ядрах — независимый ансамбль, не синхронный SGD.</div></div></div></div></section><section class="sec"><div class="wrap" style="text-align:center"><div class="sec__eye eye"><span  data-ru="дальше" data-en="next">дальше</span></div><h2 class="sec__title"><span  data-ru="Другие платформы" data-en="Other platforms">Другие платформы</span></h2><div style="display:flex;gap:14px;justify-content:center;flex-wrap:wrap"><a class="btn btn--primary" href="elbrus.html" data-ru="Эльбрус →" data-en="Elbrus →">Эльбрус →</a><a class="btn btn--secondary" href="a100.html" data-ru="NVIDIA A100 →" data-en="NVIDIA A100 →">NVIDIA A100 →</a><a class="btn btn--secondary" href="cpu.html" data-ru="CPU x86 →" data-en="CPU x86 →">CPU x86 →</a></div></div></section></main><footer class="ftr"><div class="wrap ftr__in"><div><div class="ftr__line"><span  data-ru="1 разработчик · 236K строк · 1000+ тестов · ~35–45% покрытия PyTorch" data-en="1 dev · 236K LOC · 1000+ tests · ~35–45 % PyTorch surface">1 разработчик · 236K строк · 1000+ тестов · ~35–45% покрытия PyTorch</span></div><div class="ftr__line iron"><span  data-ru="© barometech · BSD-3 + атрибуция + запрет перепродажи фреймворка" data-en="© barometech · BSD-3 + attribution + no resale of the framework">© barometech · BSD-3 + атрибуция + запрет перепродажи фреймворка</span></div></div><div class="ftr__line iron"><span  data-ru="данные: RESULTS.md, замер 2026-07-21" data-en="data: RESULTS.md, measured 2026-07-21">данные: RESULTS.md, замер 2026-07-21</span></div></div></footer><script>
+(function(){
+  function applyLang(lang){
+    document.documentElement.lang = lang;
+    document.querySelectorAll('[data-ru]').forEach(el => {
+      const text = el.getAttribute('data-' + lang);
+      if (text != null) el.textContent = text;
+    });
+    document.querySelectorAll('[data-html-ru]').forEach(el => {
+      const html = el.getAttribute('data-html-' + lang);
+      if (html != null) el.innerHTML = html;
+    });
+    document.querySelectorAll('.lang button').forEach(b => {
+      b.classList.toggle('on', b.dataset.lang === lang);
+      b.setAttribute('aria-pressed', b.dataset.lang === lang);
+    });
+    try { localStorage.setItem('pt-lang', lang); } catch(e){}
+  }
+  function init(){
+    let lang = 'ru';
+    try { lang = localStorage.getItem('pt-lang') || 'ru'; } catch(e){}
+    applyLang(lang);
+    document.querySelectorAll('.lang button').forEach(b => {
+      b.addEventListener('click', () => applyLang(b.dataset.lang));
+    });
+    
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script></body></html>

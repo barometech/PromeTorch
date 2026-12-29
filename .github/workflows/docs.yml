@@ -1,9 +1,10 @@
-name: Docs (MkDocs → GitHub Pages)
+name: Site (лендинг + MkDocs → GitHub Pages)
 
 on:
   push:
     branches: [main]
     paths:
+      - 'website/**'
       - 'docs/**'
       - 'mkdocs.yml'
       - '.github/workflows/docs.yml'
@@ -31,11 +32,15 @@ jobs:
       # Без --strict на первом деплое: внутренние ссылки в наследованных
       # доках ещё не выверены, strict завалил бы сборку. Включить --strict
       # отдельным follow-up после чистки ссылок.
+      # Лендинг (website/, статические страницы по дизайн-хендоффу) — в корень сайта,
+      # документация MkDocs — в /docs/.
       - name: Build site
-        run: mkdocs build
+        run: |
+          mkdocs build -d _site/docs
+          cp -r website/. _site/
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: _site
 
   deploy:
     # GitHub Pages включает владелец в настройках репозитория; пока выключены, публиковать некуда.

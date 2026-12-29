@@ -1,0 +1,64 @@
+/* PromeTorch · дополнения хендоффа. Подключать ПОСЛЕ site.css.
+   Десктоп от 901 px внешне не меняется, кроме логотипа, шрифта в блоках кода и полей футера. */
+
+/* --- Логотип в шапке: вордмарк, на узком экране знак PT --- */
+.hdr__brand svg{display:block}
+.hdr__brand .lg-mark{display:none}
+
+/* --- Правки вёрстки --- */
+.code pre{font-family:var(--font-mono)}          /* <pre> брал системный моноширинный */
+.ftr__in{padding:36px 24px}                       /* .ftr__in обнулял боковые поля .wrap */
+[id]{scroll-margin-top:80px}                      /* якоря не уходят под липкую шапку 64 px */
+
+/* --- Состояния --- */
+.btn,.hdr__nav a,.lang button,.vendor-card,.tbl__row,.input{
+  transition:background-color 120ms ease-out,border-color 120ms ease-out,color 120ms ease-out}
+.btn:active{transform:translateY(1px)}
+.btn--ghost:hover{color:var(--ember-hot)}
+.btn--danger{background:var(--char);border-color:var(--char);color:var(--paper)}
+.btn[disabled],.btn[aria-disabled=true]{background:var(--steam-2);border-color:var(--border);color:var(--iron);cursor:not-allowed;transform:none}
+:is(a,button,input,select,summary,[tabindex]):focus-visible{outline:2px solid var(--ember-hot);outline-offset:2px}
+:is(.sec--dark,.ftr,.code) :focus-visible{outline-color:var(--ember)}
+.lang button:focus-visible{outline-offset:-2px}
+.lang button.on:focus-visible{outline-color:var(--ember)}
+
+/* --- Поля форм (есть в карточке component-form, на сайте пока не стоят) --- */
+.label{display:block;font:500 11px/1.5 var(--font-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--iron);margin-bottom:4px}
+.input{font:400 14px/1.4 var(--font-mono);color:var(--forge);background:var(--paper);border:1px solid var(--border-strong);border-radius:2px;padding:8px 10px;width:100%}
+.input:hover{border-color:var(--iron)}
+.input[aria-invalid=true]{border-color:var(--char)}
+.input:disabled{background:var(--steam-2);color:var(--iron);cursor:not-allowed}
+.hint{font-size:13px;line-height:1.5;color:var(--iron);margin-top:4px}
+.hint--error{color:var(--char)}
+
+/* --- 900 px и уже: меню второй строкой, раньше оно пропадало совсем --- */
+@media(max-width:900px){
+  [id]{scroll-margin-top:120px}
+  .hdr__in{height:auto;grid-template-columns:auto 1fr;gap:0 16px;padding-top:12px}
+  .hdr__actions{justify-self:end}
+  .hdr__date{display:none}
+  .hdr__nav{display:flex;order:3;grid-column:1/-1;margin:10px -24px 0;padding:4px 12px 8px;overflow-x:auto;scrollbar-width:none}
+  .hdr__nav::-webkit-scrollbar{display:none}
+  .ftr__in{grid-template-columns:1fr;gap:16px}
+  .hero__title small{line-height:1.2}               /* подпись в две строки не слипается */
+}
+/* --- 600 px и уже --- */
+@media(max-width:600px){
+  .hdr__brand .lg-word{display:none}
+  .two-col>*,.hero__grid>*,.stat-grid>*,.vendor-grid>*{min-width:0}   /* широкая схема не растягивает сетку */
+  .hdr__brand .lg-mark{display:block}
+  .bar-row{grid-template-columns:1fr auto;gap:4px 12px}
+  .bar-row__label{justify-content:flex-start;text-align:left}
+  .bar-row>.bar-row__track,.bar-row>.pair{grid-column:1/-1;grid-row:2}
+  .card:has(>svg[width="100%"]){overflow-x:auto}
+  .card>svg[width="100%"]{min-width:560px}
+}
+@media(max-width:359px){.card--accent .stat-card__num{font-size:36px!important}}
+/* --- Палец --- */
+@media(pointer:coarse){
+  .btn,.hdr__nav a,.lang button{min-height:44px}
+  .hdr__nav a{display:inline-flex;align-items:center}
+  .lang button{min-width:44px}
+}
+@media(max-width:900px) and (pointer:coarse){[id]{scroll-margin-top:140px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}

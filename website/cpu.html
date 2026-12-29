@@ -1,0 +1,335 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PROMETORCH · CPU x86</title><link rel="icon" href="data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2016%2016%22%20width%3D%22128%22%20height%3D%22128%22%20shape-rendering%3D%22crispEdges%22%20role%3D%22img%22%20aria-label%3D%22PROMETORCH%22%3E%3Cpath%20fill%3D%22%231A1410%22%20d%3D%22M0%200h16v16h-16z%22/%3E%3Cpath%20fill%3D%22%23F5F0E8%22%20d%3D%22M4%203h7v1h1v6h-1v1h-5v2h-2zM6%205v4h4v-4z%22/%3E%3Cpath%20fill%3D%22%23FF5B1F%22%20d%3D%22M6%207h1v2h-1zM7%206h1v-1h1v2h-2zM9%207h1v2h-1z%22/%3E%3Cpath%20fill%3D%22%23FF8030%22%20d%3D%22M7%207h2v1h-2z%22/%3E%3Cpath%20fill%3D%22%23FFC247%22%20d%3D%22M7%208h2v1h-2z%22/%3E%3C/svg%3E"><style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Serif:wght@400;500;600&display=swap');
+
+:root{
+  --ember:#FF5B1F;--ember-hot:#E64810;--ember-soft:#FFE3D2;--ember-deep:#9A2A05;
+  --spark:#FFC247;--spark-deep:#B5862A;
+  --steam:#F5F0E8;--steam-2:#ECE5D9;--paper:#FFFEFC;
+  --iron:#6B6862;--iron-soft:#BAB4AA;
+  --forge:#1A1410;--coal:#0B0907;--soot:#2A211A;
+  --volt:#2A6FDB;--volt-soft:#E2ECFB;--volt-deep:#0D3A82;
+  --glow:#1F8A5B;--glow-soft:#DCEFE5;
+  --char:#B23A1F;--char-soft:#F5D9D0;
+  --border:rgba(26,20,16,0.14);
+  --border-strong:rgba(26,20,16,0.30);
+  --border-on-dark:rgba(245,240,232,0.14);
+  --font-sans:'IBM Plex Sans',system-ui,sans-serif;
+  --font-mono:'IBM Plex Mono',ui-monospace,Menlo,monospace;
+  --font-serif:'IBM Plex Serif',Georgia,serif;
+}
+
+*{box-sizing:border-box;}
+html,body{margin:0;padding:0;}
+body{
+  font-family:var(--font-sans);font-size:16px;line-height:1.55;color:var(--forge);
+  background:var(--steam);
+  background-image:
+    linear-gradient(to right,rgba(26,20,16,0.04) 1px,transparent 1px),
+    linear-gradient(to bottom,rgba(26,20,16,0.04) 1px,transparent 1px);
+  background-size:24px 24px;
+  -webkit-font-smoothing:antialiased;
+}
+
+a{color:var(--ember-hot);text-decoration:none;border-bottom:1px solid transparent;}
+a:hover{border-bottom-color:currentColor;}
+
+.eye{font-family:var(--font-mono);font-size:11px;font-weight:500;text-transform:uppercase;
+  letter-spacing:0.14em;color:var(--iron);}
+.iron{color:var(--iron);}
+.ember{color:var(--ember);}
+.ember-hot{color:var(--ember-hot);}
+.volt{color:var(--volt);}
+.glow{color:var(--glow);}
+.mono{font-family:var(--font-mono);letter-spacing:-0.01em;}
+.serif{font-family:var(--font-serif);}
+
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px;}
+
+/* ===================== Header ===================== */
+.hdr{position:sticky;top:0;z-index:30;
+  background:rgba(245,240,232,0.86);backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--border);}
+.hdr__in{display:grid;grid-template-columns:auto 1fr auto;align-items:center;
+  gap:32px;height:64px;}
+.hdr__brand{display:flex;align-items:center;gap:12px;font-weight:600;font-size:15px;
+  letter-spacing:0.04em;color:var(--forge);border-bottom:none;white-space:nowrap;}
+.hdr__brand svg{flex-shrink:0;}
+.hdr__ver{font-family:var(--font-mono);font-size:11px;color:var(--iron);
+  padding:2px 6px;border:1px solid var(--border);border-radius:2px;font-weight:400;letter-spacing:0;}
+.hdr__nav{display:flex;gap:2px;flex-wrap:nowrap;}
+.hdr__nav a{font-family:var(--font-sans);font-size:13px;font-weight:500;color:var(--forge);
+  padding:6px 12px;border-radius:2px;border:none;letter-spacing:0;white-space:nowrap;}
+.hdr__nav a:hover{background:var(--steam-2);color:var(--ember-hot);}
+.hdr__nav a.on{background:var(--forge);color:var(--steam);}
+.hdr__actions{display:flex;gap:10px;align-items:center;}
+.lang{font-family:var(--font-mono);font-size:11px;font-weight:500;letter-spacing:0.06em;
+  text-transform:uppercase;border:1px solid var(--border);padding:0;display:flex;border-radius:2px;
+  overflow:hidden;background:var(--paper);}
+.lang button{font-family:inherit;font-size:inherit;font-weight:inherit;letter-spacing:inherit;
+  text-transform:inherit;border:none;background:transparent;color:var(--iron);
+  padding:5px 10px;cursor:pointer;}
+.lang button.on{background:var(--forge);color:var(--steam);}
+
+/* ===================== Buttons & chips ===================== */
+.btn{display:inline-flex;align-items:center;gap:6px;font-family:var(--font-sans);
+  font-size:13px;font-weight:500;padding:8px 14px;border-radius:4px;cursor:pointer;
+  letter-spacing:0.01em;border:1px solid transparent;text-decoration:none;white-space:nowrap;}
+.btn--primary{background:var(--ember);color:var(--paper);border-color:var(--ember);}
+.btn--primary:hover{background:var(--ember-hot);border-color:var(--ember-hot);}
+.btn--secondary{background:var(--paper);color:var(--forge);border-color:var(--border-strong);}
+.btn--secondary:hover{background:var(--steam-2);}
+.btn--ghost{background:transparent;color:var(--forge);text-decoration:underline;text-underline-offset:3px;padding-left:0;padding-right:0;}
+
+.chip{display:inline-flex;align-items:center;font-family:var(--font-mono);font-size:11px;
+  font-weight:500;letter-spacing:0.06em;text-transform:uppercase;padding:3px 9px;
+  border:1px solid var(--border);border-radius:2px;color:var(--forge);background:transparent;
+  text-decoration:none;white-space:nowrap;}
+.chip--pill{border-radius:9999px;padding:3px 11px;}
+.chip--volt{border-color:var(--volt);color:var(--volt);background:var(--volt-soft);}
+.chip--glow{border-color:var(--glow);color:var(--glow);background:var(--glow-soft);}
+.chip--spark{border-color:#B5862A;color:#7A5713;background:#FBEFD3;}
+.chip--char{border-color:var(--char);color:var(--char);background:var(--char-soft);}
+.chip--ember{border-color:var(--ember);color:var(--ember-deep);background:var(--ember-soft);}
+.chip--fill{background:var(--forge);color:var(--steam);border-color:var(--forge);}
+
+/* ===================== Section ===================== */
+.sec{padding:56px 0;}
+.sec--dark{background:var(--forge);color:var(--steam);}
+.sec--deep{background:var(--steam-2);border-top:1px solid var(--border);border-bottom:1px solid var(--border);}
+.sec__eye{margin-bottom:8px;}
+.sec__title{font-family:var(--font-sans);font-weight:600;font-size:36px;letter-spacing:-0.018em;
+  line-height:1.12;margin:0 0 20px;text-wrap:pretty;color:inherit;}
+.sec__lede{font-size:17px;line-height:1.55;max-width:64ch;margin:0 0 32px;}
+.sec--dark .sec__lede,.sec--dark .iron{color:rgba(245,240,232,0.65);}
+.sec--dark .eye{color:rgba(245,240,232,0.55);}
+.sec--dark a{color:var(--ember);}
+
+/* ===================== Hero ===================== */
+.hero{padding:64px 0 32px;}
+.hero__title{font-family:var(--font-serif);font-weight:500;font-size:84px;
+  line-height:0.95;letter-spacing:-0.028em;margin:14px 0 18px;text-wrap:pretty;}
+.hero__title small{font-size:0.28em;font-family:var(--font-mono);font-weight:500;
+  letter-spacing:0.04em;text-transform:uppercase;color:var(--iron);display:block;margin-top:6px;}
+.hero__lede{font-size:18px;line-height:1.55;max-width:62ch;margin:0 0 24px;}
+.hero__grid{display:grid;grid-template-columns:1.1fr 1fr;gap:48px;align-items:start;}
+.hero__chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 24px;}
+.hero__cta{display:flex;gap:14px;align-items:center;flex-wrap:wrap;}
+
+/* ===================== Stats ===================== */
+.stat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;}
+.card{background:var(--paper);border:1px solid var(--border);padding:20px 22px;color:var(--forge);}
+.card--accent{position:relative;padding-top:24px;}
+.card--accent::before{content:'';position:absolute;left:0;top:0;right:0;height:4px;background:var(--ember);}
+.stat-card__num{font-family:var(--font-serif);font-weight:500;font-size:64px;line-height:1;
+  letter-spacing:-0.025em;margin:10px 0 8px;font-variant-numeric:tabular-nums;color:var(--forge);}
+.stat-card__num .suf{color:var(--ember);}
+.stat-card__num .suf-sm{font-size:0.4em;color:var(--iron);font-family:var(--font-mono);
+  font-weight:500;margin-left:4px;}
+.stat-card__note{font-size:13px;color:var(--iron);line-height:1.5;}
+
+/* ===================== Code block ===================== */
+.code{background:var(--coal);color:var(--steam);border:1px solid var(--border);border-radius:4px;
+  overflow:hidden;font-family:var(--font-mono);}
+.code__bar{display:flex;justify-content:space-between;padding:10px 14px;
+  background:var(--soot);font-size:11px;letter-spacing:0.06em;text-transform:uppercase;
+  color:var(--steam);}
+.code__lang{color:var(--iron-soft);}
+.code pre{margin:0;padding:18px;font-size:13px;line-height:1.65;letter-spacing:-0.01em;overflow-x:auto;}
+.code .kw{color:var(--ember);}
+.code .nb{color:var(--volt);}
+.code .cm{color:#B8B0A4;}
+.code .st{color:#A5C97A;}
+.code .fn{color:#FFC247;}
+
+/* ===================== Table ===================== */
+.tbl{font-family:var(--font-mono);font-size:13px;background:var(--paper);
+  border:1px solid var(--border);overflow:hidden;color:var(--forge);}
+.tbl__head,.tbl__row{display:grid;padding:10px 18px;border-bottom:1px solid var(--border);}
+.tbl__head{background:var(--steam-2);font-size:10px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);border-bottom-color:var(--border-strong);}
+.tbl__row:last-child{border-bottom:none;}
+.tbl__row:hover{background:var(--steam-2);}
+.tbl__num{font-weight:500;}
+.st-pass{color:var(--glow);font-weight:500;}
+.st-partial{color:var(--spark-deep);font-weight:500;}
+.st-fail{color:var(--char);font-weight:500;}
+
+/* ===================== Bar chart ===================== */
+.bars{display:flex;flex-direction:column;gap:8px;}
+.bar-row{display:grid;grid-template-columns:minmax(80px,170px) minmax(80px,1fr) minmax(56px,auto);gap:14px;align-items:center;
+  font-family:var(--font-mono);font-size:13px;}
+.bar-row__label{font-weight:500;text-align:right;color:var(--forge);letter-spacing:-0.01em;
+  display:flex;align-items:center;justify-content:flex-end;gap:8px;}
+.bar-row__sub{color:var(--iron);font-size:11px;font-weight:400;}
+.bar-row__track{height:32px;background:var(--steam-2);position:relative;border:1px solid var(--border);overflow:hidden;}
+.sec--dark .bar-row__track{background:var(--soot);border-color:var(--border-on-dark);}
+.bar-row__fill{height:100%;background:var(--ember);position:relative;}
+.bar-row__fill--alt{background:var(--iron);}
+.bar-row__fill--volt{background:var(--volt);}
+.bar-row__fill--glow{background:var(--glow);}
+.bar-row__value{font-weight:500;color:var(--forge);font-variant-numeric:tabular-nums;}
+.sec--dark .bar-row__label,
+.sec--dark .bar-row__value{color:var(--steam);}
+
+/* ===================== Limitations ===================== */
+.limit-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;}
+.limit-card{background:var(--paper);border:1px solid var(--border);padding:16px 18px;position:relative;color:var(--forge);}
+.limit-card::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--spark);}
+.limit-card__t{font-family:var(--font-mono);font-size:13px;font-weight:500;letter-spacing:-0.01em;margin-bottom:6px;color:var(--forge);}
+.limit-card__d{font-size:13px;color:var(--iron);line-height:1.55;}
+
+/* ===================== Vendor cards ===================== */
+.vendor-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;}
+.vendor-card{display:block;background:var(--paper);border:1px solid var(--border);
+  padding:24px;text-decoration:none;color:var(--forge);border-bottom:1px solid var(--border);}
+.vendor-card:hover{border-color:var(--ember);}
+.vendor-card__eye{font-family:var(--font-mono);font-size:11px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:12px;}
+.vendor-card__title{font-family:var(--font-sans);font-weight:600;font-size:24px;letter-spacing:-0.01em;margin:0 0 8px;}
+.vendor-card__stat{font-family:var(--font-serif);font-weight:500;font-size:56px;line-height:1;
+  letter-spacing:-0.025em;margin:12px 0 8px;color:var(--forge);font-variant-numeric:tabular-nums;}
+.vendor-card__stat .suf{color:var(--ember);margin-left:2px;}
+.vendor-card__stat .suf-sm{font-size:0.36em;color:var(--iron);font-family:var(--font-mono);font-weight:500;margin-left:6px;letter-spacing:0;}
+.vendor-card__note{font-size:13px;color:var(--iron);line-height:1.5;}
+.vendor-card__more{margin-top:14px;font-family:var(--font-mono);font-size:11px;font-weight:500;
+  letter-spacing:0.06em;text-transform:uppercase;color:var(--ember-hot);}
+
+/* ===================== Footer ===================== */
+.ftr{background:var(--forge);color:var(--steam);border-top:1px solid var(--border-on-dark);}
+.ftr__in{padding:36px 0;display:grid;grid-template-columns:1fr auto;gap:24px;align-items:center;}
+.ftr__line{font-family:var(--font-mono);font-size:12px;letter-spacing:0.04em;}
+.ftr__line.iron{color:rgba(245,240,232,0.55);}
+
+.divider{height:1px;background:var(--border);margin:48px 0;}
+.sec--dark .divider{background:var(--border-on-dark);}
+
+/* ===================== Two-column section ===================== */
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:start;}
+.two-col--asym{grid-template-columns:1.2fr 1fr;}
+
+/* ===================== Donut wrap ===================== */
+.coverage{display:grid;grid-template-columns:240px 1fr;gap:32px;align-items:center;
+  background:var(--paper);border:1px solid var(--border);padding:28px;}
+
+/* ===================== Misc ===================== */
+.kbd{font-family:var(--font-mono);font-size:11px;background:var(--steam-2);
+  padding:1px 5px;border-radius:2px;border:1px solid var(--border);}
+.spec-grid{display:grid;grid-template-columns:1fr 1fr;gap:0;background:var(--paper);
+  border:1px solid var(--border);font-family:var(--font-mono);font-size:13px;}
+.spec-grid > div{padding:10px 14px;border-bottom:1px solid var(--border);}
+.spec-grid > div:nth-child(odd){background:var(--steam-2);font-size:10px;text-transform:uppercase;
+  letter-spacing:0.12em;color:var(--iron);border-right:1px solid var(--border);}
+.spec-grid > div:nth-last-child(-n+2){border-bottom:none;}
+
+/* ===================== Pixel flame motif (decorative) ===================== */
+.pixel-flame{display:inline-block;vertical-align:middle;}
+
+.hdr__brand{border:none}.hdr__date{font-family:var(--font-mono);font-size:11px;color:var(--iron);padding:2px 6px;border:1px solid var(--border);border-radius:2px}.bar-row__fill--grey{background:var(--iron-soft)}.pair{display:flex;flex-direction:column;gap:4px}.pair .bar-row__track{height:20px}.ratio{font-family:var(--font-mono);font-weight:500}.legend{display:flex;gap:18px;flex-wrap:wrap;margin-top:16px;font-family:var(--font-mono);font-size:11px;color:var(--iron)}.legend i{display:inline-block;width:14px;height:10px;margin-right:6px}.note{font-size:13px;color:var(--iron);max-width:70ch;margin-top:14px}.sec--dark .card{color:var(--forge)}.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.bits{display:grid;grid-template-columns:repeat(32,1fr);gap:2px}.bits i{height:34px;background:var(--ember)}.bits i.f{background:var(--spark)}.bits i.s{background:var(--forge)}@media(max-width:900px){.hero__grid,.two-col,.stat-grid,.vendor-grid,.limit-grid,.kv{grid-template-columns:1fr!important}.hero__title{font-size:56px}.bar-row{grid-template-columns:110px 1fr 90px}.hdr__nav{display:none}}@media(max-width:1100px){.hero__grid,.two-col{grid-template-columns:1fr!important}}.bar-row__label{min-width:0;font-size:12px;text-align:right}</style><style>
+/* PromeTorch · дополнения хендоффа. Подключать ПОСЛЕ site.css.
+   Десктоп от 901 px внешне не меняется, кроме логотипа, шрифта в блоках кода и полей футера. */
+
+/* --- Логотип в шапке: вордмарк, на узком экране знак PT --- */
+.hdr__brand svg{display:block}
+.hdr__brand .lg-mark{display:none}
+
+/* --- Правки вёрстки --- */
+.code pre{font-family:var(--font-mono)}          /* <pre> брал системный моноширинный */
+.ftr__in{padding:36px 24px}                       /* .ftr__in обнулял боковые поля .wrap */
+[id]{scroll-margin-top:80px}                      /* якоря не уходят под липкую шапку 64 px */
+
+/* --- Состояния --- */
+.btn,.hdr__nav a,.lang button,.vendor-card,.tbl__row,.input{
+  transition:background-color 120ms ease-out,border-color 120ms ease-out,color 120ms ease-out}
+.btn:active{transform:translateY(1px)}
+.btn--ghost:hover{color:var(--ember-hot)}
+.btn--danger{background:var(--char);border-color:var(--char);color:var(--paper)}
+.btn[disabled],.btn[aria-disabled=true]{background:var(--steam-2);border-color:var(--border);color:var(--iron);cursor:not-allowed;transform:none}
+:is(a,button,input,select,summary,[tabindex]):focus-visible{outline:2px solid var(--ember-hot);outline-offset:2px}
+:is(.sec--dark,.ftr,.code) :focus-visible{outline-color:var(--ember)}
+.lang button:focus-visible{outline-offset:-2px}
+.lang button.on:focus-visible{outline-color:var(--ember)}
+
+/* --- Поля форм (есть в карточке component-form, на сайте пока не стоят) --- */
+.label{display:block;font:500 11px/1.5 var(--font-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--iron);margin-bottom:4px}
+.input{font:400 14px/1.4 var(--font-mono);color:var(--forge);background:var(--paper);border:1px solid var(--border-strong);border-radius:2px;padding:8px 10px;width:100%}
+.input:hover{border-color:var(--iron)}
+.input[aria-invalid=true]{border-color:var(--char)}
+.input:disabled{background:var(--steam-2);color:var(--iron);cursor:not-allowed}
+.hint{font-size:13px;line-height:1.5;color:var(--iron);margin-top:4px}
+.hint--error{color:var(--char)}
+
+/* --- 900 px и уже: меню второй строкой, раньше оно пропадало совсем --- */
+@media(max-width:900px){
+  [id]{scroll-margin-top:120px}
+  .hdr__in{height:auto;grid-template-columns:auto 1fr;gap:0 16px;padding-top:12px}
+  .hdr__actions{justify-self:end}
+  .hdr__date{display:none}
+  .hdr__nav{display:flex;order:3;grid-column:1/-1;margin:10px -24px 0;padding:4px 12px 8px;overflow-x:auto;scrollbar-width:none}
+  .hdr__nav::-webkit-scrollbar{display:none}
+  .ftr__in{grid-template-columns:1fr;gap:16px}
+  .hero__title small{line-height:1.2}               /* подпись в две строки не слипается */
+}
+/* --- 600 px и уже --- */
+@media(max-width:600px){
+  .hdr__brand .lg-word{display:none}
+  .two-col>*,.hero__grid>*,.stat-grid>*,.vendor-grid>*{min-width:0}   /* широкая схема не растягивает сетку */
+  .hdr__brand .lg-mark{display:block}
+  .bar-row{grid-template-columns:1fr auto;gap:4px 12px}
+  .bar-row__label{justify-content:flex-start;text-align:left}
+  .bar-row>.bar-row__track,.bar-row>.pair{grid-column:1/-1;grid-row:2}
+  .card:has(>svg[width="100%"]){overflow-x:auto}
+  .card>svg[width="100%"]{min-width:560px}
+}
+@media(max-width:359px){.card--accent .stat-card__num{font-size:36px!important}}
+/* --- Палец --- */
+@media(pointer:coarse){
+  .btn,.hdr__nav a,.lang button{min-height:44px}
+  .hdr__nav a{display:inline-flex;align-items:center}
+  .lang button{min-width:44px}
+}
+@media(max-width:900px) and (pointer:coarse){[id]{scroll-margin-top:140px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+</style><link rel="icon" href="favicon.ico" sizes="48x48">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<meta name="theme-color" content="#F5F0E8">
+<meta property="og:title" content="PROMETORCH: PyTorch-совместимый фреймворк для Эльбруса, A100 и NM Card">
+<meta property="og:image" content="https://barometech.github.io/PromeTorch/og-image.png">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="css/handoff.css">
+</head><body data-screen-label="cpu"><header class="hdr"><div class="wrap hdr__in"><a href="index.html" class="hdr__brand" aria-label="PROMETORCH, на главную"><svg viewBox="0 0 99 10" width="198" height="20" shape-rendering="crispEdges" class="lg-word" aria-hidden="true"><path fill="#1A1410" d="M0 0h7v1h1v6h-1v1h-5v2h-2zM2 2v4h4v-4zM10 0h7v1h1v6h-1v2h1v1h-2v-1h-1v-1h-3v2h-2zM12 2v4h4v-4zM20 1h1v-1h6v1h1v8h-1v1h-6v-1h-1zM22 2v6h4v-6zM30 0h2v1h1v1h1v1h2v-1h1v-1h1v-1h2v10h-2v-6h-1v1h-1v1h-2v-1h-1v-1h-1v6h-2zM42 0h7v2h-5v2h4v2h-4v2h5v2h-7zM51 0h8v2h-3v8h-2v-8h-3zM61 1h1v-1h6v1h1v8h-1v1h-6v-1h-1zM63 2v6h4v-6zM71 0h7v1h1v6h-1v2h1v1h-2v-1h-1v-1h-3v2h-2zM73 2v4h4v-4zM81 1h1v-1h6v1h1v2h-2v-1h-4v6h4v-1h2v2h-1v1h-6v-1h-1zM91 0h2v4h4v-4h2v10h-2v-4h-4v4h-2z"/><path fill="#FF5B1F" d="M2 4h1v2h-1zM3 3h1v-1h1v2h-2zM5 4h1v2h-1z"/><path fill="#FF8030" d="M3 4h2v1h-2z"/><path fill="#FFC247" d="M3 5h2v1h-2z"/></svg><svg viewBox="0 0 17 10" width="51" height="30" shape-rendering="crispEdges" class="lg-mark" aria-hidden="true"><path fill="#1A1410" d="M0 0h7v1h1v6h-1v1h-5v2h-2zM2 2v4h4v-4zM9 0h8v2h-3v8h-2v-8h-3z"/><path fill="#FF5B1F" d="M2 4h1v2h-1zM3 3h1v-1h1v2h-2zM5 4h1v2h-1z"/><path fill="#FF8030" d="M3 4h2v1h-2z"/><path fill="#FFC247" d="M3 5h2v1h-2z"/></svg></a><nav class="hdr__nav" aria-label="Платформы"><a href="index.html" class="" data-ru="Главная" data-en="Home">Главная</a><a href="elbrus.html" class="" data-ru="Эльбрус" data-en="Elbrus">Эльбрус</a><a href="a100.html" class="" data-ru="A100" data-en="A100">A100</a><a href="nmcard.html" class="" data-ru="NM Card" data-en="NM Card">NM Card</a><a href="cpu.html" class="on" aria-current="page" data-ru="CPU" data-en="CPU">CPU</a><a href="docs/" class="" data-ru="Документация" data-en="Docs">Документация</a></nav><div class="hdr__actions"><span class="hdr__date">2026-07-21</span><div class="lang" role="group" aria-label="Язык / Language"><button data-lang="ru" class="on">RU</button><button data-lang="en">EN</button></div><a class="btn btn--secondary" href="https://github.com/barometech/PromeTorch">GitHub →</a></div></div></header><main><section class="hero"><div class="wrap"><div class="eye">cpu x86_64 · avx2 + fma · <span class="chip chip--glow">runtime-verified</span></div><div class="hero__grid" style="margin-top:14px"><div><h1 class="hero__title"><span class="ember">±0.5<span style="font-size:.5em">pp</span></span><small><span  data-ru="паритет с PyTorch по точности · MNIST" data-en="accuracy parity with PyTorch · MNIST">паритет с PyTorch по точности · MNIST</span></small></h1><p class="hero__lede" data-ru="Все MNIST-задачи из train_10_models совпадают с PyTorch 2.6 в пределах 0.5 п.п. На VAE PromeTorch на 0.35 nats тоньше. Но скорость — слабое место: MKL выигрывает на малых matmul, а PromeBLAS — наш собственный BLAS. Мы показываем обе стороны." data-en="All MNIST tasks in train_10_models match PyTorch 2.6 within 0.5 pp. On VAE PromeTorch is 0.35 nats tighter. Speed is the weak spot: MKL wins on small matmuls while PromeBLAS is our own BLAS. We show both sides.">Все MNIST-задачи из train_10_models совпадают с PyTorch 2.6 в пределах 0.5 п.п. На VAE PromeTorch на 0.35 nats тоньше. Но скорость — слабое место: MKL выигрывает на малых matmul, а PromeBLAS — наш собственный BLAS. Мы показываем обе стороны.</p><div class="hero__chips"><span class="chip chip--pill chip--volt">AVX2 + FMA</span><span class="chip chip--pill ">NEON (Байкал)</span><span class="chip chip--pill ">E2K</span><span class="chip chip--pill ">x86-64</span><span class="chip chip--pill ">Windows MSVC · Linux GCC</span></div><div class="hero__cta"><a class="btn btn--primary" href="#parity" data-ru="Таблица паритета →" data-en="Parity table →">Таблица паритета →</a><a class="btn btn--ghost" href="#speed" data-ru="Скорость →" data-en="Speed →">Скорость →</a></div></div><div><div class="card card--accent"><div class="eye"><span  data-ru="ключевые цифры" data-en="key numbers">ключевые цифры</span></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:18px 24px;margin-top:14px"><div><div class="stat-card__num" style="font-size:48px">±0.5<span class="suf">pp</span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="MNIST-задачи vs PyTorch 2.6" data-en="MNIST tasks vs PyTorch 2.6">MNIST-задачи vs PyTorch 2.6</div></div><div><div class="stat-card__num" style="font-size:48px">0.35<span class="suf"></span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="nats: VAE ELBO тоньше (101.8 vs 102.15)" data-en="nats: tighter VAE ELBO (101.8 vs 102.15)">nats: VAE ELBO тоньше (101.8 vs 102.15)</div></div><div><div class="stat-card__num" style="font-size:48px">27<span class="suf">×</span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="медленнее на VAE: 73.87 vs 2.75 с / эпоху" data-en="slower on VAE: 73.87 vs 2.75 s / epoch">медленнее на VAE: 73.87 vs 2.75 с / эпоху</div></div><div><div class="stat-card__num" style="font-size:48px">~55<span class="suf">×</span></div><div class="iron" style="font-size:12px;line-height:1.4" data-ru="медленнее end-to-end на 10 задачах" data-en="slower end-to-end on the 10 tasks">медленнее end-to-end на 10 задачах</div></div></div></div></div></div></div></section><section class="sec sec--deep"><div class="wrap"><div class="sec__eye eye">parity · train_10_models</div><h2 class="sec__title"><span  data-ru="Точность: задача за задачей" data-en="Accuracy, task by task">Точность: задача за задачей</span></h2><p class="sec__lede"><span  data-ru="Одни данные, одни конфиги. PyTorch 2.6. Источник: BENCH_10MODELS.md." data-en="Identical data and configs. PyTorch 2.6. Source: BENCH_10MODELS.md.">Одни данные, одни конфиги. PyTorch 2.6. Источник: BENCH_10MODELS.md.</span></p><div id="parity"><div class="card" style="padding:28px;"><div class="tbl" style="border:none"><div class="tbl__head" style="grid-template-columns:2fr 1fr 1fr 1fr"><div><span  data-ru="задача" data-en="task">задача</span></div><div>PromeTorch</div><div>PyTorch 2.6</div><div>Δ</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>MNIST MLP 784-128-10</div><div class="tbl__num">92.69 %</div><div class="iron">92.61 %</div><div class="st-pass">+0.08 pp</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>Deep MLP 784-512-256-128-10</div><div class="tbl__num">97.03 %</div><div class="iron">97.51 %</div><div class="st-pass">−0.48 pp</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>MNIST + Dropout</div><div class="tbl__num">97.25 %</div><div class="iron">97.15 %</div><div class="st-pass">+0.10 pp</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>LSTM, классификация</div><div class="tbl__num">98.44 %</div><div class="iron">96.88 %</div><div class="st-pass">+1.56 pp</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>Wide MNIST + save/load</div><div class="tbl__num">97.65 %</div><div class="iron">97.36 %</div><div class="st-pass">+0.29 pp</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>RNN, регрессия sin</div><div class="tbl__num">MSE 1.7e-5</div><div class="iron">MSE 2.1e-5</div><div class="st-pass">совпадает</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>XOR MLP 2→4→1</div><div class="tbl__num">MSE 1.6e-12</div><div class="iron">MSE 1.2e-12</div><div class="st-pass">совпадает</div></div><div class="tbl__row" style="grid-template-columns:2fr 1fr 1fr 1fr"><div>Linear reg, 2 признака</div><div class="tbl__num">MSE 0.320</div><div class="iron">MSE 0.176</div><div class="st-partial">в шуме</div></div></div></div></div></div></section><section class="sec "><div class="wrap"><div class="sec__eye eye">speed</div><h2 class="sec__title"><span  data-ru="Цена: скорость" data-en="The price: speed">Цена: скорость</span></h2><p class="sec__lede"><span  data-ru="VAE MNIST, 50 эпох, архитектура 784→400→20. Финальный ELBO — 101.8 против 102.15 nats: кривые в пределах 0.35 nats на всех 50 эпохах. Время на эпоху — совсем другое дело." data-en="VAE MNIST, 50 epochs, 784→400→20. Final ELBO: 101.8 vs 102.15 nats, curves within 0.35 nats across all 50 epochs. Time per epoch is a different story.">VAE MNIST, 50 эпох, архитектура 784→400→20. Финальный ELBO — 101.8 против 102.15 nats: кривые в пределах 0.35 nats на всех 50 эпохах. Время на эпоху — совсем другое дело.</span></p><div id="speed" class="two-col"><div><div class="card" style="padding:28px;"><div class="eye" style="margin-bottom:12px"><span  data-ru="секунд на эпоху · VAE" data-en="seconds per epoch · VAE">секунд на эпоху · VAE</span></div><div class="bars"><div class="bar-row"><div class="bar-row__label"><span>PromeTorch</span></div><div class="bar-row__track"><div class="bar-row__fill " data-width="100.0%" style="width:100.0%"></div></div><div class="bar-row__value">73.87 s</div></div><div class="bar-row"><div class="bar-row__label"><span>PyTorch</span></div><div class="bar-row__track"><div class="bar-row__fill bar-row__fill--alt" data-width="3.7%" style="width:3.7%"></div></div><div class="bar-row__value">2.75 s</div></div></div><p class="note"><span  data-ru="Узкое место — широкий Linear в PromeBLAS; MKL выигрывает на малых matmul. Итог по 10 задачам: ~55× медленнее end-to-end." data-en="The bottleneck is wide Linear in PromeBLAS; MKL wins small matmuls. Over the 10 tasks the total is ~55× slower end-to-end.">Узкое место — широкий Linear в PromeBLAS; MKL выигрывает на малых matmul. Итог по 10 задачам: ~55× медленнее end-to-end.</span></p></div></div><div><div class="card" style="padding:28px;"><div class="eye" style="margin-bottom:12px">DCGAN MNIST · <span  data-ru="потери, эпохи 1–30" data-en="losses, epochs 1–30">потери, эпохи 1–30</span></div><svg viewBox="0 0 640 230" width="100%" role="img" aria-label="График потерь по эпохам 1–30"><line x1="50" y1="200" x2="620" y2="200" stroke="#BAB4AA"/><polyline fill="none" stroke="#1A1410" stroke-width="3" points="50,100.1818181818182 127.24137931034483,28.181818181818187 223.79310344827587,68.68181818181819 320.3448275862069,120.22727272727273 416.8965517241379,119.81818181818183 513.448275862069,113.27272727272728 610,98.95454545454545"/><rect x="47" y="97.1818181818182" width="6" height="6" fill="#1A1410"/><rect x="124.24137931034483" y="25.181818181818187" width="6" height="6" fill="#1A1410"/><rect x="220.79310344827587" y="65.68181818181819" width="6" height="6" fill="#1A1410"/><rect x="317.3448275862069" y="117.22727272727273" width="6" height="6" fill="#1A1410"/><rect x="413.8965517241379" y="116.81818181818183" width="6" height="6" fill="#1A1410"/><rect x="510.44827586206895" y="110.27272727272728" width="6" height="6" fill="#1A1410"/><rect x="607" y="95.95454545454545" width="6" height="6" fill="#1A1410"/><polyline fill="none" stroke="#FF5B1F" stroke-width="3" points="50,186.33636363636364 127.24137931034483,197.17727272727274 223.79310344827587,187.11363636363637 320.3448275862069,181.5909090909091 416.8965517241379,178.72727272727272 513.448275862069,183.22727272727272 610,189.2"/><rect x="47" y="183.33636363636364" width="6" height="6" fill="#FF5B1F"/><rect x="124.24137931034483" y="194.17727272727274" width="6" height="6" fill="#FF5B1F"/><rect x="220.79310344827587" y="184.11363636363637" width="6" height="6" fill="#FF5B1F"/><rect x="317.3448275862069" y="178.5909090909091" width="6" height="6" fill="#FF5B1F"/><rect x="413.8965517241379" y="175.72727272727272" width="6" height="6" fill="#FF5B1F"/><rect x="510.44827586206895" y="180.22727272727272" width="6" height="6" fill="#FF5B1F"/><rect x="607" y="186.2" width="6" height="6" fill="#FF5B1F"/><text x="50" y="220" text-anchor="middle" font-family="IBM Plex Mono" font-size="11" fill="#6B6862">1</text><text x="127.24137931034483" y="220" text-anchor="middle" font-family="IBM Plex Mono" font-size="11" fill="#6B6862">5</text><text x="223.79310344827587" y="220" text-anchor="middle" font-family="IBM Plex Mono" font-size="11" fill="#6B6862">10</text><text x="320.3448275862069" y="220" text-anchor="middle" font-family="IBM Plex Mono" font-size="11" fill="#6B6862">15</text><text x="416.8965517241379" y="220" text-anchor="middle" font-family="IBM Plex Mono" font-size="11" fill="#6B6862">20</text><text x="513.448275862069" y="220" text-anchor="middle" font-family="IBM Plex Mono" font-size="11" fill="#6B6862">25</text><text x="610" y="220" text-anchor="middle" font-family="IBM Plex Mono" font-size="11" fill="#6B6862">30</text></svg><div class="legend"><span><i style="background:var(--ember)"></i>G-loss</span><span><i style="background:var(--forge)"></i>D-loss</span></div><p class="note"><span  data-ru="30 эпох, 5 089 с, без mode collapse; читаются цифры 0, 2, 3, 7, 8, 9." data-en="30 epochs, 5 089 s, no mode collapse; digits 0, 2, 3, 7, 8, 9 are readable.">30 эпох, 5 089 с, без mode collapse; читаются цифры 0, 2, 3, 7, 8, 9.</span></p></div></div></div></div></section><section class="sec sec--deep"><div class="wrap"><div class="sec__eye eye">platforms</div><h2 class="sec__title"><span  data-ru="Платформы CPU-пути" data-en="CPU-path platforms">Платформы CPU-пути</span></h2><div class="card" style="padding:28px;"><div class="tbl" style="border:none"><div class="tbl__head" style="grid-template-columns:1.2fr 1.4fr 1.6fr"><div><span  data-ru="процессор" data-en="processor">процессор</span></div><div><span  data-ru="backend" data-en="backend">backend</span></div><div><span  data-ru="статус" data-en="status">статус</span></div></div><div class="tbl__row" style="grid-template-columns:1.2fr 1.4fr 1.6fr"><div>Intel / AMD x86-64</div><div class="iron">TUDA · AVX2 + FMA</div><div class="st-pass">основная платформа разработки</div></div><div class="tbl__row" style="grid-template-columns:1.2fr 1.4fr 1.6fr"><div>Эльбрус 8C2</div><div class="iron">TUDA · EML_MT</div><div class="st-pass">нативная сборка, 38/38 тестов</div></div><div class="tbl__row" style="grid-template-columns:1.2fr 1.4fr 1.6fr"><div>Байкал-М BE-M1000</div><div class="iron">TUDA · NEON</div><div class="st-partial">только кросс-компиляция</div></div><div class="tbl__row" style="grid-template-columns:1.2fr 1.4fr 1.6fr"><div>Байкал-С BE-S1000</div><div class="iron">TUDA · NEON + dotprod</div><div class="st-partial">только кросс-компиляция</div></div></div></div></div></section><section class="sec "><div class="wrap"><div class="sec__eye eye">code</div><h2 class="sec__title"><span  data-ru="Запуск MNIST" data-en="Running MNIST">Запуск MNIST</span></h2><div class="two-col"><div class="code"><div class="code__bar"><span>train_mnist_mlp</span><span class="code__lang">bash</span></div><pre><span class="kw">$</span> ./train_mnist_mlp \
+    --data data/mnist --epochs 5 --lr 0.001</pre></div><div class="code"><div class="code__bar"><span>train_10_models</span><span class="code__lang">bash</span></div><pre><span class="kw">$</span> ./train_10_models
+<span class="cm"># 10 задач: MLP, Dropout, RNN, LSTM, GRU,</span>
+<span class="cm"># сериализация save / load — как в таблице</span></pre></div></div></div></section><section class="sec sec--dark"><div class="wrap"><div class="sec__eye eye">⚠️ <span  data-ru="ограничения cpu-пути" data-en="cpu limits">ограничения cpu-пути</span></div><h2 class="sec__title"><span  data-ru="Что не так" data-en="What is off">Что не так</span></h2><div class="limit-grid"><div class="limit-card"><div class="limit-card__t">~55× медленнее</div><div class="limit-card__d" data-ru="PromeBLAS против MKL: главный минус CPU-пути." data-en="PromeBLAS vs MKL: the main downside of the CPU path.">PromeBLAS против MKL: главный минус CPU-пути.</div></div><div class="limit-card"><div class="limit-card__t">Sparse · distributions · FX</div><div class="limit-card__d" data-ru="Отсутствуют." data-en="Absent.">Отсутствуют.</div></div><div class="limit-card"><div class="limit-card__t">Байкал</div><div class="limit-card__d" data-ru="Кросс-компиляция без прогона на железе." data-en="Cross-compile without runs on hardware.">Кросс-компиляция без прогона на железе.</div></div><div class="limit-card"><div class="limit-card__t">Linear regression</div><div class="limit-card__d" data-ru="MSE 0.320 против 0.176 — в шуме, но заметная разница." data-en="MSE 0.320 vs 0.176 — within noise, but visible.">MSE 0.320 против 0.176 — в шуме, но заметная разница.</div></div><div class="limit-card"><div class="limit-card__t">Тесты</div><div class="limit-card__d" data-ru="1000+ gtest против 100K+ у PyTorch: ~1%." data-en="1000+ gtest vs 100K+ in PyTorch: ~1 %.">1000+ gtest против 100K+ у PyTorch: ~1%.</div></div><div class="limit-card"><div class="limit-card__t">Deep MLP</div><div class="limit-card__d" data-ru="−0.48 п.п. к PyTorch." data-en="−0.48 pp vs PyTorch.">−0.48 п.п. к PyTorch.</div></div></div></div></section><section class="sec"><div class="wrap" style="text-align:center"><div class="sec__eye eye"><span  data-ru="дальше" data-en="next">дальше</span></div><h2 class="sec__title"><span  data-ru="Вернуться" data-en="Go back">Вернуться</span></h2><div style="display:flex;gap:14px;justify-content:center;flex-wrap:wrap"><a class="btn btn--primary" href="index.html" data-ru="На главную →" data-en="Home →">На главную →</a><a class="btn btn--secondary" href="elbrus.html" data-ru="Эльбрус →" data-en="Elbrus →">Эльбрус →</a><a class="btn btn--secondary" href="a100.html" data-ru="NVIDIA A100 →" data-en="NVIDIA A100 →">NVIDIA A100 →</a></div></div></section></main><footer class="ftr"><div class="wrap ftr__in"><div><div class="ftr__line"><span  data-ru="1 разработчик · 236K строк · 1000+ тестов · ~35–45% покрытия PyTorch" data-en="1 dev · 236K LOC · 1000+ tests · ~35–45 % PyTorch surface">1 разработчик · 236K строк · 1000+ тестов · ~35–45% покрытия PyTorch</span></div><div class="ftr__line iron"><span  data-ru="© barometech · BSD-3 + атрибуция + запрет перепродажи фреймворка" data-en="© barometech · BSD-3 + attribution + no resale of the framework">© barometech · BSD-3 + атрибуция + запрет перепродажи фреймворка</span></div></div><div class="ftr__line iron"><span  data-ru="данные: RESULTS.md, замер 2026-07-21" data-en="data: RESULTS.md, measured 2026-07-21">данные: RESULTS.md, замер 2026-07-21</span></div></div></footer><script>
+(function(){
+  function applyLang(lang){
+    document.documentElement.lang = lang;
+    document.querySelectorAll('[data-ru]').forEach(el => {
+      const text = el.getAttribute('data-' + lang);
+      if (text != null) el.textContent = text;
+    });
+    document.querySelectorAll('[data-html-ru]').forEach(el => {
+      const html = el.getAttribute('data-html-' + lang);
+      if (html != null) el.innerHTML = html;
+    });
+    document.querySelectorAll('.lang button').forEach(b => {
+      b.classList.toggle('on', b.dataset.lang === lang);
+      b.setAttribute('aria-pressed', b.dataset.lang === lang);
+    });
+    try { localStorage.setItem('pt-lang', lang); } catch(e){}
+  }
+  function init(){
+    let lang = 'ru';
+    try { lang = localStorage.getItem('pt-lang') || 'ru'; } catch(e){}
+    applyLang(lang);
+    document.querySelectorAll('.lang button').forEach(b => {
+      b.addEventListener('click', () => applyLang(b.dataset.lang));
+    });
+    
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script></body></html>
