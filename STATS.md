@@ -9,17 +9,17 @@ CI-гейт: `python scripts/gen_stats.py --check`.
 определение `__global__` — рабочее ядро, макрос `TEST` — выполненный тест.
 Число реально выполненных тестов даёт только `ctest` (CI: `.github/workflows/ci.yml`).
 
-HEAD: `3fb926e`
+HEAD: `18d237d`
 
 | Метрика | Значение | Что считается |
 |---------|---------:|---------------|
 | Backward functions | 121 | классы/структуры `*Backward` в `torch/csrc/autograd/functions/` |
-| CUDA kernels | 206 | определения `__global__` в `aten/src/ATen/cuda/*.cu` |
+| CUDA kernels | 210 | определения `__global__` в `aten/src/ATen/cuda/*.cu` |
 | Optimizers | 16 | классы `: public Optimizer` в `torch/optim/` |
 | LR schedulers | 16 | классы `*LR`/`*Scheduler`/... в `torch/optim/lr_scheduler.h` |
-| Test macros (gtest) | 987 | `TEST`/`TEST_F`/`TEST_P`/`TYPED_TEST` в `test/`, `tests/` (с `<gtest/gtest.h>`), включая не собираемые по умолчанию |
+| Test macros (gtest) | 998 | `TEST`/`TEST_F`/`TEST_P`/`TYPED_TEST` в `test/`, `tests/` (с `<gtest/gtest.h>`), включая не собираемые по умолчанию |
 | Standalone test programs | 19 | тест-программы со своим `main()` без gtest в `test/`, `tests/` |
-| Строк C++/headers (всё) | 181,911 | все tracked `.cpp/.h/.hpp`, включая тесты и примеры |
-| Строк C++/headers (ядро) | 121,048 | только `c10/`, `aten/`, `torch/` |
-| Строк CUDA | 10,920 | все tracked `.cu/.cuh` |
+| Строк C++/headers (всё) | 182,762 | все tracked `.cpp/.h/.hpp`, включая тесты и примеры |
+| Строк C++/headers (ядро) | 121,227 | только `c10/`, `aten/`, `torch/` |
+| Строк CUDA | 11,457 | все tracked `.cu/.cuh` |
 | Строк Python | 20,959 | все tracked `.py` |

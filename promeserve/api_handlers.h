@@ -20,6 +20,7 @@
 #include "promeserve/tool_call.h"
 #include "promeserve/mcp_client.h"
 #include "promeserve/web_assets.h"
+#include "promeserve/think_split.h"
 
 #include <string>
 #include <vector>
@@ -36,6 +37,8 @@
 #include <thread>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
+#include <tuple>
 #include <deque>
 #include <functional>
 #include <shared_mutex>
@@ -1044,7 +1047,7 @@ private:
                                prompt.find("[INST]") == std::string::npos);
         std::string actual_prompt = needs_template ? model->apply_chat_template(prompt) : prompt;
         return complete_(model.get(), model_name, actual_prompt, /*chat=*/false, stream, opt,
-                         ctx, writer, load_ms);
+                         ctx, writer, load_ms, body.has("think") && body["think"].as_bool(false));
     }
 
     // ========================================================================
@@ -1122,7 +1125,7 @@ private:
                                           stream, ctx, writer, load_ms);
         }
         return complete_(model.get(), model_name, formatted_prompt, /*chat=*/true, stream, opt,
-                         ctx, writer, load_ms);
+                         ctx, writer, load_ms, body.has("think") && body["think"].as_bool(false));
     }
 
     // ========================================================================
@@ -1387,6 +1390,8 @@ private:
         int64_t step = 0;
         bool eval_started = false;
         std::chrono::high_resolution_clock::time_point t_eval;
+        int64_t pf_pos = -1;   // идёт префилл: столько токенов промпта уже в ячейке; -1 — декод
+        std::chrono::high_resolution_clock::time_point t_prefill;
     };
 
     class BatchEngine {
@@ -1450,11 +1455,17 @@ private:
                     used_.assign(static_cast<size_t>(model_->batch_slots()), 0);
                 }
 
-                // приём новых задач в свободные ячейки
+                // приём новых задач в свободные ячейки: ячейка с самым длинным
+                // общим началом промпта (кэш префиксов), при равенстве — первая
                 while (!waiting.empty() && waiting.front()->model == model_) {
                     int slot = -1;
-                    for (size_t s = 0; s < used_.size(); ++s)
-                        if (!used_[s]) { slot = static_cast<int>(s); break; }
+                    int64_t best = -1;
+                    const std::vector<int64_t> pt(waiting.front()->prompt.begin(), waiting.front()->prompt.end());
+                    for (size_t s = 0; s < used_.size(); ++s) {
+                        if (used_[s]) continue;
+                        const int64_t l = model_->batch_prefix_len(static_cast<int>(s), pt);
+                        if (l > best) { best = l; slot = static_cast<int>(s); }
+                    }
                     if (slot < 0) break;
                     std::shared_ptr<GenJob> j = std::move(waiting.front());
                     waiting.pop_front();
@@ -1463,7 +1474,21 @@ private:
                 }
                 if (active.empty()) continue;
 
-                step_(active);
+                // префилл: за проход — один кусок одной задачи. Если кто-то уже
+                // декодирует, промпт идёт кусками по PT_PREFILL_CHUNK токенов (512):
+                // длинный промпт не останавливает декод остальных на всё своё время.
+                bool decoding = false;
+                for (auto& j : active) decoding = decoding || (!j->done && j->pf_pos < 0);
+                for (auto& j : active)
+                    if (!j->done && j->pf_pos >= 0) {
+                        prefill_step_(*j, decoding ? prefill_chunk_() : 0);
+                        break;
+                    }
+                drop_done_(active);
+                std::vector<std::shared_ptr<GenJob>> dec;
+                for (auto& j : active)
+                    if (!j->done && j->pf_pos < 0) dec.push_back(j);
+                if (!dec.empty()) step_(dec);
                 drop_done_(active);
             }
             // остановка сервера
@@ -1505,7 +1530,7 @@ private:
                 j.st.eval_ms = std::chrono::duration<double, std::milli>(Clock::now() - j.t_eval).count();
             j.st.eval_count = static_cast<int>(j.generated.size());
             if (j.slot >= 0) {
-                if (j.model) j.model->batch_slot_reset(j.slot);
+                // KV ячейки остаётся: следующий запрос с тем же началом его переиспользует
                 if (j.slot < static_cast<int>(used_.size())) used_[j.slot] = 0;
                 j.slot = -1;
             }
@@ -1546,21 +1571,42 @@ private:
             j.pending = tok;
         }
 
+        static int64_t prefill_chunk_() {
+            static const int64_t c = [] {
+                const char* e = std::getenv("PT_PREFILL_CHUNK");
+                return e ? static_cast<int64_t>(std::atoll(e)) : int64_t(512);
+            }();
+            return c;
+        }
+
+        // задача получает ячейку; префилл идёт в prefill_step_ (кусками)
         void admit_(GenJob& j, int slot) {
             used_[slot] = 1;
             j.slot = slot;
+            j.pf_pos = 0;
+            j.t_prefill = Clock::now();
+        }
+
+        void prefill_step_(GenJob& j, int64_t limit) {
             torch::io::GGUFModel* m = j.model;
-            const auto t0 = Clock::now();
             at::Tensor logits;
+            const bool first = j.pf_pos == 0;
             try {
                 std::vector<int64_t> toks(j.prompt.begin(), j.prompt.end());
-                logits = m->batch_prefill(slot, toks);
+                j.pf_pos = m->batch_prefill_part(j.slot, toks, j.pf_pos, limit, &logits);
+                if (first)
+                    if (const int64_t r = m->batch_last_prefill_reused(); r > 0)
+                        std::cout << "[PrefixCache] reused " << r << " of " << j.prompt.size() << " prompt tokens"
+                                  << std::endl;
+                if (j.pf_pos < static_cast<int64_t>(toks.size())) return;   // следующий кусок — в следующий проход
             } catch (const std::exception& e) {
                 std::cerr << "[Generate] ERROR in prefill: " << e.what() << std::endl;
+                j.pf_pos = -1;
                 finish_(j, GenStatus::Failed, std::string("prefill failed: ") + e.what());
                 return;
             }
-            j.st.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            j.pf_pos = -1;
+            j.st.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - j.t_prefill).count();
             j.t_eval = Clock::now();
             j.eval_started = true;
             if (j.opt.max_tokens == 0) {
@@ -1875,7 +1921,7 @@ private:
     HttpResponse complete_(torch::io::GGUFModel* model, const std::string& model_name,
                            const std::string& prompt_text, bool chat, bool stream,
                            const GenOptions& opt, const RequestCtx& ctx,
-                           StreamWriter& writer, double load_ms) {
+                           StreamWriter& writer, double load_ms, bool split_think = false) {
         std::string created_at = iso8601_now();
         try {
             if (!batch_enabled_(model))   // у батча свои ячейки; кэш модели не трогать
@@ -1888,15 +1934,23 @@ private:
         std::vector<int32_t> input_tokens = model->tokenizer.encode(prompt_text, true);
         const std::string head = "{\"model\":\"" + json_escape(model_name) + "\"" +
                                  ",\"created_at\":\"" + created_at + "\"";
-        auto content_json = [chat](const std::string& text) {
+        // "think": true — размышления <think>…</think> отдельно (как Ollama 0.9+):
+        // message.thinking у /api/chat, thinking у /api/generate
+        auto content_json = [chat](const std::string& text, const std::string& thinking = std::string()) {
+            const std::string th = thinking.empty() ? std::string()
+                                                    : ",\"thinking\":\"" + json_escape(thinking) + "\"";
             if (chat) return ",\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                             json_escape(text) + "\"}";
-            return ",\"response\":\"" + json_escape(text) + "\"";
+                             json_escape(text) + "\"" + th + "}";
+            return ",\"response\":\"" + json_escape(text) + "\"" + th;
         };
+        promeserve::ThinkSplit splitter;
         std::function<bool(const std::string&)> emit;
         if (stream) {
             emit = [&](const std::string& piece) {
-                return writer.write(head + content_json(piece) + ",\"done\":false}\n");
+                if (!split_think) return writer.write(head + content_json(piece) + ",\"done\":false}\n");
+                const auto r = splitter.feed(piece);
+                if (r.first.empty() && r.second.empty()) return true;
+                return writer.write(head + content_json(r.second, r.first) + ",\"done\":false}\n");
             };
         }
 
@@ -1905,7 +1959,16 @@ private:
         GenStatus s = run_generation_(model, input_tokens, opt, ctx, emit, st, err);
         if (s != GenStatus::Ok) return fail_(s, err, writer);
 
-        std::string final_rec = head + content_json(stream ? std::string() : st.text) +
+        std::string final_text, final_think;
+        if (!stream) {
+            if (split_think) std::tie(final_think, final_text) = promeserve::ThinkSplit::split(st.text);
+            else final_text = st.text;
+        } else if (split_think) {
+            const auto r = splitter.flush();
+            if (!r.first.empty() || !r.second.empty())
+                writer.write(head + content_json(r.second, r.first) + ",\"done\":false}\n");
+        }
+        std::string final_rec = head + content_json(final_text, final_think) +
                                 ",\"done\":true" + metrics_json_(st, ctx, load_ms) + "}";
         double tok_per_sec = (st.eval_ms > 0) ? (st.eval_count / (st.eval_ms / 1000.0)) : 0;
         std::cout << (chat ? "[Chat] " : "[Generate] ") << st.eval_count << " tokens, "
@@ -2087,11 +2150,15 @@ private:
                                  (chat ? std::string(stream ? "chat.completion.chunk" : "chat.completion")
                                        : std::string("text_completion")) +
                                  "\",\"created\":" + created + ",\"model\":\"" + json_escape(model_name) + "\"";
-        auto choice = [chat](const std::string& text, const char* finish, bool first_chunk, bool delta) {
+        // чат: размышления <think>…</think> — в reasoning_content (как vLLM с
+        // разборщиком размышлений), в content — только ответ
+        auto choice = [chat](const std::string& text, const char* finish, bool first_chunk, bool delta,
+                             const std::string& reasoning = std::string()) {
             std::string c = "{\"index\":0,";
             if (chat) {
                 c += delta ? "\"delta\":{" : "\"message\":{";
                 if (first_chunk || !delta) c += "\"role\":\"assistant\",";
+                if (!reasoning.empty()) c += "\"reasoning_content\":\"" + json_escape(reasoning) + "\",";
                 c += "\"content\":\"" + json_escape(text) + "\"}";
             } else {
                 c += "\"text\":\"" + json_escape(text) + "\",\"logprobs\":null";
@@ -2102,12 +2169,18 @@ private:
 
         std::function<bool(const std::string&)> emit;
         bool first_chunk = true;
+        promeserve::ThinkSplit splitter;
         if (stream) {
             writer.set_header("Content-Type", "text/event-stream");
             writer.set_header("Cache-Control", "no-cache");
             emit = [&](const std::string& piece) {
+                std::string co = piece, re;
+                if (chat) {
+                    std::tie(re, co) = splitter.feed(piece);
+                    if (re.empty() && co.empty()) return true;
+                }
                 const bool ok = writer.write("data: " + head + ",\"choices\":[" +
-                                             choice(piece, nullptr, first_chunk, true) + "]}\n\n");
+                                             choice(co, nullptr, first_chunk, true, re) + "]}\n\n");
                 first_chunk = false;
                 return ok;
             };
@@ -2124,6 +2197,14 @@ private:
         std::cout << "[OpenAI] " << st.eval_count << " tokens, "
                   << (st.eval_ms > 0 ? st.eval_count / (st.eval_ms / 1000.0) : 0.0) << " tok/s" << std::endl;
         if (stream) {
+            if (chat) {
+                const auto r = splitter.flush();
+                if (!r.first.empty() || !r.second.empty()) {
+                    writer.write("data: " + head + ",\"choices\":[" +
+                                 choice(r.second, nullptr, first_chunk, true, r.first) + "]}\n\n");
+                    first_chunk = false;
+                }
+            }
             writer.write("data: " + head + ",\"choices\":[" + choice("", finish, first_chunk, true) + "]}\n\n");
             if (include_usage) writer.write("data: " + head + ",\"choices\":[]," + usage + "}\n\n");
             writer.write("data: [DONE]\n\n");
@@ -2133,7 +2214,9 @@ private:
             return r;
         }
         HttpResponse r;
-        r.set_json(head + ",\"choices\":[" + choice(st.text, finish, true, false) + "]," + usage + "}");
+        std::string text = st.text, reasoning;
+        if (chat) std::tie(reasoning, text) = promeserve::ThinkSplit::split(st.text);
+        r.set_json(head + ",\"choices\":[" + choice(text, finish, true, false, reasoning) + "]," + usage + "}");
         return r;
     }
 

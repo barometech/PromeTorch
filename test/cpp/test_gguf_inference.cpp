@@ -1266,3 +1266,102 @@ TEST(GgufInference, TensorParallelUnalignedHeadsMatchReference) {
     std::remove(path.c_str());
 }
 #endif
+
+// Кэш префиксов ячейки: продолжение диалога (промпт = прежний промпт + поданные
+// при декоде токены + новое) считает только хвост, логиты побитово как у
+// чистой ячейки; расходящийся промпт переиспользует только общее начало.
+TEST(GgufInference, BatchPrefixCacheMatchesFreshSlot) {
+    Spec s; s.wtype = T_Q8_0;
+    const std::string path = temp_path("batch_prefix");
+    write_llama(s, path);
+    const int64_t V = s.V;
+    tio::GGUFModel m;
+    m.load(path);
+    ASSERT_TRUE(m.batch_decode_supported());
+    ASSERT_EQ(m.batch_init(2, 64), 2);
+    auto fresh = [&](const std::vector<int64_t>& p) {
+        m.batch_slot_reset(1);
+        EXPECT_EQ(m.batch_prefix_len(1, p), 0);
+        at::Tensor lg = m.batch_prefill(1, p);
+        EXPECT_EQ(m.batch_last_prefill_reused(), 0);
+        return std::vector<float>(lg.data_ptr<float>(), lg.data_ptr<float>() + V);
+    };
+
+    const std::vector<int64_t> A = {1, 5, 9, 13};
+    at::Tensor lg = m.batch_prefill(0, A);
+    std::vector<int64_t> fed;
+    int tok = argmax_row(lg.data_ptr<float>(), V);
+    for (int i = 0; i < 3; ++i) {
+        const int slot = 0;
+        m.batch_decode(&tok, &slot, 1);
+        fed.push_back(tok);
+        int out = -1;
+        m.batch_argmax(1, std::vector<std::vector<int32_t>>(1), std::vector<float>(1, 1.0f), &out);
+        tok = out;
+    }
+    ASSERT_EQ(m.batch_slot_len(0), 7);
+
+    // продолжение: всё, что лежит в ячейке, + два новых токена
+    std::vector<int64_t> P2 = A;
+    P2.insert(P2.end(), fed.begin(), fed.end());
+    P2.push_back(7);
+    P2.push_back(8);
+    EXPECT_EQ(m.batch_prefix_len(0, P2), 7);
+    lg = m.batch_prefill(0, P2);
+    EXPECT_EQ(m.batch_last_prefill_reused(), 7);
+    EXPECT_EQ(m.batch_slot_len(0), static_cast<int64_t>(P2.size()));
+    std::vector<float> cached(lg.data_ptr<float>(), lg.data_ptr<float>() + V);
+    std::vector<float> want = fresh(P2);
+    ASSERT_EQ(std::memcmp(cached.data(), want.data(), V * sizeof(float)), 0) << "continuation";
+
+    // тот же промпт ещё раз: пересчитывается только последний токен
+    EXPECT_EQ(m.batch_prefix_len(0, P2), static_cast<int64_t>(P2.size()) - 1);
+    lg = m.batch_prefill(0, P2);
+    ASSERT_EQ(std::memcmp(lg.data_ptr<float>(), want.data(), V * sizeof(float)), 0) << "same prompt";
+
+    // расходится после двух токенов
+    const std::vector<int64_t> P3 = {1, 5, 44, 45, 46};
+    EXPECT_EQ(m.batch_prefix_len(0, P3), 2);
+    lg = m.batch_prefill(0, P3);
+    EXPECT_EQ(m.batch_last_prefill_reused(), 2);
+    cached.assign(lg.data_ptr<float>(), lg.data_ptr<float>() + V);
+    want = fresh(P3);
+    ASSERT_EQ(std::memcmp(cached.data(), want.data(), V * sizeof(float)), 0) << "divergent";
+
+    // сброс ячейки стирает кэш
+    m.batch_slot_reset(0);
+    EXPECT_EQ(m.batch_prefix_len(0, P3), 0);
+}
+
+// Префилл кусками (batch_prefill_part) — логиты побитово как у префилла целиком;
+// продолжение с неверной позиции отклоняется.
+TEST(GgufInference, BatchPrefillInPartsMatchesWhole) {
+    Spec s; s.wtype = T_Q8_0;
+    const std::string path = temp_path("batch_parts");
+    write_llama(s, path);
+    const int64_t V = s.V;
+    tio::GGUFModel m;
+    m.load(path);
+    ASSERT_TRUE(m.batch_decode_supported());
+    ASSERT_EQ(m.batch_init(2, 64), 2);
+    const std::vector<int64_t> P = {1, 5, 9, 13, 21, 34, 2, 7, 11};
+    at::Tensor whole = m.batch_prefill(1, P);
+    std::vector<float> want(whole.data_ptr<float>(), whole.data_ptr<float>() + V);
+    for (int64_t lim : {1, 2, 4, 8}) {
+        m.batch_slot_reset(0);
+        at::Tensor lg;
+        int64_t pos = 0;
+        int parts = 0;
+        do {
+            pos = m.batch_prefill_part(0, P, pos, lim, &lg);
+            ++parts;
+            EXPECT_EQ(m.batch_slot_len(0), pos);
+        } while (pos < static_cast<int64_t>(P.size()));
+        EXPECT_EQ(parts, static_cast<int>((P.size() + lim - 1) / lim)) << "limit " << lim;
+        ASSERT_EQ(std::memcmp(lg.data_ptr<float>(), want.data(), V * sizeof(float)), 0) << "limit " << lim;
+    }
+    m.batch_slot_reset(0);
+    at::Tensor lg;
+    EXPECT_EQ(m.batch_prefill_part(0, P, 0, 3, &lg), 3);
+    EXPECT_THROW(m.batch_prefill_part(0, P, 5, 3, &lg), std::runtime_error);   // в ячейке 3, не 5
+}

@@ -2,7 +2,9 @@
 // test_batch_decode_cuda.cpp — ядра батчевого декода GGUF (BatchDecode.cu)
 // против эталона на процессоре. Нужна видеокарта (без неё тесты пропускаются).
 //   * умножение квантованных весов на B строк: все типы, B от 1 до 64,
-//     N не кратное 64, части split-K, запись и накопление;
+//     N не кратное 64, части split-K, запись и накопление; строка результата
+//     побитово не зависит от размера батча; остаток R = копия + накопление;
+//   * RMSNorm и SiLU с записью fp16 — побитово как прежние ядра;
 //   * внимание по ячейкам (разные длины, пустые куски) — против softmax в double;
 //   * QK-norm + RoPE + запись в кэш — против прежнего одиночного ядра;
 //   * штраф повторов + argmax (NaN, равенства, -inf) — против процессора.
@@ -17,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "aten/src/ATen/cuda/CUDAOps.h"
@@ -109,7 +112,7 @@ void check_matmul(int qt, int K, int N, const std::vector<int>& Bs) {
         cudaMalloc(&dXh, static_cast<size_t>((B + 15) / 16 * 16) * K * 2);
         const int64_t wsf = at::cuda::batched_quant_workspace_floats(B, K, N);
         float* dws = nullptr;
-        if (wsf) cudaMalloc(&dws, wsf * sizeof(float));
+        if (wsf) { cudaMalloc(&dws, wsf * sizeof(float)); cudaMemset(dws, 0, wsf * sizeof(float)); }
         std::vector<float> ones(static_cast<size_t>(B) * N, 1.0f), junk(static_cast<size_t>(B) * N, 1e30f);
         float* dY = dev(junk);
         float* dYa = dev(ones);
@@ -152,11 +155,225 @@ TEST(BatchDecodeCuda, QuantMatmulAllTypes) {
     EXPECT_FALSE(at::cuda::batched_quant_supported(qb::QT_Q4_K, 300));
 }
 
+// Строка результата не зависит от размера батча: каждая из B строк побитово
+// равна счёту этой строки одной (B = 1). Иначе ответ запроса менялся бы от
+// того, сколько запросов идёт рядом (в т.ч. на границе 32/33 строк).
+TEST(BatchDecodeCuda, QuantMatmulRowsIndependentOfBatch) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    at::cuda::batched_quant_init();
+    const int K = 2560, N = 1000, BM = 64;
+    for (int qt : {qb::QT_Q4_K, qb::QT_Q5_K, qb::QT_Q6_K, qb::QT_Q8_0, qb::QT_Q4_0, qb::QT_F16}) {
+        std::mt19937 rng(7 + qt);
+        std::vector<uint8_t> W;
+        for (int n = 0; n < N; ++n) {
+            std::vector<uint8_t> r = make_row(qt, K, rng);
+            W.insert(W.end(), r.begin(), r.end());
+        }
+        const int64_t stride = static_cast<int64_t>(K / 256) * qb::sb_bytes(qt);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> X(static_cast<size_t>(BM) * K);
+        for (auto& v : X) v = nd(rng);
+        uint8_t* dW = dev(W);
+        float* dX = dev(X);
+        void* dXh = nullptr;
+        // запас 16 строк: ядро читает плитку X целиком и для одной строки со сдвигом r
+        cudaMalloc(&dXh, static_cast<size_t>(BM + 16) * K * 2);
+        cudaMemset(dXh, 0, static_cast<size_t>(BM + 16) * K * 2);
+        at::cuda::launch_batch_x_to_half(dX, dXh, BM, K, nullptr);
+        const int64_t wsf = at::cuda::batched_quant_workspace_floats(BM, K, N);
+        float* dws = nullptr;
+        if (wsf) { cudaMalloc(&dws, wsf * sizeof(float)); cudaMemset(dws, 0, wsf * sizeof(float)); }
+        float* dY = nullptr;
+        cudaMalloc(&dY, static_cast<size_t>(BM) * N * sizeof(float));
+        // по одной строке
+        std::vector<float> single(static_cast<size_t>(BM) * N);
+        for (int r = 0; r < BM; ++r) {
+            ASSERT_TRUE(at::cuda::launch_batched_quant_matmul(qt, dW, stride,
+                                                              static_cast<const uint8_t*>(dXh) + static_cast<size_t>(r) * K * 2,
+                                                              dY, dws, wsf, 1, K, N, false, nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            cudaMemcpy(single.data() + static_cast<size_t>(r) * N, dY, N * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        for (int B : {2, 7, 8, 9, 16, 17, 31, 32, 33, 40, 63, 64}) {
+            ASSERT_TRUE(at::cuda::launch_batched_quant_matmul(qt, dW, stride, dXh, dY, dws, wsf, B, K, N, false, nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> Y = host(dY, static_cast<size_t>(B) * N);
+            int diff = 0;
+            for (size_t i = 0; i < Y.size(); ++i) diff += std::memcmp(&Y[i], &single[i], sizeof(float)) != 0;
+            ASSERT_EQ(diff, 0) << "type " << qt << " B " << B << ": " << diff << " of " << Y.size() << " values differ";
+        }
+        cudaFree(dW); cudaFree(dX); cudaFree(dXh); cudaFree(dY);
+        if (dws) cudaFree(dws);
+    }
+}
+
+// Y = R + W·X (остаток отдельным буфером) побитово равно копии R в Y и
+// накоплению; счётчики split-K после запусков снова нули.
+TEST(BatchDecodeCuda, QuantMatmulResidual) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    at::cuda::batched_quant_init();
+    const int K = 2560, N = 2560;
+    for (int qt : {qb::QT_Q4_K, qb::QT_Q6_K, qb::QT_Q8_0}) {
+        std::mt19937 rng(11 + qt);
+        std::vector<uint8_t> W;
+        for (int n = 0; n < N; ++n) {
+            std::vector<uint8_t> r = make_row(qt, K, rng);
+            W.insert(W.end(), r.begin(), r.end());
+        }
+        const int64_t stride = static_cast<int64_t>(K / 256) * qb::sb_bytes(qt);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int B : {1, 5, 40}) {
+            std::vector<float> X(static_cast<size_t>(B) * K), R(static_cast<size_t>(B) * N);
+            for (auto& v : X) v = nd(rng);
+            for (auto& v : R) v = nd(rng);
+            uint8_t* dW = dev(W);
+            float* dX = dev(X);
+            float* dR = dev(R);
+            float* dY1 = dev(R);   // копия R, потом накопление
+            float* dY2 = nullptr;
+            cudaMalloc(&dY2, R.size() * sizeof(float));
+            void* dXh = nullptr;
+            cudaMalloc(&dXh, static_cast<size_t>((B + 15) / 16 * 16) * K * 2);
+            at::cuda::launch_batch_x_to_half(dX, dXh, B, K, nullptr);
+            const int64_t wsf = at::cuda::batched_quant_workspace_floats(B, K, N);
+            float* dws = nullptr;
+            if (wsf) { cudaMalloc(&dws, wsf * sizeof(float)); cudaMemset(dws, 0, wsf * sizeof(float)); }
+            ASSERT_TRUE(at::cuda::launch_batched_quant_matmul(qt, dW, stride, dXh, dY1, dws, wsf, B, K, N, true, nullptr));
+            ASSERT_TRUE(at::cuda::launch_batched_quant_matmul_res(qt, dW, stride, dXh, dY2, dR, dws, wsf, B, K, N, nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> Y1 = host(dY1, R.size()), Y2 = host(dY2, R.size());
+            ASSERT_EQ(std::memcmp(Y1.data(), Y2.data(), Y1.size() * sizeof(float)), 0) << "type " << qt << " B " << B;
+            if (wsf) {
+                std::vector<float> cnt = host(dws, 1024);
+                for (float c : cnt) ASSERT_EQ(c, 0.0f) << "split-K counter not reset, type " << qt << " B " << B;
+            }
+            cudaFree(dW); cudaFree(dX); cudaFree(dR); cudaFree(dY1); cudaFree(dY2); cudaFree(dXh);
+            if (dws) cudaFree(dws);
+        }
+    }
+}
+
+// RMSNorm с записью fp16: fp32 побитово как launch_rms_norm, fp16 — как
+// launch_batch_x_to_half, строки-заполнители — нули.
+TEST(BatchDecodeCuda, RmsNormAndSiluHalfMatchOld) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (int H : {2560, 4096, 1000}) {
+        for (bool add_one : {false, true}) {
+            const int B = 7, Bpad = 16;
+            std::vector<float> x(static_cast<size_t>(B) * H), w(H);
+            for (auto& v : x) v = nd(rng);
+            for (auto& v : w) v = nd(rng);
+            float* dx = dev(x);
+            float* dw = dev(w);
+            float *d1 = nullptr, *d2 = nullptr;
+            cudaMalloc(&d1, x.size() * sizeof(float));
+            cudaMalloc(&d2, x.size() * sizeof(float));
+            void *h1 = nullptr, *h2 = nullptr;
+            cudaMalloc(&h1, static_cast<size_t>(Bpad) * H * 2);
+            cudaMalloc(&h2, static_cast<size_t>(Bpad) * H * 2);
+            cudaMemset(h2, 0xFF, static_cast<size_t>(Bpad) * H * 2);   // заполнители должны стать нулями
+            at::cuda::launch_rms_norm(dx, dw, d1, B, H, 1e-6f, add_one, nullptr);
+            at::cuda::launch_batch_x_to_half(d1, h1, B, H, nullptr);
+            at::cuda::launch_batch_rms_norm_half(dx, dw, d2, h2, B, H, 1e-6f, add_one, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> y1 = host(d1, x.size()), y2 = host(d2, x.size());
+            std::vector<uint16_t> hh1 = host(static_cast<uint16_t*>(h1), static_cast<size_t>(Bpad) * H),
+                                  hh2 = host(static_cast<uint16_t*>(h2), static_cast<size_t>(Bpad) * H);
+            ASSERT_EQ(std::memcmp(y1.data(), y2.data(), y1.size() * 4), 0) << "rms fp32 H " << H;
+            ASSERT_EQ(std::memcmp(hh1.data(), hh2.data(), hh1.size() * 2), 0) << "rms fp16 H " << H;
+            cudaFree(dx); cudaFree(dw); cudaFree(d1); cudaFree(d2); cudaFree(h1); cudaFree(h2);
+        }
+    }
+    for (bool gelu : {false, true}) {
+        const int B = 9, Bpad = 16;
+        const int64_t n = 9728;
+        std::vector<float> g(static_cast<size_t>(B) * n), u(g.size());
+        for (auto& v : g) v = nd(rng);
+        for (auto& v : u) v = nd(rng);
+        float* dg = dev(g);
+        float* du = dev(u);
+        float *d1 = nullptr, *d2 = nullptr;
+        cudaMalloc(&d1, g.size() * sizeof(float));
+        cudaMalloc(&d2, g.size() * sizeof(float));
+        void *h1 = nullptr, *h2 = nullptr;
+        cudaMalloc(&h1, static_cast<size_t>(Bpad) * n * 2);
+        cudaMalloc(&h2, static_cast<size_t>(Bpad) * n * 2);
+        cudaMemset(h2, 0xFF, static_cast<size_t>(Bpad) * n * 2);
+        at::cuda::launch_silu_mul(dg, du, d1, B * n, gelu, nullptr);
+        at::cuda::launch_batch_x_to_half(d1, h1, B, static_cast<int>(n), nullptr);
+        at::cuda::launch_batch_silu_mul_half(dg, du, d2, h2, B, n, gelu, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> y1 = host(d1, g.size()), y2 = host(d2, g.size());
+        std::vector<uint16_t> hh1 = host(static_cast<uint16_t*>(h1), static_cast<size_t>(Bpad) * n),
+                              hh2 = host(static_cast<uint16_t*>(h2), static_cast<size_t>(Bpad) * n);
+        ASSERT_EQ(std::memcmp(y1.data(), y2.data(), y1.size() * 4), 0) << "silu fp32 gelu " << gelu;
+        ASSERT_EQ(std::memcmp(hh1.data(), hh2.data(), hh1.size() * 2), 0) << "silu fp16 gelu " << gelu;
+        cudaFree(dg); cudaFree(du); cudaFree(d1); cudaFree(d2); cudaFree(h1); cudaFree(h2);
+    }
+}
+
+// Префилл: веса в fp16 построчно — против эталона gguf_dequant (в пределах
+// округления до fp16) для всех типов; HGEMM с транспонированными весами — против double.
+TEST(BatchDecodeCuda, DequantRowsAndHgemm) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    const int K = 512, N = 100, M = 37;
+    for (int qt : {qb::QT_Q4_K, qb::QT_Q5_K, qb::QT_Q6_K, qb::QT_Q8_0, qb::QT_Q4_0, qb::QT_F16}) {
+        std::mt19937 rng(21 + qt);
+        std::vector<uint8_t> W;
+        std::vector<float> ref(static_cast<size_t>(N) * K);
+        for (int n = 0; n < N; ++n) {
+            std::vector<uint8_t> r = make_row(qt, K, rng);
+            gg::dequantize(static_cast<gg::GGMLType>(qt), r.data(), ref.data() + static_cast<size_t>(n) * K, K);
+            W.insert(W.end(), r.begin(), r.end());
+        }
+        const int64_t stride = static_cast<int64_t>(K / 256) * qb::sb_bytes(qt);
+        uint8_t* dW = dev(W);
+        void* dWh = nullptr;
+        cudaMalloc(&dWh, static_cast<size_t>(N) * K * 2);
+        ASSERT_TRUE(at::cuda::launch_dequant_rows_to_fp16(qt, dW, stride, dWh, K, N, nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<uint16_t> wh = host(static_cast<uint16_t*>(dWh), static_cast<size_t>(N) * K);
+        std::vector<float> wf(wh.size());
+        for (size_t i = 0; i < wh.size(); ++i) wf[i] = qb::h2f(wh[i]);
+        for (size_t i = 0; i < wf.size(); ++i)
+            ASSERT_LE(std::fabs(wf[i] - ref[i]), 1e-3f * std::fabs(ref[i]) + 1e-7f)
+                << "type " << qt << " at " << i << ": " << wf[i] << " vs " << ref[i];
+
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> X(static_cast<size_t>(M) * K);
+        for (auto& v : X) v = nd(rng);
+        float* dX = dev(X);
+        float* dY = nullptr;
+        cudaMalloc(&dY, static_cast<size_t>(M) * N * 4);
+        void* dXh = nullptr;
+        cudaMalloc(&dXh, static_cast<size_t>(M) * K * 2);
+        at::cuda::launch_hgemm_wrows(dWh, dX, dY, M, K, N, dXh, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> Y = host(dY, static_cast<size_t>(M) * N);
+        double num = 0, den = 0;
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                double r = 0;
+                for (int k = 0; k < K; ++k) r += static_cast<double>(wf[static_cast<size_t>(n) * K + k]) * X[static_cast<size_t>(m) * K + k];
+                const double d = Y[static_cast<size_t>(m) * N + n] - r;
+                num += d * d;
+                den += r * r;
+            }
+        ASSERT_LT(std::sqrt(num / den), 5e-3) << "hgemm type " << qt;
+        cudaFree(dW); cudaFree(dWh); cudaFree(dX); cudaFree(dY); cudaFree(dXh);
+    }
+    EXPECT_FALSE(at::cuda::launch_dequant_rows_to_fp16(3, nullptr, 0, nullptr, 256, 4, nullptr));
+}
+
 TEST(BatchDecodeCuda, FlashDecodePerSlot) {
     if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
-    for (int hd : {64, 128, 256}) {
-        const int S = 3, ctx = 600, nh = 4, nkv = 2, kv_dim = nkv * hd, B = 2;
-        std::mt19937 rng(hd);
+    // ctx 3000: 16 кусков длиннее 64 позиций; 600 — куски по <= 64
+    for (auto hc : {std::pair<int, int>{64, 600}, {128, 600}, {256, 600}, {128, 3000}}) {
+        const int hd = hc.first, ctx = hc.second;
+        const int S = 3, nh = 4, nkv = 2, kv_dim = nkv * hd, B = 2;
+        std::mt19937 rng(hd + ctx);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         std::vector<std::vector<float>> Kc(S, std::vector<float>(static_cast<size_t>(ctx) * kv_dim)),
             Vc(S, std::vector<float>(static_cast<size_t>(ctx) * kv_dim));
@@ -167,7 +384,7 @@ TEST(BatchDecodeCuda, FlashDecodePerSlot) {
             kp[s] = dev(Kc[s]);
             vp[s] = dev(Vc[s]);
         }
-        std::vector<int> slots = {2, 0}, pos = {599, 17};
+        std::vector<int> slots = {2, 0}, pos = {ctx - 1, 17};
         std::vector<float> Q(static_cast<size_t>(B) * nh * hd);
         for (auto& v : Q) v = nd(rng);
         float** dkt = dev(kp);
@@ -182,7 +399,7 @@ TEST(BatchDecodeCuda, FlashDecodePerSlot) {
         cudaMalloc(&pL, static_cast<size_t>(B) * sp * nh * 4);
         cudaMalloc(&pM, static_cast<size_t>(B) * sp * nh * 4);
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        at::cuda::launch_batch_flash_decode(dQ, dkt, dvt, ds, dp, dO, pO, pL, pM, B, nh, nkv, hd, ctx, scale, nullptr);
+        ASSERT_TRUE(at::cuda::launch_batch_flash_decode(dQ, dkt, dvt, ds, dp, dO, pO, pL, pM, B, nh, nkv, hd, ctx, scale, nullptr));
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         std::vector<float> O = host(dO, Q.size());
         for (int b = 0; b < B; ++b)
@@ -209,6 +426,21 @@ TEST(BatchDecodeCuda, FlashDecodePerSlot) {
                         << "hd " << hd << " row " << b << " head " << h << " dim " << i;
                 }
             }
+        // каждая строка, посчитанная одна (B = 1), побитово равна строке батча
+        for (int b = 0; b < B; ++b) {
+            float* dO1 = nullptr;
+            cudaMalloc(&dO1, static_cast<size_t>(nh) * hd * 4);
+            ASSERT_TRUE(at::cuda::launch_batch_flash_decode(dQ + static_cast<size_t>(b) * nh * hd, dkt, dvt, ds + b,
+                                                            dp + b, dO1, pO, pL, pM, 1, nh, nkv, hd, ctx, scale,
+                                                            nullptr));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            std::vector<float> O1 = host(dO1, static_cast<size_t>(nh) * hd);
+            ASSERT_EQ(std::memcmp(O1.data(), O.data() + static_cast<size_t>(b) * nh * hd, O1.size() * 4), 0)
+                << "hd " << hd << " ctx " << ctx << " row " << b << ": B = 1 differs from B = 2";
+            cudaFree(dO1);
+        }
+        EXPECT_FALSE(at::cuda::launch_batch_flash_decode(dQ, dkt, dvt, ds, dp, dO, pO, pL, pM, B, nh, nkv, 288, ctx,
+                                                         scale, nullptr));
         for (int s = 0; s < S; ++s) { cudaFree(kp[s]); cudaFree(vp[s]); }
         cudaFree(dkt); cudaFree(dvt); cudaFree(ds); cudaFree(dp); cudaFree(dQ);
         cudaFree(dO); cudaFree(pO); cudaFree(pL); cudaFree(pM);
@@ -293,12 +525,61 @@ TEST(BatchDecodeCuda, PenaltyArgmaxMatchesCpu) {
     cudaFree(dL); cudaFree(dpt); cudaFree(dpc); cudaFree(dpen); cudaFree(dout);
 }
 
+// Скользящее окно (swa): запрос на позиции p видит ключи [p - swa + 1, p] — против double.
+TEST(BatchDecodeCuda, PrefillAttentionSlidingWindow) {
+    if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
+    for (int hd : {64, 128}) {
+        const int S = 80, past = 20, nh = 4, nkv = 2, swa = 33, T = S + past;
+        const int q_dim = nh * hd, kv_dim = nkv * hd;
+        std::mt19937 rng(77 + hd);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> Q(static_cast<size_t>(S) * q_dim), K(static_cast<size_t>(T) * kv_dim),
+            V(static_cast<size_t>(T) * kv_dim);
+        for (auto* v : {&Q, &K, &V}) for (auto& x : *v) x = nd(rng);
+        float *dQ = dev(Q), *dK = dev(K), *dV = dev(V), *dO;
+        cudaMalloc(&dO, Q.size() * 4);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        void* ws = nullptr;
+        size_t cap = 0;
+        ASSERT_TRUE(at::cuda::launch_prefill_attention(dQ, dK, dV, dO, S, T, nh, nkv, hd, past, scale, swa, &ws, &cap,
+                                                       nullptr));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> Og = host(dO, Q.size());
+        double num = 0, den = 0;
+        for (int i = 0; i < S; ++i)
+            for (int h = 0; h < nh; ++h) {
+                const int p = past + i, lo = std::max(0, p - swa + 1), g = h / (nh / nkv);
+                std::vector<double> w(p - lo + 1);
+                double mx = -1e300, sum = 0;
+                for (int t = lo; t <= p; ++t) {
+                    double d = 0;
+                    for (int k = 0; k < hd; ++k)
+                        d += static_cast<double>(Q[static_cast<size_t>(i) * q_dim + h * hd + k]) * K[static_cast<size_t>(t) * kv_dim + g * hd + k];
+                    w[t - lo] = d * scale;
+                    mx = std::max(mx, w[t - lo]);
+                }
+                for (auto& x : w) { x = std::exp(x - mx); sum += x; }
+                for (int k = 0; k < hd; ++k) {
+                    double o = 0;
+                    for (int t = lo; t <= p; ++t) o += w[t - lo] * V[static_cast<size_t>(t) * kv_dim + g * hd + k];
+                    o /= sum;
+                    const double d = Og[static_cast<size_t>(i) * q_dim + h * hd + k] - o;
+                    num += d * d;
+                    den += o * o;
+                }
+            }
+        EXPECT_LT(std::sqrt(num / den), 5e-3) << "hd " << hd;
+        cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO);
+        if (ws) cudaFree(ws);
+    }
+}
+
 TEST(BatchDecodeCuda, PrefillAttentionMatchesOldKernel) {
     if (!have_gpu()) GTEST_SKIP() << "no CUDA device";
     struct Case { int S, past, nh, nkv, hd; };
     // последний случай делится на куски запросов (оценки > 256 МБ)
     for (Case c : {Case{37, 0, 8, 2, 128}, Case{100, 50, 4, 4, 64}, Case{64, 10, 8, 4, 256},
-                   Case{1, 200, 32, 8, 128}, Case{1000, 3096, 32, 8, 128}}) {
+                   Case{1, 200, 32, 8, 128}, Case{1000, 3096, 32, 8, 128}, Case{70, 30, 4, 2, 96}}) {
         const int T = c.S + c.past, q_dim = c.nh * c.hd, kv_dim = c.nkv * c.hd;
         std::mt19937 rng(c.S * 7 + c.hd);
         std::normal_distribution<float> nd(0.0f, 1.0f);
