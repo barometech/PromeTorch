@@ -977,7 +977,9 @@ int main(int argc, char** argv) {
            (double)accum * world * B * T / 1e3);
   std::mt19937_64 rng(seed * 1000 + rank);
   const int64_t ng = (int64_t)accum * world * B * T;
-  double tok_done = 0, tok_mark = 0;
+  double tok_done = 0, tok_mark = 0, t_host = 0, t_comp = 0, t_comm = 0, t_opt = 0;
+  cudaEvent_t e0, e1, e2, e3;
+  cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventCreate(&e3);
   auto tstart = std::chrono::steady_clock::now(), tmark = tstart;
   int adam_t0 = start_step;
   if (!init_opt.empty()) {
@@ -1000,7 +1002,9 @@ int main(int argc, char** argv) {
     if (rewarm > 0 && s - start_step < rewarm) lrs *= (float)(s - start_step + 1) / rewarm;
     CU(cudaMemset(md.Gw, 0, NP * 4));
     CU(cudaMemset(md.scal, 0, 64));
+    cudaEventRecord(e0);
     for (int a = 0; a < accum; ++a) {
+      auto th0 = std::chrono::steady_clock::now();
       float gs = 1.f / (float)(M * accum);
       if (is_sft) {
         std::uniform_int_distribution<size_t> U(0, sft.starts.size() - 1);
@@ -1013,15 +1017,18 @@ int main(int argc, char** argv) {
       }
       CU(cudaMemcpy(md.idx, hi.data(), M * 4, cudaMemcpyHostToDevice));
       CU(cudaMemcpy(md.tgt, ht.data(), M * 4, cudaMemcpyHostToDevice));
+      t_host += std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
       forward(md, gs);
       backward(md);
     }
+    cudaEventRecord(e1);
 #ifdef PT_NCCL
     if (world > 1) {
       ncclAllReduce(md.Gw, md.Gw, NP, ncclFloat, ncclSum, comm, 0);
       ncclAllReduce(md.scal, md.scal, 2, ncclFloat, ncclSum, comm, 0);
     }
 #endif
+    cudaEventRecord(e2);
     // норма градиента и AdamW
     k_sumsq<<<1024, 256>>>(md.Gw, NP, md.scal + 2);
     const float b1 = 0.9f, b2 = 0.95f;
@@ -1045,6 +1052,17 @@ int main(int argc, char** argv) {
       k_adamw<<<(nn + 255) / 256, 256>>>(md.Wm + o1, md.Wb + o1, md.Gw + o1, md.Am + o1, md.Av + o1, nn, lrs, 0.f, b1,
                                          b2, 1e-8f, bc1, bc2, md.scal + 2, 1.f, gsc);
     }
+    cudaEventRecord(e3);
+    cudaEventSynchronize(e3);
+    {
+      float a1, a2, a3;
+      cudaEventElapsedTime(&a1, e0, e1);
+      cudaEventElapsedTime(&a2, e1, e2);
+      cudaEventElapsedTime(&a3, e2, e3);
+      t_comp += a1 / 1e3;
+      t_comm += a2 / 1e3;
+      t_opt += a3 / 1e3;
+    }
     tok_done += ng;
     if (rank == 0 && (s % log_every == 0 || s == steps - 1)) {
       float sc[3];
@@ -1056,6 +1074,9 @@ int main(int argc, char** argv) {
              sqrtf(sc[2]) / world, (tok_done - tok_mark) / sec, tok_done / 1e9, tot / 60);
       tmark = now;
       tok_mark = tok_done;
+      printf("   за интервал, с: вычисления %.1f, обмен %.1f, оптимизатор %.1f, подготовка пакетов %.1f\n", t_comp, t_comm,
+             t_opt, t_host);
+      t_comp = t_comm = t_opt = t_host = 0;
       fflush(stdout);
     }
     if (rank == 0 && val_every > 0 && (s + 1) % val_every == 0) {
