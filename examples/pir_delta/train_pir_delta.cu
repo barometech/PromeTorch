@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -341,50 +342,54 @@ __global__ void k_mix_bwdA(Cfg c, int T, const bf16* P, const float* conv, const
     atomicAdd(ddtb + threadIdx.x, acc[2][threadIdx.x]);
   }
 }
-// проход B: dP (q,k,v-столбцы) = Σ_j w_j·dz[t+3−j];  d conv_w[c][j] += Σ_t dz[t]·P[t−3+j].  RB токенов (одна посл-ть)
+// проход B: dP (q,k,v-столбцы) = Σ_j w_j·dz[t+3−j];  d conv_w[c][j] += Σ_t dz[t]·P[t−3+j].
+// Сетка (каналы/256, токены/RB): блок — 256 каналов × RB токенов одной последовательности.
 __global__ void k_mix_bwdB(Cfg c, int T, const bf16* P, const float* conv, const float* dz, bf16* dP, float* dconv,
                            int RB) {
   const int D3 = 3 * c.D, ld = c.NIN();
-  int64_t m0 = (int64_t)blockIdx.x * RB;
+  const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t m0 = (int64_t)blockIdx.y * RB;
   int tt0 = m0 % T;
-  for (int ch = threadIdx.x; ch < D3; ch += blockDim.x) {
-    float4 w4 = ((const float4*)conv)[ch];
-    const float wv[4] = {bfr(w4.x), bfr(w4.y), bfr(w4.z), bfr(w4.w)};
-    float aw[4] = {0, 0, 0, 0};
-    for (int rr = 0; rr < RB; ++rr) {
-      int64_t m = m0 + rr;
-      int tt = tt0 + rr;
-      float s = 0.f;
-      for (int j = 0; j < 4; ++j) {
-        int t2 = tt + 3 - j;
-        if (t2 < T) s += wv[j] * dz[(m + 3 - j) * D3 + ch];
-      }
-      dP[m * ld + ch] = __float2bfloat16(s);
-      float d = dz[m * D3 + ch];
-      for (int j = 0; j < 4; ++j) {
-        int t1 = tt - 3 + j;
-        if (t1 >= 0) aw[j] += d * __bfloat162float(P[(m - 3 + j) * ld + ch]);
-      }
+  float4 w4 = ((const float4*)conv)[ch];
+  const float wv[4] = {bfr(w4.x), bfr(w4.y), bfr(w4.z), bfr(w4.w)};
+  float aw[4] = {0, 0, 0, 0};
+  for (int rr = 0; rr < RB; ++rr) {
+    int64_t m = m0 + rr;
+    int tt = tt0 + rr;
+    float s = 0.f;
+    for (int j = 0; j < 4; ++j) {
+      int t2 = tt + 3 - j;
+      if (t2 < T) s += wv[j] * dz[(m + 3 - j) * D3 + ch];
     }
-    for (int j = 0; j < 4; ++j) atomicAdd(dconv + ch * 4 + j, aw[j]);
+    dP[m * ld + ch] = __float2bfloat16(s);
+    float d = dz[m * D3 + ch];
+    for (int j = 0; j < 4; ++j) {
+      int t1 = tt - 3 + j;
+      if (t1 >= 0) aw[j] += d * __bfloat162float(P[(m - 3 + j) * ld + ch]);
+    }
   }
+  for (int j = 0; j < 4; ++j) atomicAdd(dconv + ch * 4 + j, aw[j]);
 }
-// SwiGLU: act = bf16(SiLU(a)·b), a = U[:, :F], b = U[:, F:]
+// SwiGLU: act = bf16(SiLU(a)·b), a = U[:, :F], b = U[:, F:]; сетка (F/256, M), по 2 элемента на поток
 __global__ void k_swiglu(const bf16* U, bf16* act, int64_t M, int F) {
-  int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
-  if (i >= M * F) return;
-  int64_t m = i / F, f = i % F;
-  float a = __bfloat162float(U[m * 2 * F + f]), b = __bfloat162float(U[m * 2 * F + F + f]);
-  act[i] = __float2bfloat16(silu_b(a) * b);
+  int f = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+  if (f >= F) return;
+  int64_t m = blockIdx.y;
+  float2 a = __bfloat1622float2(*(const __nv_bfloat162*)(U + m * 2 * F + f));
+  float2 b = __bfloat1622float2(*(const __nv_bfloat162*)(U + m * 2 * F + F + f));
+  *(__nv_bfloat162*)(act + m * F + f) = __floats2bfloat162_rn(silu_b(a.x) * b.x, silu_b(a.y) * b.y);
 }
-__global__ void k_swiglu_bwd(const bf16* U, const bf16* dact, bf16* dU, int64_t M, int F) {
-  int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
-  if (i >= M * F) return;
-  int64_t m = i / F, f = i % F;
-  float a = __bfloat162float(U[m * 2 * F + f]), b = __bfloat162float(U[m * 2 * F + F + f]);
-  float g = __bfloat162float(dact[i]), s = sigm(a);
-  dU[m * 2 * F + f] = __float2bfloat16(g * b * s * (1.f + a * (1.f - s)));
-  dU[m * 2 * F + F + f] = __float2bfloat16(g * silu_b(a));
+__global__ void k_swiglu_bwd(const bf16* U, const bf16* dact, bf16* dU, bf16* act, int64_t M, int F) {
+  int f = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+  if (f >= F) return;
+  int64_t m = blockIdx.y;
+  float2 a = __bfloat1622float2(*(const __nv_bfloat162*)(U + m * 2 * F + f));
+  float2 b = __bfloat1622float2(*(const __nv_bfloat162*)(U + m * 2 * F + F + f));
+  float2 g = __bfloat1622float2(*(const __nv_bfloat162*)(dact + m * F + f));
+  float s0 = sigm(a.x), s1 = sigm(a.y);
+  *(__nv_bfloat162*)(dU + m * 2 * F + f) =
+      __floats2bfloat162_rn(g.x * b.x * s0 * (1.f + a.x * (1.f - s0)), g.y * b.y * s1 * (1.f + a.y * (1.f - s1)));
+  *(__nv_bfloat162*)(dU + m * 2 * F + F + f) = __floats2bfloat162_rn(g.x * silu_b(a.x), g.y * silu_b(a.y));
 }
 // кросс-энтропия + градиент на месте: dlogits = (softmax − onehot)·gs; loss += Σ (lse − z_t)
 __global__ void k_ce(bf16* logits, const int* tgt, int V, float gs, float* loss, float* cnt) {
@@ -454,6 +459,41 @@ __global__ void k_adamw(float* p, bf16* pb, const float* g, float* m1, float* m2
   p[i] = w;
   pb[i] = __float2bfloat16(w);
 }
+
+// ---------------------------------------------------------------- хронометраж стадий (режим сверки)
+struct Prof {
+  bool on = false;
+  std::vector<std::pair<std::string, cudaEvent_t>> ev;
+  void mark(const char* nm) {
+    if (!on) return;
+    cudaEvent_t e;
+    cudaEventCreate(&e);
+    cudaEventRecord(e);
+    ev.push_back({nm, e});
+  }
+  void report() {
+    if (!on || ev.size() < 2) return;
+    cudaDeviceSynchronize();
+    std::vector<std::pair<std::string, float>> acc;
+    float tot = 0;
+    for (size_t i = 0; i + 1 < ev.size(); ++i) {
+      float ms;
+      cudaEventElapsedTime(&ms, ev[i].second, ev[i + 1].second);
+      tot += ms;
+      bool f = false;
+      for (auto& a : acc)
+        if (a.first == ev[i].first) {
+          a.second += ms;
+          f = true;
+        }
+      if (!f) acc.push_back({ev[i].first, ms});
+    }
+    std::sort(acc.begin(), acc.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    for (auto& a : acc) printf("  %-28s %7.2f мс  %4.1f%%\n", a.first.c_str(), a.second, 100 * a.second / tot);
+    ev.clear();
+  }
+} g_prof;
+#define MK(n) g_prof.mark(n)
 
 // ---------------------------------------------------------------- модель
 struct Layer {  // сохранённое для обратного прохода
@@ -553,31 +593,45 @@ static void forward(Model& md, float gs) {
   const int64_t M = md.M, D = c.D;
   const int NIN = c.NIN(), F = c.F;
   const float scale = 1.f / sqrtf((float)c.HK);
+  MK("вперёд: эмбеддинг");
   k_embed<<<M, 256>>>(md.idx, md.W(c.oEmb()), md.Ls[0].x, D);
   for (int l = 0; l < c.L; ++l) {
     Layer& L = md.Ls[l];
     int64_t o = c.layer() * l;
+    MK("вперёд: RMSNorm");
     k_rms_fwd<<<M, 256>>>(L.x, md.W(o + c.oN1()), L.h1, L.r1, D);
+    MK("вперёд: GEMM");
     gemm(false, true, M, NIN, D, L.h1, D, md.WB(o + c.oWin()), D, L.P, NIN, false, 1.f, 0.f);
+    MK("вперёд: свёртки/β/g");
     k_mix_fwd<<<M, 256>>>(c, md.T, L.P, md.W(o + c.oConv()), md.W(o + c.oBb()), md.W(o + c.oAlog()),
                           md.W(o + c.oDt()), L.qn, L.kn, L.vc, L.qinv, L.kinv, L.g, L.beta);
+    MK("вперёд: delta rule");
     int rc = drb_forward(L.qn, L.kn, L.vc, L.g, L.beta, L.o, L.ks, nullptr, md.B, md.T, c.H, c.HK, c.HK, scale, 0);
     if (rc) {
       fprintf(stderr, "drb_forward: %d\n", rc);
       exit(1);
     }
+    MK("вперёд: норма головы+гейт");
     k_onorm_fwd<<<M, 256>>>(c, L.o, L.P, md.W(o + c.oOnw()), L.y, L.orst);
+    MK("вперёд: GEMM");
     CU(cudaMemcpyAsync(L.xm, L.x, M * D * 4, cudaMemcpyDeviceToDevice));
     gemm(false, true, M, D, D, L.y, D, md.WB(o + c.oWo()), D, L.xm, D, true, 1.f, 1.f);
+    MK("вперёд: RMSNorm");
     k_rms_fwd<<<M, 256>>>(L.xm, md.W(o + c.oN2()), L.h2, L.r2, D);
+    MK("вперёд: GEMM");
     gemm(false, true, M, 2 * F, D, L.h2, D, md.WB(o + c.oWi()), D, L.U, 2 * F, false, 1.f, 0.f);
-    k_swiglu<<<(M * F + 255) / 256, 256>>>(L.U, md.act, M, F);
+    MK("вперёд: SwiGLU");
+    k_swiglu<<<dim3((F / 2 + 255) / 256, M), 256>>>(L.U, md.act, M, F);
+    MK("вперёд: GEMM");
     float* xn = l + 1 < c.L ? md.Ls[l + 1].x : md.xL;
     CU(cudaMemcpyAsync(xn, L.xm, M * D * 4, cudaMemcpyDeviceToDevice));
     gemm(false, true, M, D, F, md.act, F, md.WB(o + c.oWo2()), F, xn, D, true, 1.f, 1.f);
   }
+  MK("вперёд: RMSNorm");
   k_rms_fwd<<<M, 256>>>(md.xL, md.W(c.oNf()), md.hf, md.rf, D);
+  MK("вперёд: логиты GEMM");
   gemm(false, true, M, c.V, D, md.hf, D, md.WB(c.oEmb()), D, md.logits, c.V, false, 1.f, 0.f);
+  MK("вперёд: кросс-энтропия");
   k_ce<<<M, 256>>>(md.logits, md.tgt, c.V, gs, md.scal, md.scal + 1);
 }
 
@@ -588,43 +642,61 @@ static void backward(Model& md) {
   const float scale = 1.f / sqrtf((float)c.HK);
   const int RB = 16;
   // логиты: dh = dlogits·E, dE += dlogitsᵀ·hf
+  MK("логиты: GEMM");
   gemm(false, false, M, D, c.V, md.logits, c.V, md.WB(c.oEmb()), D, md.dh, D, true, 1.f, 0.f);
   gemm(true, false, c.V, D, M, md.logits, c.V, md.hf, D, md.G(c.oEmb()), D, true, 1.f, 1.f);
+  MK("RMSNorm назад");
   CU(cudaMemsetAsync(md.dx, 0, M * D * 4));
   k_rms_bwd<<<M / RB, 256>>>(md.dh, md.xL, md.rf, md.W(c.oNf()), md.dx, md.G(c.oNf()), D, RB);
   for (int l = c.L - 1; l >= 0; --l) {
     Layer& L = md.Ls[l];
     int64_t o = c.layer() * l;
     // MLP
+    MK("приведение dx к bf16");
     k_tobf<<<(M * D / 4 + 255) / 256, 256>>>(md.dx, md.dxb, M * D);
-    k_swiglu<<<(M * F + 255) / 256, 256>>>(L.U, md.act, M, F);
+    MK("SwiGLU (пересчёт, назад)");
+    k_swiglu<<<dim3((F / 2 + 255) / 256, M), 256>>>(L.U, md.act, M, F);
+    MK("MLP: GEMM");
     gemm(true, false, D, F, M, md.dxb, D, md.act, F, md.G(o + c.oWo2()), F, true, 1.f, 1.f);
     gemm(false, false, M, F, D, md.dxb, D, md.WB(o + c.oWo2()), F, md.dact, F, false, 1.f, 0.f);
-    k_swiglu_bwd<<<(M * F + 255) / 256, 256>>>(L.U, md.dact, md.dU, M, F);
+    MK("SwiGLU (пересчёт, назад)");
+    k_swiglu_bwd<<<dim3((F / 2 + 255) / 256, M), 256>>>(L.U, md.dact, md.dU, md.act, M, F);
+    MK("MLP: GEMM");
     gemm(true, false, 2 * F, D, M, md.dU, 2 * F, L.h2, D, md.G(o + c.oWi()), D, true, 1.f, 1.f);
     gemm(false, false, M, D, 2 * F, md.dU, 2 * F, md.WB(o + c.oWi()), D, md.dh, D, true, 1.f, 0.f);
+    MK("RMSNorm назад");
     k_rms_bwd<<<M / RB, 256>>>(md.dh, L.xm, L.r2, md.W(o + c.oN2()), md.dx, md.G(o + c.oN2()), D, RB);
     // смеситель
+    MK("приведение dx к bf16");
     k_tobf<<<(M * D / 4 + 255) / 256, 256>>>(md.dx, md.dxb, M * D);
+    MK("смеситель: GEMM");
     gemm(true, false, D, D, M, md.dxb, D, L.y, D, md.G(o + c.oWo()), D, true, 1.f, 1.f);
     gemm(false, false, M, D, D, md.dxb, D, md.WB(o + c.oWo()), D, md.dyb, D, false, 1.f, 0.f);
+    MK("норма головы+гейт назад");
     k_onorm_bwd<<<M / RB, 256>>>(c, md.dyb, L.o, L.P, md.W(o + c.oOnw()), L.orst, md.dO, md.dP, md.G(o + c.oOnw()),
                                  RB);
+    MK("delta rule назад");
     int rc = drb_backward(L.qn, L.kn, L.vc, L.g, L.beta, md.dO, L.ks, md.kscr, md.dq, md.dk, md.dv, md.dg,
                           md.dbeta, md.B, md.T, c.H, c.HK, c.HK, scale, 0);
     if (rc) {
       fprintf(stderr, "drb_backward: %d\n", rc);
       exit(1);
     }
+    MK("свёртки/β/g назад A");
     k_mix_bwdA<<<M / RB, 256>>>(c, md.T, L.P, md.W(o + c.oConv()), md.W(o + c.oBb()), md.W(o + c.oAlog()),
                                 md.W(o + c.oDt()), L.qinv, L.kinv, L.beta, md.dq, md.dk, md.dv, md.dg, md.dbeta,
                                 md.dz, md.dP, md.G(o + c.oBb()), md.G(o + c.oAlog()), md.G(o + c.oDt()), RB);
-    k_mix_bwdB<<<M / 128, 256>>>(c, md.T, L.P, md.W(o + c.oConv()), md.dz, md.dP, md.G(o + c.oConv()), 128);
+    MK("свёртки назад B");
+    k_mix_bwdB<<<dim3(3 * D / 256, M / 64), 256>>>(c, md.T, L.P, md.W(o + c.oConv()), md.dz, md.dP, md.G(o + c.oConv()), 64);
+    MK("смеситель: GEMM");
     gemm(true, false, NIN, D, M, md.dP, NIN, L.h1, D, md.G(o + c.oWin()), D, true, 1.f, 1.f);
     gemm(false, false, M, D, NIN, md.dP, NIN, md.WB(o + c.oWin()), D, md.dh, D, true, 1.f, 0.f);
+    MK("RMSNorm назад");
     k_rms_bwd<<<M / RB, 256>>>(md.dh, L.x, L.r1, md.W(o + c.oN1()), md.dx, md.G(o + c.oN1()), D, RB);
   }
+  MK("эмбеддинг назад");
   k_embed_bwd<<<M, 256>>>(md.idx, md.dx, md.G(c.oEmb()), D);
+  MK("конец");
 }
 
 // ---------------------------------------------------------------- данные
@@ -796,6 +868,14 @@ int main(int argc, char** argv) {
       printf("сверка: loss %.6f (токенов %d), вперёд %.1f мс, назад %.1f мс\n", sc[0] / sc[1], cnt,
              std::chrono::duration<double, std::milli>(t1 - t0).count(),
              std::chrono::duration<double, std::milli>(t2 - t1).count());
+      if (rep == 1 && getenv("PT_PROF")) {
+        g_prof.on = true;
+        CU(cudaMemset(md.Gw, 0, NP * 4));
+        forward(md, 1.f / cnt);
+        backward(md);
+        g_prof.report();
+        g_prof.on = false;
+      }
     }
     if (!grad_dump.empty()) {
       CU(cudaMemcpy(h.data(), md.Gw, NP * 4, cudaMemcpyDeviceToHost));
