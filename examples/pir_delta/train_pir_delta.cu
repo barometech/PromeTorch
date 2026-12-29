@@ -588,7 +588,7 @@ static void sync_bf16(Model& md) {
 }
 
 // прямой проход; возвращает (через scal[0], scal[1]) сумму потерь и число токенов, и пишет dlogits
-static void forward(Model& md, float gs) {
+static void forward(Model& md, float gs, bool ce = true) {
   Cfg& c = md.c;
   const int64_t M = md.M, D = c.D;
   const int NIN = c.NIN(), F = c.F;
@@ -632,7 +632,7 @@ static void forward(Model& md, float gs) {
   MK("вперёд: логиты GEMM");
   gemm(false, true, M, c.V, D, md.hf, D, md.WB(c.oEmb()), D, md.logits, c.V, false, 1.f, 0.f);
   MK("вперёд: кросс-энтропия");
-  k_ce<<<M, 256>>>(md.logits, md.tgt, c.V, gs, md.scal, md.scal + 1);
+  if (ce) k_ce<<<M, 256>>>(md.logits, md.tgt, c.V, gs, md.scal, md.scal + 1);
 }
 
 static void backward(Model& md) {
@@ -725,6 +725,40 @@ static void make_batch(const Data& dt, int64_t lo, int64_t hi, std::mt19937_64& 
   }
 }
 
+// SFT (как SftLoader лаборатории): окно с начала диалога, цель = следующий токен, потеря только там,
+// где бит маски цели = 1 (ответ ассистента и EOS); биты упакованы старшим вперёд (np.packbits)
+struct Sft {
+  Data t;
+  const uint8_t* mb = nullptr;
+  std::vector<int64_t> starts;
+  bool open(const std::string& dir, const char* split, int T) {
+    if (!t.open((dir + "/" + split + ".u16").c_str())) return false;
+    Data m;
+    if (!m.open((dir + "/" + split + ".maskbits").c_str())) return false;
+    mb = (const uint8_t*)m.tok;
+    FILE* f = fopen((dir + "/" + split + ".docidx").c_str(), "rb");
+    if (!f) return false;
+    int64_t v;
+    while (fread(&v, 8, 1, f) == 1)
+      if (v < t.n - T - 1) starts.push_back(v);
+    fclose(f);
+    return !starts.empty();
+  }
+  bool bit(int64_t i) const { return (mb[i >> 3] >> (7 - (i & 7))) & 1; }
+  int rows(const int64_t* st, int B, int T, std::vector<int>& idx, std::vector<int>& tgt) const {
+    int cnt = 0;
+    for (int b = 0; b < B; ++b)
+      for (int i = 0; i < T; ++i) {
+        int64_t s = st[b] + i;
+        idx[b * T + i] = t.tok[s];
+        bool on = bit(s + 1);
+        tgt[b * T + i] = on ? t.tok[s + 1] : -1;
+        cnt += on;
+      }
+    return cnt;
+  }
+};
+
 static bool rd_file(const char* p, void* dst, size_t n) {
   FILE* f = fopen(p, "rb");
   if (!f) return false;
@@ -740,7 +774,8 @@ static void wr_file(const char* p, const void* src, size_t n) {
 
 // ---------------------------------------------------------------- main
 int main(int argc, char** argv) {
-  std::string data, init, out = "ckpt", check_batch, grad_dump;
+  std::string data, init, out = "ckpt", check_batch, grad_dump, sft_dir;
+  bool serve = false;
   int B = 8, T = 2048, steps = 1000, warm = 300, log_every = 10, save_every = 500, accum = 1, val_every = 250;
   int64_t bs_tokens = 0;
   float lr = 3e-3f, wd = 0.1f;
@@ -764,6 +799,8 @@ int main(int argc, char** argv) {
     else if (a == "--seed") seed = std::stoull(nx());
     else if (a == "--check") check_batch = nx();  // файл: int32 idx[M], int32 tgt[M]
     else if (a == "--grads") grad_dump = nx();
+    else if (a == "--sft") sft_dir = nx();
+    else if (a == "--serve") serve = true;  // логиты последней позиции по запросу (для генерации)
     else {
       fprintf(stderr, "неизвестный ключ %s\n", a.c_str());
       return 1;
@@ -798,10 +835,11 @@ int main(int argc, char** argv) {
   }
 #endif
   Model md;
+  if (serve) B = 1;
   build(md, B, T);
   Cfg& c = md.c;
   const int64_t NP = c.total(), M = md.M;
-  if (rank == 0) printf("PIR-Δ на PromeTorch: параметров %.1f млн, слоёв %d, d=%d, микро %d×%d, GPU %d\n", NP / 1e6, c.L, c.D, B, T, world);
+  if (rank == 0) fprintf(serve ? stderr : stdout, "PIR-Δ на PromeTorch: параметров %.1f млн, слоёв %d, d=%d, микро %d×%d, GPU %d\n", NP / 1e6, c.L, c.D, B, T, world);
   // инициализация
   std::vector<float> h(NP);
   if (!init.empty()) {
@@ -840,6 +878,32 @@ int main(int argc, char** argv) {
   CU(cudaMemcpy(md.Wm, h.data(), NP * 4, cudaMemcpyHostToDevice));
   sync_bf16(md);
   std::vector<int> hi(M), ht(M);
+
+  // ---- сервер логитов: stdin — строка «n id1 … idn», stdout — n_vocab float32 логитов позиции n
+  if (serve) {
+    std::vector<float> lg(c.V);
+    std::vector<bf16> lb(c.V);
+    int n;
+    fprintf(stderr, "готов\n");
+    while (scanf("%d", &n) == 1) {
+      if (n < 1 || n > T) return 1;
+      int Tp = (n + 63) / 64 * 64;
+      for (int i = 0; i < Tp; ++i) {
+        int v = 0;
+        if (i < n && scanf("%d", &v) != 1) return 1;
+        hi[i] = v;
+      }
+      md.T = Tp;
+      md.M = Tp;
+      CU(cudaMemcpy(md.idx, hi.data(), Tp * 4, cudaMemcpyHostToDevice));
+      forward(md, 0.f, false);
+      CU(cudaMemcpy(lb.data(), md.logits + (int64_t)(n - 1) * c.V, c.V * 2, cudaMemcpyDeviceToHost));
+      for (int i = 0; i < c.V; ++i) lg[i] = __bfloat162float(lb[i]);
+      fwrite(lg.data(), 4, c.V, stdout);
+      fflush(stdout);
+    }
+    return 0;
+  }
 
   // ---- режим сверки: один пакет, потеря и градиенты
   if (!check_batch.empty()) {
@@ -886,11 +950,20 @@ int main(int argc, char** argv) {
 
   // ---- обучение
   Data dt;
-  if (!dt.open(data.c_str())) {
+  Sft sft, sval;
+  const bool is_sft = !sft_dir.empty();
+  if (is_sft) {
+    if (!sft.open(sft_dir, "train", T) || !sval.open(sft_dir, "val", T)) {
+      fprintf(stderr, "нет SFT-данных в %s\n", sft_dir.c_str());
+      return 1;
+    }
+    dt = sft.t;
+  } else if (!dt.open(data.c_str())) {
     fprintf(stderr, "нет данных %s\n", data.c_str());
     return 1;
   }
   int64_t val_lo = dt.n - std::min<int64_t>(dt.n / 100, 20'000'000);
+  if (is_sft) val_lo = dt.n;
   if (bs_tokens > 0) accum = std::max<int64_t>(1, bs_tokens / ((int64_t)B * T * world));
   if (rank == 0)
     printf("данные %.2f млрд токенов, шаг = %d×%d×%d×%d = %.0f тыс. токенов\n", dt.n / 1e9, accum, world, B, T,
@@ -906,10 +979,19 @@ int main(int argc, char** argv) {
     CU(cudaMemset(md.Gw, 0, NP * 4));
     CU(cudaMemset(md.scal, 0, 64));
     for (int a = 0; a < accum; ++a) {
-      make_batch(dt, 0, val_lo, rng, B, T, hi, ht);
+      float gs = 1.f / (float)(M * accum);
+      if (is_sft) {
+        std::uniform_int_distribution<size_t> U(0, sft.starts.size() - 1);
+        std::vector<int64_t> st(B);
+        for (auto& x : st) x = sft.starts[U(rng)];
+        int cnt = sft.rows(st.data(), B, T, hi, ht);
+        gs = 1.f / (float)(std::max(cnt, 1) * accum);
+      } else {
+        make_batch(dt, 0, val_lo, rng, B, T, hi, ht);
+      }
       CU(cudaMemcpy(md.idx, hi.data(), M * 4, cudaMemcpyHostToDevice));
       CU(cudaMemcpy(md.tgt, ht.data(), M * 4, cudaMemcpyHostToDevice));
-      forward(md, 1.f / (float)(M * accum));
+      forward(md, gs);
       backward(md);
     }
 #ifdef PT_NCCL
@@ -954,7 +1036,13 @@ int main(int argc, char** argv) {
       std::mt19937_64 vr(12345);
       double ls = 0, cn = 0;
       for (int vb = 0; vb < 8; ++vb) {
-        make_batch(dt, val_lo, dt.n, vr, B, T, hi, ht);
+        if (is_sft) {
+          std::vector<int64_t> st(B);
+          for (int b = 0; b < B; ++b) st[b] = sval.starts[((int64_t)(vb * B + b) * (sval.starts.size() - 1)) / (8 * B - 1)];
+          sval.rows(st.data(), B, T, hi, ht);
+        } else {
+          make_batch(dt, val_lo, dt.n, vr, B, T, hi, ht);
+        }
         CU(cudaMemcpy(md.idx, hi.data(), M * 4, cudaMemcpyHostToDevice));
         CU(cudaMemcpy(md.tgt, ht.data(), M * 4, cudaMemcpyHostToDevice));
         CU(cudaMemset(md.scal, 0, 8));
