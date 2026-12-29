@@ -8586,8 +8586,20 @@ public:
                 }
             };
 
+#ifdef PT_BATCH_DECODE
+            static const bool no_bp = []{ const char* e=std::getenv("PT_NO_BATCH_PREFILL"); return e && e[0]=='1'; }();
+#endif
             if (M == 1) {
                 auto output = at::empty_cuda({1, N}, a.dtype(), a.device().index());
+#ifdef PT_BATCH_DECODE
+                // Одна строка — тем же батчевым ядром, что и 2–64 (строка его
+                // результата побитово не зависит от числа строк). Иначе префилл,
+                // которому кэш префиксов оставил один последний токен, считал бы
+                // его одиночным GEMV — другими числами, чем префилл целиком, и
+                // ответ зависел бы от того, что раньше лежало в ячейке.
+                if (!no_bp && prefill_batched_matmul_(qw, a.data_ptr<float>(), output.mutable_data_ptr<float>(), 1))
+                    return output;
+#endif
                 launch_gemv(a.data_ptr<float>(), output.mutable_data_ptr<float>());
                 return output;
             } else {
@@ -8596,7 +8608,6 @@ public:
                 // батчевое ядро (BatchDecode.cu), веса читаются раз на 64 строки,
                 // а не раз на строку. Ядро сверено с одиночным GEMV на этих весах
                 // (bq_type_ok_). PT_NO_BATCH_PREFILL=1 — прежний путь.
-                static const bool no_bp = []{ const char* e=std::getenv("PT_NO_BATCH_PREFILL"); return e && e[0]=='1'; }();
                 static const bool all_bp = []{ const char* e=std::getenv("PT_BATCH_PREFILL_ALL"); return e && e[0]=='1'; }();
                 // длинный промпт (M > 64) — HGEMM для всех типов, что умеет
                 // launch_dequant_rows_to_fp16 (раньше только Q4_K: Q6_K шёл кусками по

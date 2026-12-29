@@ -1365,3 +1365,99 @@ TEST(GgufInference, BatchPrefillInPartsMatchesWhole) {
     EXPECT_EQ(m.batch_prefill_part(0, P, 0, 3, &lg), 3);
     EXPECT_THROW(m.batch_prefill_part(0, P, 5, 3, &lg), std::runtime_error);   // в ячейке 3, не 5
 }
+
+#ifdef PT_GGUF_TESTS_ON_CUDA
+// ============================================================================
+// Те же сценарии кэша префиксов и префилла кусками — путями видеокарты (сборка
+// gguf_inference_cuda_tests). Там префилл считает куски матрично, и ответ не
+// должен зависеть от того, как промпт порезан: кэшем префиксов (остался один
+// последний токен или хвост), кусками при декоде соседей или целиком. Размеры
+// модели — кратные 256, чтобы шли батчевые ядра. Без видеокарты — пропуск.
+// ============================================================================
+namespace {
+bool have_cuda_device() {
+    int n = 0;
+    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
+}
+Spec cuda_spec() {
+    Spec s;
+    s.wtype = T_Q8_0;
+    s.H = 256; s.nh = 4; s.nkv = 2; s.hd = 64; s.inter = 512; s.V = 256;
+    return s;
+}
+std::vector<float> row_of(const at::Tensor& lg, int64_t V) {   // логиты префилла — на процессоре
+    return std::vector<float>(lg.data_ptr<float>(), lg.data_ptr<float>() + V);
+}
+}  // namespace
+
+// Тот же промпт ещё раз: кэш оставляет один последний токен — логиты побитово
+// как у префилла целиком; расходящийся промпт (общее начало 6 токенов) — тоже.
+TEST(GgufInferenceOnCuda, PrefixCacheMatchesFreshSlot) {
+    if (!have_cuda_device()) GTEST_SKIP() << "no CUDA device";
+    const Spec s = cuda_spec();
+    const std::string path = temp_path("cuda_prefix");
+    write_llama(s, path);
+    tio::GGUFModel m;
+    m.load(path);
+    m.to_cuda();
+    m.load_quantized_to_cuda();
+    ASSERT_TRUE(m.batch_decode_supported());
+    ASSERT_EQ(m.batch_init(2, 64), 2);
+    auto fresh = [&](const std::vector<int64_t>& p) {
+        m.batch_slot_reset(1);
+        at::Tensor lg = m.batch_prefill(1, p);
+        EXPECT_EQ(m.batch_last_prefill_reused(), 0);
+        return row_of(lg, s.V);
+    };
+    const std::vector<int64_t> P = {1, 5, 9, 13, 21, 34, 2, 7, 11, 40, 3, 17};
+    const std::vector<float> want = fresh(P);
+    m.batch_prefill(0, P);
+    EXPECT_EQ(m.batch_prefix_len(0, P), static_cast<int64_t>(P.size()) - 1);
+    at::Tensor lg = m.batch_prefill(0, P);
+    EXPECT_EQ(m.batch_last_prefill_reused(), static_cast<int64_t>(P.size()) - 1);
+    ASSERT_EQ(std::memcmp(row_of(lg, s.V).data(), want.data(), s.V * sizeof(float)), 0) << "same prompt";
+
+    const std::vector<int64_t> P2 = {1, 5, 9, 13, 21, 34, 50, 51, 52, 53, 54, 55, 56, 57};
+    EXPECT_EQ(m.batch_prefix_len(0, P2), 6);
+    lg = m.batch_prefill(0, P2);
+    EXPECT_EQ(m.batch_last_prefill_reused(), 6);
+    ASSERT_EQ(std::memcmp(row_of(lg, s.V).data(), fresh(P2).data(), s.V * sizeof(float)), 0) << "divergent";
+    std::remove(path.c_str());
+}
+
+// Префилл кусками по 1, 2, 3, 5 и 8 токенов — логиты побитово как у префилла целиком.
+TEST(GgufInferenceOnCuda, PrefillInPartsMatchesWhole) {
+    if (!have_cuda_device()) GTEST_SKIP() << "no CUDA device";
+    const Spec s = cuda_spec();
+    const std::string path = temp_path("cuda_parts");
+    write_llama(s, path);
+    tio::GGUFModel m;
+    m.load(path);
+    m.to_cuda();
+    m.load_quantized_to_cuda();
+    ASSERT_TRUE(m.batch_decode_supported());
+    ASSERT_EQ(m.batch_init(2, 64), 2);
+    std::vector<int64_t> P;
+    for (int i = 0; i < 40; ++i) P.push_back((i * 37 + 11) % s.V);
+    const std::vector<float> want = row_of(m.batch_prefill(1, P), s.V);
+    for (int64_t lim : {1, 2, 3, 5, 8}) {
+        m.batch_slot_reset(0);
+        at::Tensor lg;
+        int64_t pos = 0;
+        do pos = m.batch_prefill_part(0, P, pos, lim, &lg);
+        while (pos < static_cast<int64_t>(P.size()));
+        ASSERT_EQ(std::memcmp(row_of(lg, s.V).data(), want.data(), s.V * sizeof(float)), 0) << "limit " << lim;
+    }
+    std::remove(path.c_str());
+}
+
+// Только тесты на видеокарте (остальные идут в gguf_inference_tests); свой
+// --gtest_filter сильнее.
+int main(int argc, char** argv) {
+    ::testing::InitGoogleTest(&argc, argv);
+    bool has_filter = false;
+    for (int i = 1; i < argc; ++i) has_filter = has_filter || std::strncmp(argv[i], "--gtest_filter", 14) == 0;
+    if (!has_filter) ::testing::GTEST_FLAG(filter) = "GgufInferenceOnCuda.*";
+    return RUN_ALL_TESTS();
+}
+#endif  // PT_GGUF_TESTS_ON_CUDA

@@ -1877,6 +1877,21 @@ if(PT_BUILD_TESTS)
         target_include_directories(batch_decode_cuda_tests PRIVATE ${PROJECT_SOURCE_DIR})
         target_link_libraries(batch_decode_cuda_tests PRIVATE aten_cuda GTest::gtest GTest::gtest_main)
         gtest_discover_tests(batch_decode_cuda_tests)
+
+        # Кэш префиксов и префилл кусками путями видеокарты (синтетическая модель
+        # на карте): тот же файл, свой main оставляет только GgufInferenceOnCuda.*.
+        add_executable(gguf_inference_cuda_tests test/cpp/test_gguf_inference.cpp)
+        target_include_directories(gguf_inference_cuda_tests PRIVATE 
+                                   /aten/src)
+        target_compile_definitions(gguf_inference_cuda_tests PRIVATE PT_GGUF_TESTS_ON_CUDA)
+        target_link_libraries(gguf_inference_cuda_tests PRIVATE aten_cuda c10 aten torch_autograd GTest::gtest)
+        if(MSVC)
+            target_link_options(gguf_inference_cuda_tests PRIVATE /STACK:67108864)
+        endif()
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(gguf_inference_cuda_tests PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        gtest_discover_tests(gguf_inference_cuda_tests)
     endif()
 
     # DeepSpeed-style wrappers (CPU offload, 1F1B pipeline, ZeRO-3).
