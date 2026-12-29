@@ -777,7 +777,9 @@ int main(int argc, char** argv) {
   std::string data, init, out = "ckpt", check_batch, grad_dump, sft_dir;
   bool serve = false;
   int B = 8, T = 2048, steps = 1000, warm = 300, log_every = 10, save_every = 500, accum = 1, val_every = 250;
-  int64_t bs_tokens = 0;
+  int64_t bs_tokens = 0, val_tokens = 20000000;
+  int stop_at = -1, start_step = 0, rewarm = 0;
+  std::string init_opt;
   float lr = 3e-3f, wd = 0.1f;
   uint64_t seed = 1;
   for (int i = 1; i < argc; ++i) {
@@ -800,6 +802,11 @@ int main(int argc, char** argv) {
     else if (a == "--check") check_batch = nx();  // файл: int32 idx[M], int32 tgt[M]
     else if (a == "--grads") grad_dump = nx();
     else if (a == "--sft") sft_dir = nx();
+    else if (a == "--val_tokens") val_tokens = std::stoll(nx());  // хвост файла данных — валидация
+    else if (a == "--stop") stop_at = std::stoi(nx());
+    else if (a == "--start") start_step = std::stoi(nx());    // продолжение: расписание lr с этого шага
+    else if (a == "--rewarm") rewarm = std::stoi(nx());       // короткий повторный прогрев после продолжения
+    else if (a == "--init_opt") init_opt = nx();               // моменты Адама (файл .opt)           // остановка раньше, расписание lr — по --steps
     else if (a == "--serve") serve = true;  // логиты последней позиции по запросу (для генерации)
     else {
       fprintf(stderr, "неизвестный ключ %s\n", a.c_str());
@@ -962,7 +969,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "нет данных %s\n", data.c_str());
     return 1;
   }
-  int64_t val_lo = dt.n - std::min<int64_t>(dt.n / 100, 20'000'000);
+  int64_t val_lo = dt.n - std::min<int64_t>(dt.n / 10, val_tokens);
   if (is_sft) val_lo = dt.n;
   if (bs_tokens > 0) accum = std::max<int64_t>(1, bs_tokens / ((int64_t)B * T * world));
   if (rank == 0)
@@ -970,12 +977,27 @@ int main(int argc, char** argv) {
            (double)accum * world * B * T / 1e3);
   std::mt19937_64 rng(seed * 1000 + rank);
   const int64_t ng = (int64_t)accum * world * B * T;
-  double tok_done = 0;
-  auto tstart = std::chrono::steady_clock::now();
-  for (int s = 0; s < steps; ++s) {
+  double tok_done = 0, tok_mark = 0;
+  auto tstart = std::chrono::steady_clock::now(), tmark = tstart;
+  int adam_t0 = start_step;
+  if (!init_opt.empty()) {
+    std::vector<float> o2(2 * NP);
+    FILE* f = fopen(init_opt.c_str(), "rb");
+    if (!f || fread(o2.data(), 4, 2 * NP, f) != (size_t)(2 * NP)) {
+      fprintf(stderr, "не прочитал %s\n", init_opt.c_str());
+      return 1;
+    }
+    fclose(f);
+    CU(cudaMemcpy(md.Am, o2.data(), NP * 4, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(md.Av, o2.data() + NP, NP * 4, cudaMemcpyHostToDevice));
+    adam_t0 = 0;  // моменты продолжены — поправка смещения по полному счёту шагов
+  }
+  for (int s = start_step; s < steps; ++s) {
+    if (stop_at >= 0 && s >= stop_at) break;
     float lrs = s < warm ? lr * (s + 1) / warm
                          : lr * (0.1f + 0.9f * 0.5f * (1.f + cosf(3.14159265f * std::min(1.f, (float)(s - warm) /
                                                                                               std::max(1, steps - warm)))));
+    if (rewarm > 0 && s - start_step < rewarm) lrs *= (float)(s - start_step + 1) / rewarm;
     CU(cudaMemset(md.Gw, 0, NP * 4));
     CU(cudaMemset(md.scal, 0, 64));
     for (int a = 0; a < accum; ++a) {
@@ -1003,7 +1025,7 @@ int main(int argc, char** argv) {
     // норма градиента и AdamW
     k_sumsq<<<1024, 256>>>(md.Gw, NP, md.scal + 2);
     const float b1 = 0.9f, b2 = 0.95f;
-    float bc1 = 1.f - powf(b1, s + 1), bc2 = 1.f - powf(b2, s + 1), gsc = 1.f / world;
+    float bc1 = 1.f - powf(b1, s - adam_t0 + 1), bc2 = 1.f - powf(b2, s - adam_t0 + 1), gsc = 1.f / world;
     for (int l = 0; l <= c.L; ++l) {
       int64_t o0, nd, o1, nn;
       if (l < c.L) {
@@ -1027,9 +1049,13 @@ int main(int argc, char** argv) {
     if (rank == 0 && (s % log_every == 0 || s == steps - 1)) {
       float sc[3];
       CU(cudaMemcpy(sc, md.scal, 12, cudaMemcpyDeviceToHost));
-      double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tstart).count();
-      printf("шаг %d  loss %.4f  lr %.2e  |g| %.3f  ток/с %.0f  токенов %.3f млрд\n", s, sc[0] / sc[1], lrs,
-             sqrtf(sc[2]) / world, tok_done / sec, tok_done / 1e9);
+      auto now = std::chrono::steady_clock::now();
+      double sec = std::chrono::duration<double>(now - tmark).count();
+      double tot = std::chrono::duration<double>(now - tstart).count();
+      printf("шаг %d  loss %.4f  lr %.2e  |g| %.3f  ток/с %.0f  токенов %.3f млрд  %.1f мин\n", s, sc[0] / sc[1], lrs,
+             sqrtf(sc[2]) / world, (tok_done - tok_mark) / sec, tok_done / 1e9, tot / 60);
+      tmark = now;
+      tok_mark = tok_done;
       fflush(stdout);
     }
     if (rank == 0 && val_every > 0 && (s + 1) % val_every == 0) {
@@ -1055,12 +1081,23 @@ int main(int argc, char** argv) {
       printf("val шаг %d: %.4f\n", s + 1, ls / cn);
       fflush(stdout);
     }
-    if (rank == 0 && save_every > 0 && ((s + 1) % save_every == 0 || s == steps - 1)) {
+    if (rank == 0 && save_every > 0 && ((s + 1) % save_every == 0 || s == steps - 1 || s + 1 == stop_at)) {
       CU(cudaMemcpy(h.data(), md.Wm, NP * 4, cudaMemcpyDeviceToHost));
       std::string p = out + "_step" + std::to_string(s + 1) + ".bin";
       wr_file(p.c_str(), h.data(), NP * 4);
+      {  // моменты Адама — для продолжения без потерь
+        std::vector<float> o2(2 * NP);
+        CU(cudaMemcpy(o2.data(), md.Am, NP * 4, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(o2.data() + NP, md.Av, NP * 4, cudaMemcpyDeviceToHost));
+        std::string po = out + "_step" + std::to_string(s + 1) + ".opt";
+        wr_file(po.c_str(), o2.data(), 2 * NP * 4);
+      }
       printf("сохранено %s\n", p.c_str());
     }
   }
+  CU(cudaDeviceSynchronize());  // дождаться последних асинхронных обменов, иначе соседи ждут вечно
+#ifdef PT_NCCL
+  if (comm) ncclCommDestroy(comm);
+#endif
   return 0;
 }
