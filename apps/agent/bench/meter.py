@@ -19,7 +19,7 @@
                   "force_model": "deepseek/...",       # необязательно: подменить модель в запросе
                   "usage_include": true,               # просить у OpenRouter стоимость в ответе
                   "prices": {"*": {"in": 0.015, "out": 0.06, "cache_read": 0.0}},   # $ за миллион токенов
-                  "proxy": "http://user:pass@host:port"}}                           # необязательно
+                  "proxy": "http://user:pass@host:port"}}                           # необязательно   # privacy-check: allow
 
 --budget — предел расхода в долларах на весь журнал: после него счётчик отвечает 402 и в модель не ходит.
 Только стандартная библиотека.

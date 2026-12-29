@@ -917,9 +917,9 @@ static void test_dangerous_commands() {
         "rm -fr /home/u/proj/../x",
         "rm -rf /home/u",
         "cd build && rm -rf ../../other",
-        "rd /s /q C:\\Users\\u\\Documents",
+        "rd /s /q C:\\Users\\u\\Documents",  // privacy-check: allow
         "del /s /q C:\\data\\*",
-        "Remove-Item -Recurse -Force C:\\Users\\u\\AppData",
+        "Remove-Item -Recurse -Force C:\\Users\\u\\AppData",  // privacy-check: allow
         "Remove-Item -Recurse -Force $env:USERPROFILE\\Documents",
         "git push --force origin main",
         "git push -f",
