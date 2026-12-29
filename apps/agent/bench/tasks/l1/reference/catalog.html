@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Каталог — Глина</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html">Глина</a>
+  <nav>
+    <a data-testid="nav-home" href="index.html">Главная</a>
+    <a data-testid="nav-catalog" href="catalog.html">Каталог</a>
+    <a data-testid="nav-contacts" href="contacts.html">Контакты</a>
+  </nav>
+  <button type="button" data-testid="theme-toggle" id="theme-toggle">Тема</button>
+</header>
+<main>
+<h1>Каталог</h1>
+<div class="controls">
+  <label>Категория <select data-testid="filter-category" id="filter"><option value="all">Все</option></select></label>
+  <label>Поиск <input data-testid="search" id="search" type="search" placeholder="название"></label>
+  <label>Сортировка <select data-testid="sort" id="sort">
+    <option value="">как в файле</option>
+    <option value="price-asc">сначала дешёвые</option>
+    <option value="price-desc">сначала дорогие</option>
+  </select></label>
+</div>
+<p data-testid="catalog-empty" id="empty" hidden>Ничего не найдено</p>
+<ul class="cards" id="cards"></ul>
+<script src="catalog.js"></script>
+</main>
+<footer>Гончарная мастерская «Глина»</footer>
+</body>
+</html>

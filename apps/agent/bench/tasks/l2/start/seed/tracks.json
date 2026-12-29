@@ -1,0 +1,66 @@
+[
+ {
+  "id": 1,
+  "title": "Утренний прилив",
+  "artist": "Северный ветер",
+  "genre": "эмбиент",
+  "duration": 3,
+  "file": "t01.wav"
+ },
+ {
+  "id": 2,
+  "title": "Город засыпает",
+  "artist": "Северный ветер",
+  "genre": "эмбиент",
+  "duration": 4,
+  "file": "t02.wav"
+ },
+ {
+  "id": 3,
+  "title": "Бег по крышам",
+  "artist": "Ртуть",
+  "genre": "электроника",
+  "duration": 2,
+  "file": "t03.wav"
+ },
+ {
+  "id": 4,
+  "title": "Неон и дождь",
+  "artist": "Ртуть",
+  "genre": "электроника",
+  "duration": 3,
+  "file": "t04.wav"
+ },
+ {
+  "id": 5,
+  "title": "Старый трамвай",
+  "artist": "Анна Лебедева",
+  "genre": "джаз",
+  "duration": 4,
+  "file": "t05.wav"
+ },
+ {
+  "id": 6,
+  "title": "Чай в полночь",
+  "artist": "Анна Лебедева",
+  "genre": "джаз",
+  "duration": 2,
+  "file": "t06.wav"
+ },
+ {
+  "id": 7,
+  "title": "Ёлка у вокзала",
+  "artist": "Квартет «Перрон»",
+  "genre": "джаз",
+  "duration": 3,
+  "file": "t07.wav"
+ },
+ {
+  "id": 8,
+  "title": "ПРИЛИВ (ремикс)",
+  "artist": "DJ Маяк",
+  "genre": "электроника",
+  "duration": 4,
+  "file": "t08.wav"
+ }
+]
