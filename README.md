@@ -1,3 +1,8 @@
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="website/logo/svg/logo-wordmark-on-dark.svg">
+  <img src="website/logo/svg/logo-wordmark.svg" alt="PROMETORCH" width="594" height="60">
+</picture></p>
+
 # PromeTorch — Российский training framework
 
 🌐 **Languages:** **Русский (этот файл)** · [English](README.en.md)

@@ -18,6 +18,8 @@ site_dir: site
 
 theme:
   name: material
+  logo: assets/logo-symbol-on-dark.svg
+  favicon: assets/favicon.svg
   language: ru
   palette:
     - scheme: default

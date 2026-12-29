@@ -1,0 +1,53 @@
+/* Shared preview-card styles. Inlined where needed; this is the canonical copy. */
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Serif:wght@400;500;600&display=swap');
+
+:root {
+  --ember: #FF5B1F; --ember-hot: #E64810; --ember-soft: #FFE3D2; --ember-deep: #9A2A05;
+  --steam: #F5F0E8; --steam-2: #ECE5D9; --paper: #FFFEFC;
+  --iron: #6B6862; --iron-soft: #BAB4AA;
+  --forge: #1A1410; --coal: #0B0907; --soot: #2A211A;
+  --volt: #2A6FDB; --volt-soft: #E2ECFB;
+  --glow: #1F8A5B; --glow-soft: #DCEFE5;
+  --spark: #F2B233; --spark-soft: #FBEFD3;
+  --char: #B23A1F; --char-soft: #F5D9D0;
+  --border: rgba(26, 20, 16, 0.14);
+  --border-on-dark: rgba(245, 240, 232, 0.14);
+  --font-sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, Menlo, monospace;
+  --font-serif: 'IBM Plex Serif', Georgia, serif;
+}
+
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: var(--font-sans);
+  color: var(--forge);
+  background: var(--steam);
+  -webkit-font-smoothing: antialiased;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.card {
+  width: 700px;
+  box-sizing: border-box;
+  padding: 24px;
+  background: var(--steam);
+}
+.card.paper  { background: var(--paper); }
+.card.forge  { background: var(--forge); color: var(--steam); }
+.card.coal   { background: var(--coal);  color: var(--steam); }
+.card.deep   { background: var(--steam-2); }
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: var(--iron);
+}
+.label-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}

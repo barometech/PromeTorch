@@ -1,0 +1,243 @@
+/* =========================================================================
+ * PROMETORCH — Design tokens
+ * Color + type primitives, plus semantic recipes.
+ * Source of truth. Import this in every preview / kit / slide.
+ * ========================================================================= */
+
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Serif:wght@400;500;600&display=swap');
+
+:root {
+  /* ----- Color: hot (ember family) ------------------------------------ */
+  --ember:           #FF5B1F;       /* primary brand accent */
+  --ember-hot:       #E64810;       /* hover / pressed-link */
+  --ember-soft:      #FFE3D2;       /* tinted background, callouts */
+  --ember-deep:      #9A2A05;       /* dark text on Ember background */
+
+  /* ----- Logo flame (вариант B) ------------------------------------- */
+  --flame-edge:      #FF5B1F;       /* = ember, внешний слой */
+  --flame-mid:       #FF8030;       /* средний слой */
+  --flame-core:      #FFC247;       /* ядро, = spark */
+
+  /* ----- Color: cold (iron / paper neutrals) -------------------------- */
+  --steam:           #F5F0E8;       /* signature paper background */
+  --steam-2:         #ECE5D9;       /* slightly cooler paper, sections */
+  --paper:           #FFFEFC;       /* card surface above steam */
+  --iron:            #6B6862;       /* secondary text */
+  --iron-soft:       #BAB4AA;       /* hairlines, dividers */
+  --forge:           #1A1410;       /* deep warm-black, primary ink */
+  --coal:            #0B0907;       /* darker than forge — bg on dark */
+  --soot:            #2A211A;       /* elevated dark surface */
+
+  /* ----- Color: semantic --------------------------------------------- */
+  --volt:            #2A6FDB;       /* Эльбрус / hardware-target callouts */
+  --volt-soft:       #E2ECFB;
+  --glow:            #1F8A5B;       /* success / passing benchmark */
+  --glow-soft:       #DCEFE5;
+  --volt-deep:       #0D3A82;       /* с сайта: текст на volt-soft */
+  --spark-deep:      #B5862A;       /* с сайта: рамка spark-чипа */
+  --spark:           #FFC247;       /* warning / partial-coverage */
+  --spark-soft:      #FBEFD3;
+  --char:            #B23A1F;       /* error / failing benchmark */
+  --char-soft:       #F5D9D0;
+
+  /* ----- Foreground / background recipes ----------------------------- */
+  --bg:              var(--steam);
+  --bg-card:         var(--paper);
+  --bg-deep:         var(--steam-2);
+  --bg-dark:         var(--forge);
+  --bg-darker:       var(--coal);
+
+  --fg:              var(--forge);
+  --fg-2:            var(--iron);
+  --fg-on-dark:      var(--steam);
+  --fg-on-dark-2:    #B8B0A4;
+  --fg-link:         var(--ember-hot);
+
+  --border:          rgba(26, 20, 16, 0.14);
+  --border-strong:   rgba(26, 20, 16, 0.30);
+  --border-on-dark:  rgba(245, 240, 232, 0.14);
+
+  /* ----- Type families ----------------------------------------------- */
+  --font-sans:       'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono:       'IBM Plex Mono', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --font-serif:      'IBM Plex Serif', Georgia, 'Times New Roman', serif;
+
+  /* ----- Type scale -------------------------------------------------- */
+  --fs-display:      72px;     /* big stat numerals, hero */
+  --fs-h1:           48px;
+  --fs-h2:           32px;
+  --fs-h3:           24px;
+  --fs-h4:           20px;
+  --fs-body:         16px;
+  --fs-small:        14px;
+  --fs-mono:         14px;
+  --fs-chip:         12px;
+  --fs-eyebrow:      11px;     /* mono uppercase eyebrows */
+
+  /* с сайта: размеры, которых не было в шкале */
+  --fs-hero:         84px;     /* h1 первого экрана; 56px от 900px и уже */
+  --fs-section:      36px;     /* h2 секций */
+  --fs-stat:         64px;     /* цифра в stat-card */
+  --fs-stat-vendor:  56px;     /* цифра в vendor-card */
+  --fs-lede-hero:    18px;
+  --fs-lede:         17px;
+  --fs-note:         13px;     /* подписи, кнопки, таблицы, бары */
+
+  --lh-tight:        1.1; /* @kind other */
+  --lh-snug:         1.3; /* @kind other */
+  --lh-body:         1.55; /* @kind other */
+  --lh-loose:        1.7; /* @kind other */
+
+  --tracking-tight:  -0.02em;
+  --tracking-mono:   -0.01em;
+  --tracking-chip:   0.06em;
+  --tracking-eyebrow:0.12em;
+
+  /* ----- Spacing scale (4-pt) --------------------------------------- */
+  --sp-1:   4px;
+  --sp-2:   8px;
+  --sp-3:   12px;
+  --sp-4:   16px;
+  --sp-5:   24px;
+  --sp-6:   32px;
+  --sp-7:   48px;
+  --sp-8:   64px;
+  --sp-9:   96px;
+
+  /* ----- Radius ------------------------------------------------------ */
+  --radius-sm:       2px;
+  --radius-md:       4px;
+  --radius-lg:       8px;
+  --radius-pill:     9999px;
+
+  /* ----- Elevation (only two; the rest is flat) --------------------- */
+  --shadow-press:    inset 0 1px 0 0 rgba(26, 20, 16, 0.08);
+  --shadow-lift:     0 1px 2px rgba(26, 20, 16, 0.08), 0 8px 24px -8px rgba(26, 20, 16, 0.12);
+
+  /* ----- Motion ------------------------------------------------------ */
+  --ease-out:        cubic-bezier(0.2, 0.8, 0.2, 1); /* @kind other */
+  --dur-fast:        120ms; /* @kind other */
+  --dur-med:         240ms; /* @kind other */
+  --dur-count:       400ms; /* @kind other */
+
+  /* ----- Grid paper background --------------------------------------- */
+  --grid-line:       rgba(26, 20, 16, 0.05);
+  --grid-pitch:      24px;
+}
+
+/* =========================================================================
+ * Semantic class recipes — use these directly in markup.
+ * Mirrors the variables above so cards/decks can rely on them.
+ * ========================================================================= */
+
+.surface-steam  { background: var(--steam);  color: var(--fg); }
+.surface-paper  { background: var(--paper);  color: var(--fg); }
+.surface-deep   { background: var(--steam-2); color: var(--fg); }
+.surface-forge  { background: var(--forge);  color: var(--fg-on-dark); }
+.surface-coal   { background: var(--coal);   color: var(--fg-on-dark); }
+
+.grid-paper {
+  background-image:
+    linear-gradient(to right,  var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: var(--grid-pitch) var(--grid-pitch);
+}
+
+/* ----- Typography recipes ----- */
+.t-display {
+  font-family: var(--font-serif);
+  font-weight: 500;
+  font-size: var(--fs-display);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--tracking-tight);
+}
+.t-h1 {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: var(--fs-h1);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--tracking-tight);
+}
+.t-h2 {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: var(--fs-h2);
+  line-height: var(--lh-snug);
+  letter-spacing: var(--tracking-tight);
+}
+.t-h3 {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: var(--fs-h3);
+  line-height: var(--lh-snug);
+}
+.t-h4 {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: var(--fs-h4);
+  line-height: var(--lh-snug);
+}
+.t-body {
+  font-family: var(--font-sans);
+  font-weight: 400;
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+}
+.t-small {
+  font-family: var(--font-sans);
+  font-weight: 400;
+  font-size: var(--fs-small);
+  line-height: var(--lh-body);
+  color: var(--fg-2);
+}
+.t-mono {
+  font-family: var(--font-mono);
+  font-weight: 400;
+  font-size: var(--fs-mono);
+  line-height: var(--lh-snug);
+  letter-spacing: var(--tracking-mono);
+}
+.t-stat {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--tracking-mono);
+}
+.t-eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--fs-eyebrow);
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-eyebrow);
+  color: var(--fg-2);
+}
+.t-chip {
+  font-family: var(--font-mono);
+  font-size: var(--fs-chip);
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-chip);
+}
+
+/* ----- Reset-ish base for previews ----- */
+html, body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--fg);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+a {
+  color: var(--fg-link);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+  transition: border-color var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out);
+}
+a:hover { color: var(--ember-hot); border-bottom-color: currentColor; }
+
+code, pre, kbd, samp { font-family: var(--font-mono); }
