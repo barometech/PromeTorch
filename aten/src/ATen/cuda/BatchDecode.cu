@@ -33,7 +33,7 @@ namespace {
 constexpr int BQ_WARPS = 4;          // варп в блоке
 constexpr int BQ_ROWS = 16;          // строк W на варпу
 constexpr int BQ_WS_LD = 256 + 8;    // шаг строки fp16-плитки W в общей памяти
-constexpr int BD_KV_CHUNK = 64;      // наименьший кусок KV у flash-decode
+constexpr int BD_KV_CHUNK = 32;      // наименьший кусок KV у flash-decode (32: на A100 1 и 16 потоков +2 % против 64)
 constexpr int BD_FD_MAXS = 16;       // наибольшее число кусков на запрос (сетка по кускам — постоянная)
 
 // Куски контекста запроса: их число и длина зависят только от его длины
@@ -104,6 +104,23 @@ __device__ __noinline__ void bd_splitk_tail(const float* part, float* Y, const f
         Y[i] = s;
     }
     if (threadIdx.x == 0) cnt[blockIdx.x] = 0;
+}
+
+// Цель числа блоков умножения (плитки × части split-K): PT_BQ_SPLIT_PER_SM
+// (по умолчанию 4) на мультипроцессор. Число частей зависит только от формы
+// матрицы, не от B — строка результата не зависит от размера батча. На A100
+// (Qwen3-4B, 1 и 16 потоков) 2 и 8, а также 8 для gate/up и 2 для остальных
+// — не быстрее 4.
+int bd_num_sms();
+int64_t bd_split_target(int64_t K, int64_t N) {
+    (void)K;
+    (void)N;
+    static const int per = [] {
+        const char* e = std::getenv("PT_BQ_SPLIT_PER_SM");
+        const int v = e ? std::atoi(e) : 4;
+        return v < 1 ? 1 : v;
+    }();
+    return static_cast<int64_t>(per) * bd_num_sms();
 }
 
 // Сведение частей отдельным ядром — для большого B (сумма в том же порядке,
@@ -470,6 +487,20 @@ template <> struct MmaRow<14> {      // Q6_K: ql (h, l0, odd), qh (h, l0), 16 м
     }
 };
 
+// Q6_K с суперблоком 212 байт: те же поля, слова выровнены по 4.
+template <> struct MmaRow<qb::QT_Q6_KP> : MmaRow<14> {
+    __device__ __forceinline__ void load(const uint8_t* sb, int t4) {
+        auto w = [&](int off) { return __ldg(reinterpret_cast<const uint32_t*>(sb + off)); };
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ql[i] = w(qb::q6k_ql_off(i >> 2, 16 * ((i >> 1) & 1), i & 1, t4));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qh[i] = w(qb::q6k_qh_off(i >> 1, 16 * (i & 1), t4));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sc[i] = w(192 + 4 * i);
+        d = __ldg(reinterpret_cast<const uint16_t*>(sb + 208));
+    }
+};
+
 // пара half2 физических позиций (0,1) и (2,3) из 4 байт 0..63 / 0..15
 __device__ __forceinline__ void to_h2(uint32_t bytes, __half2& lo, __half2& hi) {
     lo = u32_as_h2(__byte_perm(bytes, 0x64646464u, 0x5140));
@@ -728,6 +759,348 @@ void bd_set_attr_mma() {
     cudaFuncSetAttribute(bd_mma_kernel<QT, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, bd_mma_smem_bytes(8));
 }
 
+
+// ----------------------------------------------------------------------------
+// Один поток (B = 1). Счёт каждого выхода — тот же, что у bd_mma_kernel<QT, 1>:
+// те же плитки k (та же раскладка весов и X по позициям mma), тот же порядок
+// суперблоков внутри части split-K, те же части и тот же порядок их сложения
+// (R, затем части 0..splits-1). Поэтому ответ запроса побитово один и тот же,
+// идёт он один или в батче. Иначе только доставка данных:
+//   * X не идёт через общую память: столбец 0 у mma берут 4 нити gid == 0
+//     прямо из L1 (X читают все блоки), остальные столбцы — нули;
+//     нет двух __syncthreads на суперблок;
+//   * блок — плитка 16 строк, варп — часть split-K; части сводятся в общей
+//     памяти этого блока: нет буфера частей в глобальной памяти, атомиков,
+//     барьера памяти и второго чтения из L2;
+//   * до двух матриц одной формы с общим X (k и v, gate и up) — один запуск.
+// ----------------------------------------------------------------------------
+struct G1Job {
+    const uint8_t* W;
+    int64_t rs;
+    float* Y;
+    const float* R;
+};
+struct G1Args {
+    G1Job j[2];
+    const __half* X;
+    int K, N, splits, sbps, tiles;   // tiles — плиток 16 строк у одной матрицы
+    int tpb, wpt;                    // плиток на блок, варп на плитку
+    int rsm;                         // байт строки куска весов в общей памяти (путь SM)
+    // fuse = 1: блок — одна и та же плитка обеих матриц (gate и up), в конце
+    // S = act(Y0) * Y1 и Sh = fp16(S) — как bd_silu_mul_half_kernel (act — SiLU или GELU)
+    int fuse, gelu;
+    float* S;
+    __half* Sh;
+};
+
+// Строка суперблока Q4_K из общей памяти (путь SM): слова выровнены по 4.
+__device__ __forceinline__ void g1_load_s(MmaRow<qb::QT_Q4_K>& m, const uint8_t* sb, int t4) {
+    auto w = [&](int off) { return *reinterpret_cast<const uint32_t*>(sb + off); };
+    m.hdr = w(0);
+    m.s0 = w(4);
+    m.s1 = w(8);
+    m.s2 = w(12);
+#pragma unroll
+    for (int jp = 0; jp < 8; ++jp) m.q[jp] = w(qb::q4k_qs_off(jp >> 1, jp & 1, t4));
+}
+
+// Один суперблок: 16 плиток mma строк (gid, gid + 8) на столбец X — та же
+// арифметика и тот же порядок плиток, что у bd_mma_kernel.
+template <int QT>
+__device__ __forceinline__ void g1_sb(const MmaRow<QT>& cA, const MmaRow<QT>& cB, const __half* xs, bool xcol,
+                                      int lane, int t4, float* acc) {
+    auto tile = [&](int kbase, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+        uint2 b = make_uint2(0u, 0u);
+        if (xcol) b = __ldg(reinterpret_cast<const uint2*>(xs + kbase));
+        bd_mma16816(acc, a0, a1, a2, a3, b.x, b.y);
+    };
+    if constexpr (QT == qb::QT_Q4_K) {
+        const __half2 k1024 = __float2half2_rn(1024.0f);
+        const float dA = __half2float(__ushort_as_half(cA.hdr & 0xFFFF)), mA = __half2float(__ushort_as_half(cA.hdr >> 16));
+        const float dB = __half2float(__ushort_as_half(cB.hdr & 0xFFFF)), mB = __half2float(__ushort_as_half(cB.hdr >> 16));
+        const uint32_t pA0 = q4k_dm(dA, mA, cA.s0, cA.s1, cA.s2, 2 * t4);
+        const uint32_t pA1 = q4k_dm(dA, mA, cA.s0, cA.s1, cA.s2, 2 * t4 + 1);
+        const uint32_t pB0 = q4k_dm(dB, mB, cB.s0, cB.s1, cB.s2, 2 * t4);
+        const uint32_t pB1 = q4k_dm(dB, mB, cB.s0, cB.s1, cB.s2, 2 * t4 + 1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int src = (lane & ~3) | j;
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                const __half2 PA = u32_as_h2(__shfl_sync(0xFFFFFFFFu, hi ? pA1 : pA0, src));
+                const __half2 PB = u32_as_h2(__shfl_sync(0xFFFFFFFFu, hi ? pB1 : pB0, src));
+                const __half2 dlA = __low2half2(PA), mlA = __high2half2(PA);
+                const __half2 dlB = __low2half2(PB), mlB = __high2half2(PB);
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const uint32_t vA = cA.q[2 * j + p], vB = cB.q[2 * j + p];
+                    const uint32_t nA4 = hi ? ((vA >> 4) & 0x0F0F0F0Fu) : (vA & 0x0F0F0F0Fu);
+                    const uint32_t nB4 = hi ? ((vB >> 4) & 0x0F0F0F0Fu) : (vB & 0x0F0F0F0Fu);
+                    __half2 xa0, xa1, xb0, xb1;
+                    to_h2(nA4, xa0, xa1);
+                    to_h2(nB4, xb0, xb1);
+                    xa0 = __hfma2(__hsub2(xa0, k1024), dlA, mlA);
+                    xa1 = __hfma2(__hsub2(xa1, k1024), dlA, mlA);
+                    xb0 = __hfma2(__hsub2(xb0, k1024), dlB, mlB);
+                    xb1 = __hfma2(__hsub2(xb1, k1024), dlB, mlB);
+                    tile(qb::q4k_tile_kbase(j, hi, p), h2_as_u32(xa0), h2_as_u32(xb0), h2_as_u32(xa1),
+                         h2_as_u32(xb1));
+                }
+            }
+        }
+    } else {   // Q6_K
+        const __half2 k1056 = __float2half2_rn(1056.0f);
+        const float dA = __half2float(__ushort_as_half(cA.d)), dB = __half2float(__ushort_as_half(cB.d));
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const uint32_t hA = cA.qh[2 * h + l], hB = cB.qh[2 * h + l];
+#pragma unroll
+                for (int qd = 0; qd < 4; ++qd) {
+                    const int si = qb::q6k_sc_idx(h, 16 * l, qd);
+                    const int scA = static_cast<int8_t>((cA.sc[si >> 2] >> (8 * (si & 3))) & 0xFF);
+                    const int scB = static_cast<int8_t>((cB.sc[si >> 2] >> (8 * (si & 3))) & 0xFF);
+                    const __half2 sA = __float2half2_rn(dA * scA), sB = __float2half2_rn(dB * scB);
+                    const uint32_t lA = cA.ql[4 * h + 2 * l + (qd & 1)], lB = cB.ql[4 * h + 2 * l + (qd & 1)];
+                    const uint32_t qA = ((qd >> 1) ? ((lA >> 4) & 0x0F0F0F0Fu) : (lA & 0x0F0F0F0Fu)) |
+                                        (((hA >> (2 * qd)) & 0x03030303u) << 4);
+                    const uint32_t qB = ((qd >> 1) ? ((lB >> 4) & 0x0F0F0F0Fu) : (lB & 0x0F0F0F0Fu)) |
+                                        (((hB >> (2 * qd)) & 0x03030303u) << 4);
+                    __half2 xa0, xa1, xb0, xb1;
+                    to_h2(qA, xa0, xa1);
+                    to_h2(qB, xb0, xb1);
+                    xa0 = __hmul2(__hsub2(xa0, k1056), sA);
+                    xa1 = __hmul2(__hsub2(xa1, k1056), sA);
+                    xb0 = __hmul2(__hsub2(xb0, k1056), sB);
+                    xb1 = __hmul2(__hsub2(xb1, k1056), sB);
+                    tile(qb::q6k_tile_kbase(h, 16 * l, qd), h2_as_u32(xa0), h2_as_u32(xb0), h2_as_u32(xa1),
+                         h2_as_u32(xb1));
+                }
+            }
+    }
+}
+
+// SM = false: веса из глобальной памяти в регистры, следующий суперблок — во
+// время счёта текущего. SM = true (только Q4_K): веса — слитными cp.async по
+// 16 байт в кольцо общей памяти варпы (16 строк подряд, а не по 16 байт из 8
+// строк на загрузку), следующие суперблоки в пути во время счёта.
+template <int QT, bool SM>
+__global__ void __launch_bounds__(512)
+bd_gemv1_kernel(const G1Args a) {
+    extern __shared__ __align__(16) unsigned char g1_smem[];
+    float* g1_part = reinterpret_cast<float*>(g1_smem);   // [tpb][splits][16]
+    constexpr int SBB = qb::sb_bytes(QT);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, t4 = lane & 3;
+    const int lt = warp / a.wpt;                       // плитка блока
+    // плитка по обеим матрицам: подряд или (fuse) одна и та же у gate и up
+    const int gt = a.fuse ? blockIdx.x + lt * a.tiles : blockIdx.x * a.tpb + lt;
+    const int job = gt >= a.tiles ? 1 : 0;
+    const G1Job J = job ? a.j[1] : a.j[0];
+    const int n0 = (gt - job * a.tiles) * 16;
+    const bool live = gt < 2 * a.tiles && (job == 0 || J.W != nullptr);
+    const int rA = n0 + gid, rB = n0 + gid + 8;
+    const bool okA = live && rA < a.N, okB = live && rB < a.N;
+    float* part = g1_part + lt * a.splits * 16;
+    const int nsb = a.K >> 8;
+    const bool xcol = gid == 0;   // столбец 0 mma — единственная строка X
+    const int part_bytes = ((a.tpb * a.splits * 16 * 4) + 15) & ~15;
+    constexpr int WNBUF = 3;   // суперблоков в кольце варпы (путь SM)
+    uint8_t* wbuf = g1_smem + part_bytes + static_cast<int64_t>(warp) * WNBUF * 16 * a.rsm;
+    (void)wbuf;   // только путь SM
+
+    for (int sp = live ? warp % a.wpt : a.splits; sp < a.splits; sp += a.wpt) {
+        const int sb0 = sp * a.sbps;
+        int sb1 = sb0 + a.sbps;
+        if (sb1 > nsb) sb1 = nsb;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if constexpr (SM) {
+            static_assert(QT == qb::QT_Q4_K, "путь SM — только Q4_K");
+            constexpr int NCH = SBB / 16;   // кусков по 16 байт на строку суперблока
+            constexpr int NBUF = WNBUF;
+            const int nst = sb1 - sb0;
+            auto issue = [&](int st) {
+                if (st < nst) {
+                    uint8_t* dst = wbuf + (st % NBUF) * 16 * a.rsm;
+                    const uint8_t* src = J.W + static_cast<int64_t>(sb0 + st) * SBB;
+                    for (int i = lane; i < 16 * NCH; i += 32) {
+                        const int r = i / NCH, c = i - r * NCH;
+                        if (n0 + r < a.N)
+                            bd_cp_async16(dst + r * a.rsm + c * 16, src + static_cast<int64_t>(n0 + r) * J.rs + c * 16);
+                    }
+                }
+                bd_cp_async_commit();   // пустая группа — чтобы счёт групп был один
+            };
+#pragma unroll
+            for (int st = 0; st < NBUF - 1; ++st) issue(st);
+            for (int st = 0; st < nst; ++st) {
+                issue(st + NBUF - 1);
+                bd_cp_async_wait<NBUF - 1>();   // ступень st пришла
+                __syncwarp();
+                const uint8_t* buf = wbuf + (st % NBUF) * 16 * a.rsm;
+                MmaRow<QT> cA, cB;
+                if (okA) g1_load_s(cA, buf + gid * a.rsm, t4); else cA.zero();
+                if (okB) g1_load_s(cB, buf + (gid + 8) * a.rsm, t4); else cB.zero();
+                g1_sb<QT>(cA, cB, a.X + static_cast<int64_t>(sb0 + st) * 256 + 4 * t4, xcol, lane, t4, acc);
+                __syncwarp();   // буфер ступени свободен
+            }
+        } else {
+            const uint8_t* WA = J.W + static_cast<int64_t>(okA ? rA : 0) * J.rs;
+            const uint8_t* WB = J.W + static_cast<int64_t>(okB ? rB : 0) * J.rs;
+            MmaRow<QT> nA, nB;
+            auto load_w = [&](int sb) {
+                if (okA) nA.load(WA + static_cast<int64_t>(sb) * SBB, t4); else nA.zero();
+                if (okB) nB.load(WB + static_cast<int64_t>(sb) * SBB, t4); else nB.zero();
+            };
+            if (sb0 < sb1) load_w(sb0);
+            for (int sb = sb0; sb < sb1; ++sb) {
+                const MmaRow<QT> cA = nA, cB = nB;
+                if (sb + 1 < sb1) load_w(sb + 1);
+                g1_sb<QT>(cA, cB, a.X + static_cast<int64_t>(sb) * 256 + 4 * t4, xcol, lane, t4, acc);
+            }
+        }
+        // c0 — строка gid, c2 — строка gid + 8, столбец 0 (t4 == 0)
+        if (t4 == 0) {
+            part[sp * 16 + gid] = acc[0];
+            part[sp * 16 + gid + 8] = acc[2];
+        }
+    }
+    __syncthreads();
+    __shared__ float g1_res[2][16];
+    if (threadIdx.x < 16 * a.tpb) {
+        const int l = threadIdx.x >> 4, r = threadIdx.x & 15;
+        const int g = a.fuse ? blockIdx.x + l * a.tiles : blockIdx.x * a.tpb + l;
+        const int jb = g >= a.tiles ? 1 : 0;
+        const G1Job JJ = jb ? a.j[1] : a.j[0];
+        const int n = (g - jb * a.tiles) * 16 + r;
+        if (g < 2 * a.tiles && (jb == 0 || JJ.W != nullptr) && n < a.N) {
+            const float* pp = g1_part + l * a.splits * 16;
+            float s = JJ.R ? JJ.R[n] : 0.0f;
+            for (int k = 0; k < a.splits; ++k) s += pp[k * 16 + r];
+            JJ.Y[n] = s;
+            if (a.fuse) g1_res[l][r] = s;
+        }
+    }
+    if (a.fuse) {
+        __syncthreads();
+        const int n = blockIdx.x * 16 + threadIdx.x;
+        if (threadIdx.x < 16 && n < a.N) {
+            float g = g1_res[0][threadIdx.x];
+            float act;
+            if (a.gelu) {
+                const float c = 0.7978845608028654f;
+                float x3 = g * g * g;
+                act = 0.5f * g * (1.0f + tanhf(c * (g + 0.044715f * x3)));
+            } else {
+                act = g / (1.0f + expf(-g));
+            }
+            const float v = act * g1_res[1][threadIdx.x];
+            a.S[n] = v;
+            a.Sh[n] = __float2half(v);
+        }
+    }
+}
+
+// Число частей split-K — то же правило, что в launch_batched_quant_matmul_res.
+void bd_split_plan(int B, int K, int N, const float* workspace, int64_t workspace_floats, int& splits,
+                   int& sb_per_split) {
+    const int nsb = K / 256;
+    const int64_t gx = (N + BQ_WARPS * BQ_ROWS - 1) / (BQ_WARPS * BQ_ROWS);
+    const int64_t target = bd_split_target(K, N);
+    splits = static_cast<int>((target + gx - 1) / gx);
+    if (splits > nsb) splits = nsb;
+    if (splits < 1) splits = 1;
+    if (splits > 1 && (workspace == nullptr || gx > BD_CNT ||
+                       BD_CNT + static_cast<int64_t>(splits) * B * N > workspace_floats)) {
+        splits = 1;
+    }
+    sb_per_split = (nsb + splits - 1) / splits;
+    splits = (nsb + sb_per_split - 1) / sb_per_split;
+}
+
+bool bd_gemv1_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("PT_NO_GEMV1");
+        return !(e && e[0] == '1');
+    }();
+    return on && bd_mma_ok();
+}
+
+bool bd_gemv1_type_ok(int qt, int64_t rs) {
+    return (qt == qb::QT_Q4_K && (rs % 4) == 0) || (qt == qb::QT_Q6_K && (rs % 2) == 0) ||
+           (qt == qb::QT_Q6_KP && (rs % 4) == 0);
+}
+
+constexpr int BD_G1_SMEM_MAX = 160 * 1024;
+
+void bd_gemv1_set_attr() {
+    cudaFuncSetAttribute(bd_gemv1_kernel<qb::QT_Q4_K, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BD_G1_SMEM_MAX);
+}
+
+// njobs = 1 или 2 (матрицы одного типа и формы [N, K] с общим X).
+void bd_launch_gemv1(int qt, int njobs, const G1Job* jobs, const __half* X, int K, int N,
+                     const float* workspace, int64_t workspace_floats, cudaStream_t s,
+                     float* S = nullptr, __half* Sh = nullptr, bool gelu = false) {
+    G1Args a{};
+    a.fuse = S != nullptr && njobs == 2;
+    a.gelu = gelu ? 1 : 0;
+    a.S = S;
+    a.Sh = Sh;
+    for (int i = 0; i < njobs; ++i) a.j[i] = jobs[i];
+    a.X = X;
+    a.K = K;
+    a.N = N;
+    bd_split_plan(1, K, N, workspace, workspace_floats, a.splits, a.sbps);
+    a.tiles = (N + 15) / 16;
+    // Варп на часть split-K; частей больше maxw — варпы берут по нескольку;
+    // частей меньше 4 — в блоке несколько плиток (блок не меньше 4 варп).
+    // PT_G1_MAXW — наибольшее число варп в блоке (по умолчанию 16).
+    static const int maxw = [] {
+        const char* e = std::getenv("PT_G1_MAXW");
+        const int v = e ? std::atoi(e) : 16;
+        return v < 1 ? 1 : (v > 16 ? 16 : v);
+    }();
+    // Путь SM (только Q4_K, веса и строки выровнены по 16 байт): при частях до
+    // PT_G1_SMSB суперблоков (по умолчанию 1: на A100 так быстрее только при
+    // одном суперблоке на часть, при 2–4 — регистровый путь; 0 — всегда регистровый).
+    static const int smsb = [] {
+        const char* e = std::getenv("PT_G1_SMSB");
+        return e ? std::atoi(e) : 1;
+    }();
+    if (a.fuse) {   // плитка gate и та же плитка up в одном блоке
+        a.tpb = 2;
+        a.wpt = a.splits < (maxw < 8 ? maxw : 8) ? a.splits : (maxw < 8 ? maxw : 8);
+    } else if (a.splits >= 4) {
+        a.tpb = 1;
+        a.wpt = a.splits < maxw ? a.splits : maxw;
+    } else {
+        a.tpb = 4 / a.splits;
+        a.wpt = a.splits;
+    }
+    const int nw = a.tpb * a.wpt;
+    bool sm = a.sbps <= smsb && qt == qb::QT_Q4_K;
+    for (int i = 0; i < njobs && sm; ++i)
+        sm = (reinterpret_cast<uintptr_t>(jobs[i].W) % 16) == 0 && (jobs[i].rs % 16) == 0;
+    const int part_bytes = ((a.tpb * a.splits * 16 * 4) + 15) & ~15;
+    const int nbuf = 3;
+    a.rsm = ((qb::sb_bytes(qt) + 15) & ~15) + 16;   // +16: строки варпы — в разных банках
+    size_t smem = static_cast<size_t>(part_bytes);
+    if (sm) {
+        smem += static_cast<size_t>(nw) * nbuf * 16 * a.rsm;
+        if (smem > static_cast<size_t>(BD_G1_SMEM_MAX)) { sm = false; smem = part_bytes; }
+    }
+    const int tiles_all = a.tiles * njobs;
+    dim3 grid(a.fuse ? a.tiles : (tiles_all + a.tpb - 1) / a.tpb);
+    if (qt == qb::QT_Q4_K) {
+        if (sm) bd_gemv1_kernel<qb::QT_Q4_K, true><<<grid, nw * 32, smem, s>>>(a);
+        else bd_gemv1_kernel<qb::QT_Q4_K, false><<<grid, nw * 32, smem, s>>>(a);
+    } else if (qt == qb::QT_Q6_KP) {
+        bd_gemv1_kernel<qb::QT_Q6_KP, false><<<grid, nw * 32, smem, s>>>(a);
+    } else {
+        bd_gemv1_kernel<qb::QT_Q6_K, false><<<grid, nw * 32, smem, s>>>(a);
+    }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -755,6 +1128,8 @@ ATEN_CUDA_API void batched_quant_init() {
     if (bd_mma_ok()) {
         bd_set_attr_mma<qb::QT_Q4_K>();
         bd_set_attr_mma<qb::QT_Q6_K>();
+        bd_set_attr_mma<qb::QT_Q6_KP>();
+        bd_gemv1_set_attr();
     }
 }
 
@@ -771,7 +1146,7 @@ ATEN_CUDA_API int64_t batched_quant_workspace_floats(int B, int64_t K, int64_t N
     // столько же, сколько выберет launch_batched_quant_matmul
     const int nsb = static_cast<int>(K / 256);
     const int64_t gx = (N + BQ_WARPS * BQ_ROWS - 1) / (BQ_WARPS * BQ_ROWS);
-    const int64_t target = 4LL * bd_num_sms();
+    const int64_t target = bd_split_target(K, N);
     int64_t splits = (target + gx - 1) / gx;
     if (splits > nsb) splits = nsb;
     if (splits < 1) splits = 1;
@@ -792,7 +1167,7 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
     const int NT = (B + 15) / 16;
     const int nsb = K / 256;
     const int64_t gx = (N + BQ_WARPS * BQ_ROWS - 1) / (BQ_WARPS * BQ_ROWS);
-    const int64_t target = 4LL * bd_num_sms();
+    const int64_t target = bd_split_target(K, N);
     int splits = static_cast<int>((target + gx - 1) / gx);
     if (splits > nsb) splits = nsb;
     if (splits < 1) splits = 1;
@@ -819,16 +1194,25 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
         return e && e[0] == '1';
     }();
     const int qt = static_cast<int>(qtype);
+    // Один поток — своё ядро с той же арифметикой (результат побитово тот же).
+    if (B == 1 && !v4_only && bd_gemv1_on() && bd_gemv1_type_ok(qt, row_stride_bytes)) {
+        const G1Job jb{static_cast<const uint8_t*>(W), row_stride_bytes, Y, R};
+        bd_launch_gemv1(qt, 1, &jb, X, K, N, workspace, workspace_floats, stream);
+        return true;
+    }
     if (!v4_only && bd_mma_ok() &&
-        ((qt == qb::QT_Q4_K && (row_stride_bytes % 4) == 0) || (qt == qb::QT_Q6_K && (row_stride_bytes % 2) == 0))) {
+        ((qt == qb::QT_Q4_K && (row_stride_bytes % 4) == 0) || (qt == qb::QT_Q6_K && (row_stride_bytes % 2) == 0) ||
+         (qt == qb::QT_Q6_KP && (row_stride_bytes % 4) == 0))) {
         // Любое B до 64 — за один проход по весам; строки X независимы (столбцы
         // mma), так что строка результата не зависит от размера батча.
         const int NB = (B + 7) / 8;
         unsigned* cnt = (part && B <= tail_maxb) ? reinterpret_cast<unsigned*>(workspace) : nullptr;
         if (qt == qb::QT_Q4_K)
             bd_launch_mma_nb<qb::QT_Q4_K>(NB, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream);
-        else
+        else if (qt == qb::QT_Q6_K)
             bd_launch_mma_nb<qb::QT_Q6_K>(NB, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream);
+        else
+            bd_launch_mma_nb<qb::QT_Q6_KP>(NB, W, row_stride_bytes, X, Y, part, B, K, N, splits, sb_per_split, R, cnt, stream);
         if (part && !cnt) bd_splitk_reduce(part, Y, R, splits, B, N, stream);
         return true;
     }
@@ -843,6 +1227,77 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
         default: return false;
     }
     if (part && !cnt) bd_splitk_reduce(part, Y, R, splits, B, N, stream);
+    return true;
+}
+
+// Один поток, две матрицы одного типа и формы [N, K] с общим x в fp16 (k и v,
+// gate и up): Y0 = W0·x, Y1 = W1·x одним запуском; каждый выход побитово как у
+// launch_batched_quant_matmul_res с B = 1. false — не поддержано (ничего не запущено).
+ATEN_CUDA_API bool launch_quant_gemv1_pair(uint32_t qtype, const void* W0, const void* W1, int64_t row_stride_bytes,
+                                           const void* xh, float* Y0, float* Y1, const float* workspace,
+                                           int64_t workspace_floats, int K, int N, cudaStream_t stream) {
+    static const bool v4_only = [] {
+        const char* e = std::getenv("PT_BQ_V4");
+        return e && e[0] == '1';
+    }();
+    const int qt = static_cast<int>(qtype);
+    if (v4_only || !bd_gemv1_on() || !bd_gemv1_type_ok(qt, row_stride_bytes) || !batched_quant_supported(qtype, K) ||
+        N <= 0)
+        return false;
+    const G1Job jobs[2] = {{static_cast<const uint8_t*>(W0), row_stride_bytes, Y0, nullptr},
+                           {static_cast<const uint8_t*>(W1), row_stride_bytes, Y1, nullptr}};
+    bd_launch_gemv1(qt, 2, jobs, static_cast<const __half*>(xh), K, N, workspace, workspace_floats, stream);
+    return true;
+}
+
+// Q6_K → копия с суперблоком 212 байт (тип QT_Q6_KP): строки по nsb
+// суперблоков, в конце суперблока 2 нулевых байта.
+__global__ void bd_q6k_pad_kernel(const uint8_t* __restrict__ src, int64_t src_stride, uint8_t* __restrict__ dst,
+                                  int64_t rows, int nsb) {
+    const int64_t n = rows * nsb * 106;   // половинок по 2 байта на суперблок назначения
+    for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t sbi = i / 106;
+        const int h = static_cast<int>(i - sbi * 106);
+        const int64_t r = sbi / nsb;
+        const int sb = static_cast<int>(sbi - r * nsb);
+        uint16_t v = 0;
+        if (h < 105) v = *reinterpret_cast<const uint16_t*>(src + r * src_stride + static_cast<int64_t>(sb) * 210 + 2 * h);
+        *reinterpret_cast<uint16_t*>(dst + (r * nsb + sb) * 212 + 2 * h) = v;
+    }
+}
+
+ATEN_CUDA_API void launch_q6k_pad(const void* src, int64_t src_stride, void* dst, int64_t rows, int nsb,
+                                  cudaStream_t stream) {
+    const int64_t n = rows * nsb * 106;
+    int blocks = static_cast<int>((n + 255) / 256);
+    if (blocks > 8192) blocks = 8192;
+    bd_q6k_pad_kernel<<<blocks, 256, 0, stream>>>(static_cast<const uint8_t*>(src), src_stride,
+                                                  static_cast<uint8_t*>(dst), rows, nsb);
+}
+
+// Один поток: gate = W0·x, up = W1·x и S = act(gate) * up (Sh — то же в fp16)
+// одним запуском; каждый выход побитово как у пары и bd_silu_mul_half_kernel.
+ATEN_CUDA_API bool launch_quant_gemv1_pair_silu(uint32_t qtype, const void* W0, const void* W1,
+                                                int64_t row_stride_bytes, const void* xh, float* Y0, float* Y1,
+                                                float* S, void* Sh, bool gelu, const float* workspace,
+                                                int64_t workspace_floats, int K, int N, cudaStream_t stream) {
+    static const bool v4_only = [] {
+        const char* e = std::getenv("PT_BQ_V4");
+        return e && e[0] == '1';
+    }();
+    static const bool no_fuse = [] {
+        const char* e = std::getenv("PT_NO_SILU_FUSE");
+        return e && e[0] == '1';
+    }();
+    const int qt = static_cast<int>(qtype);
+    if (no_fuse || v4_only || !bd_gemv1_on() || !bd_gemv1_type_ok(qt, row_stride_bytes) ||
+        !batched_quant_supported(qtype, K) || N <= 0 || S == nullptr || Sh == nullptr)
+        return false;
+    const G1Job jobs[2] = {{static_cast<const uint8_t*>(W0), row_stride_bytes, Y0, nullptr},
+                           {static_cast<const uint8_t*>(W1), row_stride_bytes, Y1, nullptr}};
+    bd_launch_gemv1(qt, 2, jobs, static_cast<const __half*>(xh), K, N, workspace, workspace_floats, stream, S,
+                    static_cast<__half*>(Sh), gelu);
     return true;
 }
 
@@ -1256,7 +1711,7 @@ __global__ void bd_flash_partial_kernel(
 __global__ void bd_flash_reduce_kernel(const float* __restrict__ pO, const float* __restrict__ pL,
                                        const float* __restrict__ pM, const int* __restrict__ pos,
                                        float* __restrict__ O, int n_heads, int head_dim,
-                                       int max_splits) {
+                                       int max_splits, __half* __restrict__ Oh) {
     const int head = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     extern __shared__ float corr[];   // [max_splits]
     __shared__ float wr[32];
@@ -1286,23 +1741,239 @@ __global__ void bd_flash_reduce_kernel(const float* __restrict__ pO, const float
         float acc = 0.0f;
         for (int s = 0; s < nsp; ++s)
             acc += corr[s] * pO[(base + s * n_heads + head) * head_dim + d];
-        O[(static_cast<int64_t>(b) * n_heads + head) * head_dim + d] = acc * inv;
+        const int64_t oi = (static_cast<int64_t>(b) * n_heads + head) * head_dim + d;
+        O[oi] = acc * inv;
+        if (Oh) Oh[oi] = __float2half(acc * inv);
     }
+}
+
+// ----------------------------------------------------------------------------
+// Внимание при декоде, кусок KV одного запроса для всех G = n_heads / n_kv_heads
+// q-голов одной kv-головы (блок — split, kv-голова, запрос; 4 варпы). Строки K
+// и V читаются из памяти один раз на группу, а не G раз, и пачками: варпа берёт
+// сразу 8 своих позиций (строка — всей варпой по 16 байт на нить), так что
+// загрузки не ждут друг друга.
+//   1) q·k: G скалярных произведений на позицию, сумма по нитям — xor-сдвигами;
+//   2) softmax куска для каждой головы — варпа на голову;
+//   3) p·V: варпа — свои позиции, нить — 4 подряд измерения, суммы варп
+//      складываются через общую память в порядке 0..3.
+// Выход тот же, что у bd_flash_partial_kernel (части O, max, сумма на голову),
+// сведение — тем же bd_flash_reduce_kernel.
+// ----------------------------------------------------------------------------
+constexpr int BD_FG_MAX = 8;   // наибольшее G у ядра группы
+constexpr int BD_FG_U = 8;     // позиций варпы за проход
+
+template <int G, int NV>   // NV — float4 на нить по d (head_dim <= 128 * NV)
+__global__ void __launch_bounds__(128)
+bd_flash_group_kernel(const float* __restrict__ Q, const float* const* __restrict__ k_tab,
+                      const float* const* __restrict__ v_tab, const int* __restrict__ slots,
+                      const int* __restrict__ pos, float* __restrict__ pO, float* __restrict__ pL,
+                      float* __restrict__ pM, int n_heads, int n_kv_heads, int head_dim, int max_splits,
+                      int chunk_max, float scale) {
+    const int split = blockIdx.x, kvh = blockIdx.y, b = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int total = pos[b] + 1;
+    const int nsplit = bd_fd_nsplit(total);
+    if (split >= nsplit) return;
+    const int lc = (total + nsplit - 1) / nsplit;
+    const int t0 = split * lc;
+    int t1 = t0 + lc;
+    if (t1 > total) t1 = total;
+    const int len = t1 - t0;
+    if (len <= 0) return;
+
+    const int kv_dim = n_kv_heads * head_dim;
+    const int hd4 = head_dim >> 2;
+    extern __shared__ __align__(16) float fg_sm[];
+    float* sc = fg_sm;                      // [G][chunk_max]
+    float* red = sc + G * chunk_max;        // [4][G][head_dim]
+    __shared__ float s_max[G], s_sum[G];
+
+    const int slot = slots[b];
+    const float* Kc = k_tab[slot] + static_cast<int64_t>(kvh) * head_dim;
+    const float* Vc = v_tab[slot] + static_cast<int64_t>(kvh) * head_dim;
+    const float* qg = Q + (static_cast<int64_t>(b) * n_heads + static_cast<int64_t>(kvh) * G) * head_dim;
+
+    float4 qv[G][NV];
+#pragma unroll
+    for (int g = 0; g < G; ++g)
+#pragma unroll
+        for (int v = 0; v < NV; ++v) {
+            const int d4 = lane + 32 * v;
+            qv[g][v] = d4 < hd4 ? __ldg(reinterpret_cast<const float4*>(qg + g * head_dim) + d4)
+                                : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+
+    // 1) q·k
+    for (int tb = warp * BD_FG_U; tb < len; tb += 4 * BD_FG_U) {
+        float4 kk[BD_FG_U][NV];
+#pragma unroll
+        for (int u = 0; u < BD_FG_U; ++u)
+#pragma unroll
+            for (int v = 0; v < NV; ++v) {
+                const int d4 = lane + 32 * v;
+                kk[u][v] = (tb + u < len && d4 < hd4)
+                               ? __ldg(reinterpret_cast<const float4*>(Kc + static_cast<int64_t>(t0 + tb + u) * kv_dim) + d4)
+                               : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+#pragma unroll
+        for (int u = 0; u < BD_FG_U; ++u) {
+            float dot[G];
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                float s = 0.0f;
+#pragma unroll
+                for (int v = 0; v < NV; ++v)
+                    s += qv[g][v].x * kk[u][v].x + qv[g][v].y * kk[u][v].y + qv[g][v].z * kk[u][v].z +
+                         qv[g][v].w * kk[u][v].w;
+                dot[g] = s;
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                for (int g = 0; g < G; ++g) dot[g] += __shfl_xor_sync(0xFFFFFFFFu, dot[g], o);
+            if (lane == 0 && tb + u < len) {
+#pragma unroll
+                for (int g = 0; g < G; ++g) sc[g * chunk_max + tb + u] = dot[g] * scale;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2) softmax куска: варпа на голову
+    for (int g = warp; g < G; g += 4) {
+        float* s = sc + g * chunk_max;
+        float m = -FLT_MAX;
+        for (int t = lane; t < len; t += 32) m = fmaxf(m, s[t]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+        float sum = 0.0f;
+        for (int t = lane; t < len; t += 32) {
+            const float e = expf(s[t] - m);
+            s[t] = e;
+            sum += e;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
+        if (lane == 0) { s_max[g] = m; s_sum[g] = sum; }
+    }
+    __syncthreads();
+
+    // 3) p·V: варпа — позиции warp*U + 4U*i .. ; нить — float4 по d
+    {
+        float4 acc[G][NV];
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int v = 0; v < NV; ++v) acc[g][v] = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int tb = warp * BD_FG_U; tb < len; tb += 4 * BD_FG_U) {
+            float4 vv[BD_FG_U][NV];
+#pragma unroll
+            for (int u = 0; u < BD_FG_U; ++u)
+#pragma unroll
+                for (int v = 0; v < NV; ++v) {
+                    const int d4 = lane + 32 * v;
+                    vv[u][v] = (tb + u < len && d4 < hd4)
+                                   ? __ldg(reinterpret_cast<const float4*>(Vc + static_cast<int64_t>(t0 + tb + u) * kv_dim) + d4)
+                                   : make_float4(0.f, 0.f, 0.f, 0.f);
+                }
+#pragma unroll
+            for (int u = 0; u < BD_FG_U; ++u) {
+                if (tb + u >= len) break;
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float p = sc[g * chunk_max + tb + u];
+#pragma unroll
+                    for (int v = 0; v < NV; ++v) {
+                        acc[g][v].x += p * vv[u][v].x;
+                        acc[g][v].y += p * vv[u][v].y;
+                        acc[g][v].z += p * vv[u][v].z;
+                        acc[g][v].w += p * vv[u][v].w;
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int v = 0; v < NV; ++v) {
+                const int d4 = lane + 32 * v;
+                if (d4 < hd4) reinterpret_cast<float4*>(red + (warp * G + g) * head_dim)[d4] = acc[g][v];
+            }
+    }
+    __syncthreads();
+    for (int i = tid; i < G * head_dim; i += 128) {
+        const int g = i / head_dim, d = i - g * head_dim;
+        const float o = red[(0 * G + g) * head_dim + d] + red[(1 * G + g) * head_dim + d] +
+                        red[(2 * G + g) * head_dim + d] + red[(3 * G + g) * head_dim + d];
+        const int64_t pidx = (static_cast<int64_t>(b) * max_splits + split) * n_heads + kvh * G + g;
+        pO[pidx * head_dim + d] = o;
+    }
+    if (tid < G) {
+        const int64_t pidx = (static_cast<int64_t>(b) * max_splits + split) * n_heads + kvh * G + tid;
+        pM[pidx] = s_max[tid];
+        pL[pidx] = s_sum[tid];
+    }
+}
+
+template <int G, int NV>
+void bd_launch_flash_group_nv(dim3 grid, int smem, cudaStream_t s, const float* Q, const float* const* kt,
+                              const float* const* vt, const int* slots, const int* pos, float* pO, float* pL,
+                              float* pM, int nh, int nkv, int hd, int splits, int chunk_max, float scale) {
+    static int attr = 0;
+    if (smem > 48 * 1024 && smem > attr) {
+        cudaFuncSetAttribute(bd_flash_group_kernel<G, NV>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        attr = smem;
+    }
+    bd_flash_group_kernel<G, NV><<<grid, 128, smem, s>>>(Q, kt, vt, slots, pos, pO, pL, pM, nh, nkv, hd, splits,
+                                                         chunk_max, scale);
+}
+
+template <int G>
+void bd_launch_flash_group(dim3 grid, int smem, cudaStream_t s, const float* Q, const float* const* kt,
+                           const float* const* vt, const int* slots, const int* pos, float* pO, float* pL,
+                           float* pM, int nh, int nkv, int hd, int splits, int chunk_max, float scale) {
+    if (hd <= 128)
+        bd_launch_flash_group_nv<G, 1>(grid, smem, s, Q, kt, vt, slots, pos, pO, pL, pM, nh, nkv, hd, splits, chunk_max, scale);
+    else
+        bd_launch_flash_group_nv<G, 2>(grid, smem, s, Q, kt, vt, slots, pos, pO, pL, pM, nh, nkv, hd, splits, chunk_max, scale);
 }
 
 ATEN_CUDA_API int batch_flash_num_splits(int max_seq) { return bd_fd_nsplit(max_seq); }
 
-ATEN_CUDA_API bool launch_batch_flash_decode(
+ATEN_CUDA_API bool launch_batch_flash_decode_xh(
     const float* Q, const float* const* d_k_tab, const float* const* d_v_tab,
     const int* d_slots, const int* d_pos, float* O, float* pO, float* pL, float* pM,
-    int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale,
+    int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale, void* xh,
     cudaStream_t stream) {
+    __half* Oh = static_cast<__half*>(xh);
     if (head_dim < 1 || head_dim > BD_HD_MAX || B < 1) return false;
     const int splits = batch_flash_num_splits(max_seq);
     const int ns_full = bd_fd_nsplit(max_seq);
     int chunk_max = (max_seq + ns_full - 1) / ns_full;   // длиннейший кусок при total <= max_seq
     if (chunk_max < BD_KV_CHUNK) chunk_max = BD_KV_CHUNK;
     const int block = 128;
+    // Группа q-голов одной kv-головы — одним блоком (K и V читаются один раз);
+    // PT_NO_FLASH_GROUP=1 — прежнее ядро (блок на q-голову).
+    static const bool no_group = [] {
+        const char* e = std::getenv("PT_NO_FLASH_GROUP");
+        return e && e[0] == '1';
+    }();
+    const int G = n_kv_heads > 0 ? n_heads / n_kv_heads : 0;
+    if (!no_group && G >= 1 && G <= BD_FG_MAX && G * n_kv_heads == n_heads && (head_dim % 4) == 0 && head_dim <= 256) {
+        dim3 gg(splits, n_kv_heads, B);
+        const int smg = (G * chunk_max + 4 * G * head_dim) * sizeof(float);
+        switch (G) {
+#define BD_FG(n) case n: bd_launch_flash_group<n>(gg, smg, stream, Q, d_k_tab, d_v_tab, d_slots, d_pos, pO, pL, pM, \
+                                                  n_heads, n_kv_heads, head_dim, splits, chunk_max, scale); break;
+            BD_FG(1) BD_FG(2) BD_FG(3) BD_FG(4) BD_FG(5) BD_FG(6) BD_FG(7) BD_FG(8)
+#undef BD_FG
+        }
+        dim3 g2(n_heads, B);
+        bd_flash_reduce_kernel<<<g2, block, splits * sizeof(float), stream>>>(pO, pL, pM, d_pos, O, n_heads,
+                                                                               head_dim, splits, Oh);
+        return true;
+    }
     dim3 g1(splits, n_heads, B);
     const int sm1 = (head_dim + chunk_max + (block / 32) * head_dim) * sizeof(float);
     if (sm1 > 48 * 1024) {
@@ -1317,8 +1988,17 @@ ATEN_CUDA_API bool launch_batch_flash_decode(
         splits, chunk_max, scale);
     dim3 g2(n_heads, B);
     bd_flash_reduce_kernel<<<g2, block, splits * sizeof(float), stream>>>(
-        pO, pL, pM, d_pos, O, n_heads, head_dim, splits);
+        pO, pL, pM, d_pos, O, n_heads, head_dim, splits, Oh);
     return true;
+}
+
+ATEN_CUDA_API bool launch_batch_flash_decode(
+    const float* Q, const float* const* d_k_tab, const float* const* d_v_tab,
+    const int* d_slots, const int* d_pos, float* O, float* pO, float* pL, float* pM,
+    int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale,
+    cudaStream_t stream) {
+    return launch_batch_flash_decode_xh(Q, d_k_tab, d_v_tab, d_slots, d_pos, O, pO, pL, pM, B, n_heads, n_kv_heads,
+                                        head_dim, max_seq, scale, nullptr, stream);
 }
 
 // ----------------------------------------------------------------------------
@@ -1328,53 +2008,83 @@ ATEN_CUDA_API bool launch_batch_flash_decode(
 // строку можно было отдать и в выборку с температурой). argmax без NaN,
 // при равенстве — меньший индекс; все NaN / -inf → -1.
 // ----------------------------------------------------------------------------
-__global__ void bd_penalty_argmax_kernel(float* __restrict__ logits, int V,
-                                         const int* __restrict__ pen_tok,
-                                         const int* __restrict__ pen_cnt,
-                                         const float* __restrict__ pen, int pen_max,
-                                         int* __restrict__ out) {
-    const int b = blockIdx.x, tid = threadIdx.x;
+// Штраф повторов и argmax в два шага: части словаря — по блокам (штраф
+// применяет блок, чья часть содержит токен), затем сведение частей. Правило то
+// же, что у прежнего ядра на один блок: NaN пропускаются, при равенстве —
+// меньший номер, наибольшее -inf (или пусто) — -1.
+constexpr int BD_AM_PARTS = 96;
+
+__device__ __forceinline__ bool bd_am_better(float ov, int oi, float mv, int mi) {
+    return oi >= 0 && (mi < 0 || ov > mv || (ov == mv && oi < mi));
+}
+
+__global__ void bd_penalty_argmax_part_kernel(float* __restrict__ logits, int V,
+                                              const int* __restrict__ pen_tok,
+                                              const int* __restrict__ pen_cnt,
+                                              const float* __restrict__ pen, int pen_max,
+                                              float* __restrict__ pv, int* __restrict__ pi) {
+    const int part = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    const int per = (V + gridDim.x - 1) / gridDim.x;
+    const int i0 = part * per;
+    int i1 = i0 + per;
+    if (i1 > V) i1 = V;
     float* row = logits + static_cast<int64_t>(b) * V;
     const float p = pen[b];
     const int cnt = pen_cnt[b];
     if (p > 1.0f) {
         for (int i = tid; i < cnt; i += blockDim.x) {
             const int t = pen_tok[b * pen_max + i];
-            if (t >= 0 && t < V) {
+            if (t >= i0 && t < i1) {
                 const float l = row[t];
                 row[t] = l > 0.0f ? l / p : l * p;
             }
         }
     }
     __syncthreads();
-
     float best = 0.0f;
     int bi = -1;
-    for (int i = tid; i < V; i += blockDim.x) {
+    for (int i = i0 + tid; i < i1; i += blockDim.x) {
         const float v = row[i];
         if (isnan(v)) continue;
         if (bi < 0 || v > best) { best = v; bi = i; }
     }
-    __shared__ float sv[1024];
-    __shared__ int si[1024];
-    sv[tid] = best;
-    si[tid] = bi;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            const int oi = si[tid + s];
-            const float ov = sv[tid + s];
-            const int mi = si[tid];
-            if (oi >= 0 && (mi < 0 || ov > sv[tid] || (ov == sv[tid] && oi < mi))) {
-                sv[tid] = ov;
-                si[tid] = oi;
-            }
-        }
-        __syncthreads();
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+        if (bd_am_better(ov, oi, best, bi)) { best = ov; bi = oi; }
     }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) { sv[warp] = best; si[warp] = bi; }
+    __syncthreads();
     if (tid == 0) {
-        int r = si[0];
-        if (r >= 0 && sv[0] == __int_as_float(0xff800000)) r = -1;
+        float bv = sv[0];
+        int bx = si[0];
+        for (int w = 1; w < static_cast<int>(blockDim.x >> 5); ++w)
+            if (bd_am_better(sv[w], si[w], bv, bx)) { bv = sv[w]; bx = si[w]; }
+        pv[b * gridDim.x + part] = bv;
+        pi[b * gridDim.x + part] = bx;
+    }
+}
+
+__global__ void bd_argmax_reduce_kernel(const float* __restrict__ pv, const int* __restrict__ pi, int parts,
+                                        int* __restrict__ out) {
+    const int b = blockIdx.x, lane = threadIdx.x;
+    float best = 0.0f;
+    int bi = -1;
+    for (int k = lane; k < parts; k += 32)
+        if (bd_am_better(pv[b * parts + k], pi[b * parts + k], best, bi)) { best = pv[b * parts + k]; bi = pi[b * parts + k]; }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+        if (bd_am_better(ov, oi, best, bi)) { best = ov; bi = oi; }
+    }
+    if (lane == 0) {
+        int r = bi;
+        if (r >= 0 && best == __int_as_float(0xff800000)) r = -1;
         out[b] = r;
     }
 }
@@ -1382,8 +2092,19 @@ __global__ void bd_penalty_argmax_kernel(float* __restrict__ logits, int V,
 ATEN_CUDA_API void launch_batch_penalty_argmax(float* logits, int B, int V, const int* d_pen_tok,
                                                const int* d_pen_cnt, const float* d_pen,
                                                int pen_max, int* d_out, cudaStream_t stream) {
-    bd_penalty_argmax_kernel<<<B, 1024, 0, stream>>>(logits, V, d_pen_tok, d_pen_cnt, d_pen,
-                                                    pen_max, d_out);
+    // буфер частей (вне CUDA Graph: argmax запускается после графа шага)
+    static float* pv = nullptr;
+    static int* pi = nullptr;
+    static int cap = 0;
+    if (B * BD_AM_PARTS > cap) {
+        if (pv) { cudaFree(pv); cudaFree(pi); }
+        cap = B * BD_AM_PARTS;
+        cudaMalloc(&pv, cap * sizeof(float));
+        cudaMalloc(&pi, cap * sizeof(int));
+    }
+    bd_penalty_argmax_part_kernel<<<dim3(BD_AM_PARTS, B), 256, 0, stream>>>(logits, V, d_pen_tok, d_pen_cnt, d_pen,
+                                                                           pen_max, pv, pi);
+    bd_argmax_reduce_kernel<<<B, 32, 0, stream>>>(pv, pi, BD_AM_PARTS, d_out);
 }
 
 // ============================================================================

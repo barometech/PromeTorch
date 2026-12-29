@@ -37,6 +37,9 @@ enum : int {
     QT_Q4_K = 12,
     QT_Q5_K = 13,
     QT_Q6_K = 14,
+    // Q6_K, суперблок дополнен до 212 байт (копия весов для декода,
+    // launch_q6k_pad): все слова выровнены по 4, значения те же.
+    QT_Q6_KP = 78,
 };
 
 // Байт на суперблок из 256 значений (0 — тип не поддержан).
@@ -48,6 +51,7 @@ PT_QB_HDC int sb_bytes(int qt) {
         case QT_Q4_K: return 144;
         case QT_Q5_K: return 176;
         case QT_Q6_K: return 210;
+        case QT_Q6_KP: return 212;
         default:      return 0;
     }
 }

@@ -377,6 +377,10 @@ struct QuantizedWeight {
     int64_t total_bytes = 0;
     uint32_t quant_type = 0;      // gguf::GGML_TYPE_Q4_K or Q6_K
     bool valid = false;
+    // Копия для ядер декода в другой раскладке (Q6_K: суперблок 212 байт,
+    // at::cuda::kQuantTypeQ6KPadded), nullptr — нет; заводит и освобождает батч.
+    void* gpu_dec = nullptr;
+    int64_t dec_stride = 0;
 
     bool is_q4k() const { return quant_type == 12; }  // GGML_TYPE_Q4_K
     bool is_q6k() const { return quant_type == 14; }  // GGML_TYPE_Q6_K
@@ -3769,11 +3773,14 @@ public:
         float* logits = nullptr;
         float* tmp = nullptr;
         void* xh = nullptr;        // fp16 [ceil16(S), max K]
+        void* xh2 = nullptr;       // fp16 [intermediate]: выход SiLU при B = 1 (вход down)
         float* ws = nullptr;       // части split-K
         int64_t ws_floats = 0;
         float* fd_O = nullptr;
         float* fd_L = nullptr;
         float* fd_M = nullptr;
+        std::vector<QuantizedWeight*> q6pad;   // веса с копией Q6_K-212 (gpu_dec)
+        size_t q6pad_bytes = 0;
         cudaStream_t stream = nullptr;
         std::vector<cudaGraphExec_t> graphs;   // по B
         std::vector<int> warm;                 // прогонов без графа по B
@@ -3977,6 +3984,7 @@ public:
         const int64_t maxK = std::max<int64_t>({H, q_dim, inter});
         const int64_t Spad = (S + 15) / 16 * 16;
         dm(bs.xh, Spad * maxK * 2);
+        dm(bs.xh2, inter * 2);
         int64_t wsf = 0;
         for (auto kn : {std::pair<int64_t, int64_t>{H, q_dim}, {H, kv_dim}, {q_dim, H},
                         {H, inter}, {inter, H}, {H, V}})
@@ -4001,12 +4009,15 @@ public:
         at::cuda::batched_quant_init();
         invalidate_graph();
         legacy_graph_slot_ = -1;
+        q6k_pad_all_();
         batch_self_check_();
         b1_batched_ = b1_auto_();
         bs.ready = true;
         std::cout << "[Batch] " << S << " slots x " << ctx << " positions, KV cache "
                   << ((S * per_slot) >> 20) << " MB; single request: "
-                  << (b1_batched_ ? "batch kernels" : "legacy decode") << std::endl;
+                  << (b1_batched_ ? "batch kernels" : "legacy decode");
+        if (bs.q6pad_bytes) std::cout << "; Q6_K decode copies " << (bs.q6pad_bytes >> 20) << " MB";
+        std::cout << std::endl;
         return S;
 #else
         (void)H; (void)nh; (void)hd; (void)q_dim; (void)inter;
@@ -4278,12 +4289,15 @@ private:
 #ifdef PT_BATCH_DECODE
     // y (=|+=) W x для B строк; R != nullptr — y = R + W x (R может быть y).
     // x_half — в bs.xh уже лежит x в fp16. Возвращает, лежит ли x в bs.xh после вызова.
+    // xh_in — x в fp16 в другом буфере (вместо bs.xh; тогда x_half = true).
     bool bmm_(const QuantizedWeight& qw, const Tensor& fw, const float* x, bool x_half, float* y,
-              int64_t K, int64_t N, int B, bool acc, cudaStream_t s, const float* R = nullptr) {
+              int64_t K, int64_t N, int B, bool acc, cudaStream_t s, const float* R = nullptr,
+              const void* xh_in = nullptr) {
         auto& bs = batch_;
         if (qw.cols == K && qw.rows == N && bq_type_ok_(qw)) {
             if (!x_half) at::cuda::launch_batch_x_to_half(x, bs.xh, B, static_cast<int>(K), s);
-            if (at::cuda::launch_batched_quant_matmul_res(qw.quant_type, qw.gpu_data, qw.row_stride_bytes, bs.xh,
+            if (at::cuda::launch_batched_quant_matmul_res(dec_type_(qw), dec_data_(qw), dec_stride_(qw),
+                                                          xh_in ? xh_in : bs.xh,
                                                           y, R ? R : (acc ? y : nullptr), bs.ws, bs.ws_floats, B,
                                                           static_cast<int>(K), static_cast<int>(N), s))
                 return true;
@@ -4304,6 +4318,73 @@ private:
             }
         }
         return x_half;
+    }
+
+    // B = 1: две матрицы одной формы с общим x (уже в bs.xh в fp16) — одним
+    // запуском; выходы побитово как у двух bmm_. false — не подходит (ничего не запущено).
+    bool pair1_(const QuantizedWeight& a, const QuantizedWeight& b, int64_t K, int64_t N, float* ya, float* yb,
+                cudaStream_t s) {
+        auto& bs = batch_;
+        if (dec_type_(a) != dec_type_(b) || dec_stride_(a) != dec_stride_(b)) return false;
+        if (a.cols != K || a.rows != N || b.cols != K || b.rows != N || !bq_type_ok_(a) || !bq_type_ok_(b))
+            return false;
+        return at::cuda::launch_quant_gemv1_pair(dec_type_(a), dec_data_(a), dec_data_(b), dec_stride_(a), bs.xh, ya,
+                                                 yb, bs.ws, bs.ws_floats, static_cast<int>(K), static_cast<int>(N), s);
+    }
+
+    // B = 1: gate, up и SiLU одним запуском; выход SiLU — bs.silu и fp16 в bs.xh2.
+    bool pair1_silu_(const QuantizedWeight& a, const QuantizedWeight& b, int64_t K, int64_t N, cudaStream_t s) {
+        auto& bs = batch_;
+        if (!bs.xh2 || dec_type_(a) != dec_type_(b) || dec_stride_(a) != dec_stride_(b)) return false;
+        if (a.cols != K || a.rows != N || b.cols != K || b.rows != N || !bq_type_ok_(a) || !bq_type_ok_(b))
+            return false;
+        return at::cuda::launch_quant_gemv1_pair_silu(dec_type_(a), dec_data_(a), dec_data_(b), dec_stride_(a), bs.xh,
+                                                      bs.gate, bs.up, bs.silu, bs.xh2, config.ffn_gelu, bs.ws,
+                                                      bs.ws_floats, static_cast<int>(K), static_cast<int>(N), s);
+    }
+
+    // Вес для ядер декода: копия в раскладке декода (Q6_K-212), если есть.
+    static uint32_t dec_type_(const QuantizedWeight& q) {
+        return q.gpu_dec ? at::cuda::kQuantTypeQ6KPadded : q.quant_type;
+    }
+    static const void* dec_data_(const QuantizedWeight& q) { return q.gpu_dec ? q.gpu_dec : q.gpu_data; }
+    static int64_t dec_stride_(const QuantizedWeight& q) { return q.gpu_dec ? q.dec_stride : q.row_stride_bytes; }
+
+    // Копии Q6_K с суперблоком 212 байт для ядер декода: слова выровнены по 4 —
+    // одна загрузка на слово вместо двух по 2 байта; значения и порядок счёта те
+    // же (результат побитово тот же). Только с ядром mma и при свободной памяти
+    // с запасом 1 ГБ; PT_NO_Q6K_PAD=1 — без копий.
+    void q6k_pad_all_() {
+        static const bool off = [] {
+            const char* e = std::getenv("PT_NO_Q6K_PAD");
+            return e && e[0] == '1';
+        }();
+        if (off || !use_cuda_ || !use_quant_gemv_ || !at::cuda::batched_quant_mma_available()) return;
+        auto& bs = batch_;
+        auto pad = [&](QuantizedWeight& q) {
+            if (!q.valid || !q.gpu_data || !q.is_q6k() || q.gpu_dec || q.cols % 256 != 0) return;
+            const int nsb = static_cast<int>(q.cols / 256);
+            const int64_t stride = static_cast<int64_t>(nsb) * 212;
+            const size_t bytes = static_cast<size_t>(q.rows) * static_cast<size_t>(stride);
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < bytes + (static_cast<size_t>(1) << 30)) return;
+            void* p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess) {
+                cudaGetLastError();
+                return;
+            }
+            at::cuda::launch_q6k_pad(q.gpu_data, q.row_stride_bytes, p, q.rows, nsb, nullptr);
+            q.gpu_dec = p;
+            q.dec_stride = stride;
+            bs.q6pad.push_back(&q);
+            bs.q6pad_bytes += bytes;
+        };
+        for (auto& L : layers)
+            for (QuantizedWeight* q : {&L.q_attn_q, &L.q_attn_k, &L.q_attn_v, &L.q_attn_output, &L.q_ffn_gate,
+                                       &L.q_ffn_up, &L.q_ffn_down})
+                pad(*q);
+        pad(q_output_weight);
+        cudaDeviceSynchronize();
     }
 
     // Шаг для B >= 2 строк (порядок операций — как в forward_decode).
@@ -4336,8 +4417,10 @@ private:
             at::cuda::launch_batch_rms_norm_half(x, layer.attn_norm.data_ptr<float>(), bs.normed, bs.xh, B,
                                                  static_cast<int>(H), eps, add_one, s);
             bool xh = bmm_(layer.q_attn_q, layer.attn_q, bs.normed, true, bs.q, H, q_dim, B, false, s);
-            xh = bmm_(layer.q_attn_k, layer.attn_k, bs.normed, xh, bs.k, H, kv_dim, B, false, s);
-            bmm_(layer.q_attn_v, layer.attn_v, bs.normed, xh, bs.v, H, kv_dim, B, false, s);
+            if (!(B == 1 && xh && pair1_(layer.q_attn_k, layer.q_attn_v, H, kv_dim, bs.k, bs.v, s))) {
+                xh = bmm_(layer.q_attn_k, layer.attn_k, bs.normed, xh, bs.k, H, kv_dim, B, false, s);
+                bmm_(layer.q_attn_v, layer.attn_v, bs.normed, xh, bs.v, H, kv_dim, B, false, s);
+            }
             if (layer.attn_q_bias.defined()) {
                 at::cuda::launch_batch_bias_add(bs.q, layer.attn_q_bias.data_ptr<float>(), B,
                                                 static_cast<int>(q_dim), s);
@@ -4356,17 +4439,18 @@ private:
                 config.layer_rope_freq_base(i), eps, add_one, config.rope_neox,
                 config.layer_rope_scale(i), s);
 
-            if (!at::cuda::launch_batch_flash_decode(
+            // выход внимания — сразу и в fp16 (bs.xh): вход умножения o без перевода
+            if (!at::cuda::launch_batch_flash_decode_xh(
                 bs.q, const_cast<const float* const*>(bs.d_k_tab + i * bs.S),
                 const_cast<const float* const*>(bs.d_v_tab + i * bs.S), d_slots, d_pos, bs.attn,
                 bs.fd_O, bs.fd_L, bs.fd_M, B, static_cast<int>(nh), static_cast<int>(nkv),
-                static_cast<int>(hd), static_cast<int>(bs.ctx), scale, s))
+                static_cast<int>(hd), static_cast<int>(bs.ctx), scale, bs.xh, s))
                 throw std::runtime_error("batch flash-decode: head_dim > 256");
 
             if (!layer.post_attention_norm.defined()) {
-                bmm_(layer.q_attn_output, layer.attn_output, bs.attn, false, bs.h, q_dim, H, B, false, s, x);
+                bmm_(layer.q_attn_output, layer.attn_output, bs.attn, true, bs.h, q_dim, H, B, false, s, x);
             } else {
-                bmm_(layer.q_attn_output, layer.attn_output, bs.attn, false, bs.attn_proj, q_dim, H, B,
+                bmm_(layer.q_attn_output, layer.attn_output, bs.attn, true, bs.attn_proj, q_dim, H, B,
                      false, s);
                 at::cuda::launch_rms_norm(bs.attn_proj, layer.post_attention_norm.data_ptr<float>(),
                                           bs.attn_proj, B, static_cast<int>(H), eps, add_one, s);
@@ -4375,15 +4459,24 @@ private:
 
             at::cuda::launch_batch_rms_norm_half(bs.h, layer.ffn_norm.data_ptr<float>(), bs.normed, bs.xh, B,
                                                  static_cast<int>(H), eps, add_one, s);
-            xh = bmm_(layer.q_ffn_gate, layer.ffn_gate, bs.normed, true, bs.gate, H, inter, B, false, s);
-            bmm_(layer.q_ffn_up, layer.ffn_up, bs.normed, xh, bs.up, H, inter, B, false, s);
-            at::cuda::launch_batch_silu_mul_half(bs.gate, bs.up, bs.silu, bs.xh, B, inter, config.ffn_gelu, s);
+            // B = 1: gate, up и SiLU одним запуском (выход SiLU в fp16 — в bs.xh2)
+            const bool silu1 = B == 1 && pair1_silu_(layer.q_ffn_gate, layer.q_ffn_up, H, inter, s);
+            if (!silu1) {
+                if (!(B == 1 && pair1_(layer.q_ffn_gate, layer.q_ffn_up, H, inter, bs.gate, bs.up, s))) {
+                    xh = bmm_(layer.q_ffn_gate, layer.ffn_gate, bs.normed, true, bs.gate, H, inter, B, false, s);
+                    bmm_(layer.q_ffn_up, layer.ffn_up, bs.normed, xh, bs.up, H, inter, B, false, s);
+                }
+                at::cuda::launch_batch_silu_mul_half(bs.gate, bs.up, bs.silu, bs.xh, B, inter, config.ffn_gelu, s);
+            }
+            const void* down_xh = silu1 ? bs.xh2 : nullptr;
 
             const int next = 1 - cur;
             if (!layer.post_ffw_norm.defined()) {
-                bmm_(layer.q_ffn_down, layer.ffn_down, bs.silu, true, bs.x[next], inter, H, B, false, s, bs.h);
+                bmm_(layer.q_ffn_down, layer.ffn_down, bs.silu, true, bs.x[next], inter, H, B, false, s, bs.h,
+                     down_xh);
             } else {
-                bmm_(layer.q_ffn_down, layer.ffn_down, bs.silu, true, bs.down, inter, H, B, false, s);
+                bmm_(layer.q_ffn_down, layer.ffn_down, bs.silu, true, bs.down, inter, H, B, false, s, nullptr,
+                     down_xh);
                 at::cuda::launch_rms_norm(bs.down, layer.post_ffw_norm.data_ptr<float>(), bs.down, B,
                                           static_cast<int>(H), eps, add_one, s);
                 at::cuda::launch_add(bs.h, bs.down, bs.x[next], B * H, s);
@@ -4610,7 +4703,14 @@ private:
         fh(bs.h_io); fh(bs.h_argmax); fh(bs.h_pen_tok); fh(bs.h_pen_cnt); fh(bs.h_pen); fh(bs.h_row);
         f(bs.x[0]); f(bs.x[1]); f(bs.normed); f(bs.q); f(bs.k); f(bs.v); f(bs.attn);
         f(bs.attn_proj); f(bs.h); f(bs.gate); f(bs.up); f(bs.silu); f(bs.down); f(bs.logits); f(bs.tmp);
-        f(bs.xh); f(bs.ws); f(bs.fd_O); f(bs.fd_L); f(bs.fd_M);
+        f(bs.xh); f(bs.xh2); f(bs.ws); f(bs.fd_O); f(bs.fd_L); f(bs.fd_M);
+        for (QuantizedWeight* q : bs.q6pad) {
+            if (q->gpu_dec) cudaFree(q->gpu_dec);
+            q->gpu_dec = nullptr;
+            q->dec_stride = 0;
+        }
+        bs.q6pad.clear();
+        bs.q6pad_bytes = 0;
         if (bs.stream) { cudaStreamDestroy(bs.stream); bs.stream = nullptr; }
         bs.ws_floats = 0;
         bs.last_logits = nullptr;
