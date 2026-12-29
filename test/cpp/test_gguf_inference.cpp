@@ -1451,6 +1451,39 @@ TEST(GgufInferenceOnCuda, PrefillInPartsMatchesWhole) {
     std::remove(path.c_str());
 }
 
+// Длинный промпт (куски больше 64 токенов): целиком и кусками по 40 и 70 —
+// побитово одинаково, только если префилл любой длины идёт батчевым ядром
+// (PT_BATCH_PREFILL_ALL=1); по умолчанию куски больше 64 идут HGEMM, чьи строки
+// зависят от размера куска, — тогда тест пропускается (PT_TEST_LONG_PREFILL=1 —
+// всё равно проверить).
+TEST(GgufInferenceOnCuda, LongPrefillInPartsMatchesWhole) {
+    if (!have_cuda_device()) GTEST_SKIP() << "no CUDA device";
+    auto on = [](const char* n) { const char* e = std::getenv(n); return e && e[0] == '1'; };
+    if (!on("PT_BATCH_PREFILL_ALL") && !on("PT_TEST_LONG_PREFILL"))
+        GTEST_SKIP() << "prompts > 64 tokens go through HGEMM (PT_BATCH_PREFILL_ALL=0)";
+    const Spec s = cuda_spec();
+    const std::string path = temp_path("cuda_long");
+    write_llama(s, path);
+    tio::GGUFModel m;
+    m.load(path);
+    m.to_cuda();
+    m.load_quantized_to_cuda();
+    ASSERT_TRUE(m.batch_decode_supported());
+    ASSERT_EQ(m.batch_init(2, 256), 2);
+    std::vector<int64_t> P;
+    for (int i = 0; i < 150; ++i) P.push_back((i * 53 + 7) % s.V);
+    const std::vector<float> want = row_of(m.batch_prefill(1, P), s.V);
+    for (int64_t lim : {40, 70}) {
+        m.batch_slot_reset(0);
+        at::Tensor lg;
+        int64_t pos = 0;
+        do pos = m.batch_prefill_part(0, P, pos, lim, &lg);
+        while (pos < static_cast<int64_t>(P.size()));
+        ASSERT_EQ(std::memcmp(row_of(lg, s.V).data(), want.data(), s.V * sizeof(float)), 0) << "limit " << lim;
+    }
+    std::remove(path.c_str());
+}
+
 // Только тесты на видеокарте (остальные идут в gguf_inference_tests); свой
 // --gtest_filter сильнее.
 int main(int argc, char** argv) {
