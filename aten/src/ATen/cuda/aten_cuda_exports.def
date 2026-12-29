@@ -151,11 +151,15 @@ EXPORTS
 ?launch_batch_bias_add@cuda@at@@YAXPEAMPEBMHHPEAUCUstream_st@@@Z
 ?launch_batch_embedding@cuda@at@@YAXPEBMPEAMPEBHHHPEAUCUstream_st@@@Z
 ?launch_batch_flash_decode@cuda@at@@YA_NPEBMPEBQEBM1PEBH2PEAM333HHHHHMPEAUCUstream_st@@@Z
+?launch_batch_flash_decode_xh@cuda@at@@YA_NPEBMPEBQEBM1PEBH2PEAM333HHHHHMPEAXPEAUCUstream_st@@@Z
 ?launch_batch_penalty_argmax@cuda@at@@YAXPEAMHHPEBH1PEBMHPEAHPEAUCUstream_st@@@Z
 ?launch_batch_qknorm_rope_kvwrite@cuda@at@@YAXPEAM0PEBM11PEBQEAM2PEBH3HHHHMM_N4MPEAUCUstream_st@@@Z
 ?launch_batch_x_to_half@cuda@at@@YAXPEBMPEAXHHPEAUCUstream_st@@@Z
 ?launch_batched_quant_matmul@cuda@at@@YA_NIPEBX_J0PEAM21HHH_NPEAUCUstream_st@@@Z
 ?launch_batched_quant_matmul_res@cuda@at@@YA_NIPEBX_J0PEAMPEBM21HHHPEAUCUstream_st@@@Z
+?launch_quant_gemv1_pair@cuda@at@@YA_NIPEBX0_J0PEAM2PEBM1HHPEAUCUstream_st@@@Z
+?launch_quant_gemv1_pair_silu@cuda@at@@YA_NIPEBX0_J0PEAM22PEAX_NPEBM1HHPEAUCUstream_st@@@Z
+?launch_q6k_pad@cuda@at@@YAXPEBX_JPEAX1HPEAUCUstream_st@@@Z
 ?launch_batch_rms_norm_half@cuda@at@@YAXPEBM0PEAMPEAXHHM_NPEAUCUstream_st@@@Z
 ?launch_batch_silu_mul_half@cuda@at@@YAXPEBM0PEAMPEAXH_J_NPEAUCUstream_st@@@Z
 ?launch_dequant_rows_to_fp16@cuda@at@@YA_NIPEBX_JPEAXHHPEAUCUstream_st@@@Z

@@ -906,6 +906,28 @@ ATEN_CUDA_API bool launch_batched_quant_matmul_res(
     uint32_t qtype, const void* W, int64_t row_stride_bytes,
     const void* xh, float* Y, const float* R, float* workspace, int64_t workspace_floats,
     int B, int K, int N, cudaStream_t stream = nullptr);
+// Один поток: Y0 = W0·x и Y1 = W1·x одним запуском (две матрицы одного типа и
+// формы [N, K], x — fp16 из launch_batch_x_to_half / launch_batch_rms_norm_half),
+// каждый выход побитово как у launch_batched_quant_matmul_res с B = 1;
+// workspace — тот же, что у него (по нему выбирается число частей split-K).
+// false — тип не поддержан (ничего не запущено).
+ATEN_CUDA_API bool launch_quant_gemv1_pair(uint32_t qtype, const void* W0, const void* W1, int64_t row_stride_bytes,
+                                           const void* xh, float* Y0, float* Y1, const float* workspace,
+                                           int64_t workspace_floats, int K, int N, cudaStream_t stream = nullptr);
+// То же, и ещё S = act(Y0) * Y1 (act — SiLU, gelu — GELU) с fp16-копией Sh: каждый
+// выход побитово как у пары и launch_batch_silu_mul_half (B = 1). Sh не должен
+// совпадать с xh (xh читают до конца запуска). false — не поддержано.
+ATEN_CUDA_API bool launch_quant_gemv1_pair_silu(uint32_t qtype, const void* W0, const void* W1,
+                                                int64_t row_stride_bytes, const void* xh, float* Y0, float* Y1,
+                                                float* S, void* Sh, bool gelu, const float* workspace,
+                                                int64_t workspace_floats, int K, int N, cudaStream_t stream = nullptr);
+// Тип «Q6_K, суперблок 212 байт» (копия весов для декода: слова выровнены по 4,
+// значения и арифметика те же, что у Q6_K — результат побитово тот же).
+constexpr uint32_t kQuantTypeQ6KPadded = 78;
+// Q6_K [rows, nsb суперблоков, src_stride байт на строку] → копия dst с
+// суперблоком 212 байт (строка — nsb * 212 байт). dst — rows * nsb * 212 байт.
+ATEN_CUDA_API void launch_q6k_pad(const void* src, int64_t src_stride, void* dst, int64_t rows, int nsb,
+                                  cudaStream_t stream = nullptr);
 // Префилл: веса GGML (типы batched_quant_supported) → fp16 [N, K] построчно; false — тип не поддержан.
 ATEN_CUDA_API bool launch_dequant_rows_to_fp16(uint32_t qtype, const void* W, int64_t row_stride_bytes,
                                                void* out_fp16, int K, int N, cudaStream_t stream = nullptr);
@@ -935,6 +957,13 @@ ATEN_CUDA_API bool launch_batch_flash_decode(
     const float* Q, const float* const* d_k_tab, const float* const* d_v_tab,
     const int* d_slots, const int* d_pos, float* O, float* pO, float* pL, float* pM,
     int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale,
+    cudaStream_t stream = nullptr);
+// То же, и выход ещё в fp16 в xh [B, n_heads * head_dim] (вход следующего
+// умножения: отдельный перевод не нужен); xh = nullptr — как launch_batch_flash_decode.
+ATEN_CUDA_API bool launch_batch_flash_decode_xh(
+    const float* Q, const float* const* d_k_tab, const float* const* d_v_tab,
+    const int* d_slots, const int* d_pos, float* O, float* pO, float* pL, float* pM,
+    int B, int n_heads, int n_kv_heads, int head_dim, int max_seq, float scale, void* xh,
     cudaStream_t stream = nullptr);
 // Внимание префилла на тензорных ядрах (cuBLAS): Q [S, nh*hd], K/V [T, nkv*hd]
 // (строки 0..T-1, последние S — промпт), past = T - S; swa > 0 — скользящее окно.
