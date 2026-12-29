@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Контакты — Глина</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html">Глина</a>
+  <nav>
+    <a data-testid="nav-home" href="index.html">Главная</a>
+    <a data-testid="nav-catalog" href="catalog.html">Каталог</a>
+    <a data-testid="nav-contacts" href="contacts.html">Контакты</a>
+  </nav>
+  <button type="button" data-testid="theme-toggle" id="theme-toggle">Тема</button>
+</header>
+<main>
+<h1>Контакты</h1>
+<form id="form" novalidate>
+  <label>Имя <input data-testid="contact-name" id="name" type="text"></label>
+  <label>Почта <input data-testid="contact-email" id="email" type="text"></label>
+  <label>Сообщение <textarea data-testid="contact-message" id="message" rows="4"></textarea></label>
+  <button data-testid="contact-submit" type="submit">Отправить</button>
+  <p data-testid="form-error" id="error" hidden>Заполните все поля и укажите верную почту</p>
+  <p data-testid="form-success" id="success" hidden>Спасибо, сообщение принято</p>
+</form>
+<script src="contacts.js"></script>
+</main>
+<footer>Гончарная мастерская «Глина»</footer>
+</body>
+</html>

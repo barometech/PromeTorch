@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Волна — музыка</title>
+<style>
+  :root { --bg: #10141a; --panel: #1a212b; --line: #2a3442; --text: #e8edf3; --dim: #93a1b3; --accent: #4cc2ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 14px 16px; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  h1 { margin: 0; font-size: 20px; flex: 1 1 auto; }
+  main { max-width: 880px; margin: 0 auto; padding: 14px 16px 120px; display: grid; gap: 16px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-width: 0; }
+  h2 { margin: 0 0 10px; font-size: 15px; color: var(--dim); font-weight: 600; }
+  input, select, button { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 0; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row > input { flex: 1 1 140px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  .track { display: grid; grid-template-columns: auto 1fr auto auto; gap: 8px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+  .track:first-child { border-top: 0; }
+  .track .names { min-width: 0; }
+  .track .title, .track .artist { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .track .artist, .plays { color: var(--dim); font-size: 13px; }
+  .playlists li { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; margin-top: 6px; cursor: pointer; }
+  .playlists li[aria-selected="true"] { border-color: var(--accent); }
+  .pl-tracks li { padding: 4px 0; color: var(--dim); }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  footer audio { flex: 1 1 200px; min-width: 0; height: 34px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Волна</h1>
+  <span data-testid="current-user" id="current-user"></span>
+  <form class="row" id="login-form">
+    <input data-testid="login-name" id="login-name" placeholder="Имя" maxlength="30" aria-label="Имя">
+    <button data-testid="login-submit" type="submit">Войти</button>
+  </form>
+</header>
+<main>
+  <section>
+    <h2>Треки</h2>
+    <div class="row">
+      <input data-testid="search" id="search" type="search" placeholder="Поиск по названию и исполнителю" aria-label="Поиск">
+      <select data-testid="genre-filter" id="genre" aria-label="Жанр"><option value="all">Все жанры</option></select>
+    </div>
+    <ul id="tracks"></ul>
+    <p id="empty" hidden>Ничего не найдено.</p>
+  </section>
+  <section id="playlists-box" hidden>
+    <h2>Плейлисты</h2>
+    <form class="row" id="playlist-form">
+      <input data-testid="playlist-title" id="playlist-title" placeholder="Название плейлиста" aria-label="Название плейлиста">
+      <button data-testid="playlist-create" type="submit">Создать</button>
+    </form>
+    <ul class="playlists" id="playlists"></ul>
+    <ul class="pl-tracks" id="playlist-tracks"></ul>
+  </section>
+</main>
+<footer>
+  <span data-testid="now-playing" id="now-playing">Ничего не играет</span>
+  <audio data-testid="player" id="player" controls preload="none"></audio>
+</footer>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const state = { user: null, playlist: null, genres: null };
+
+  async function api(method, path, body) {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (state.user) headers['X-User-Id'] = String(state.user.id);
+    const r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const data = r.status === 204 ? null : await r.json().catch(() => null);
+    return { ok: r.ok, status: r.status, data };
+  }
+
+  function el(tag, attrs, text) {
+    const e = document.createElement(tag);
+    for (const k in attrs || {}) e.setAttribute(k, attrs[k]);
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  async function loadTracks() {
+    const p = new URLSearchParams();
+    const q = $('search').value.trim();
+    if (q) p.set('q', q);
+    if ($('genre').value !== 'all') p.set('genre', $('genre').value);
+    const r = await api('GET', '/api/tracks' + (p.toString() ? '?' + p : ''));
+    const list = r.data || [];
+    if (!state.genres) {
+      const all = (await api('GET', '/api/tracks')).data || [];
+      state.genres = [...new Set(all.map((t) => t.genre))].sort();
+      for (const g of state.genres) $('genre').append(el('option', { value: g }, g));
+    }
+    const box = $('tracks');
+    box.replaceChildren();
+    for (const t of list) {
+      const li = el('li', { class: 'track', 'data-testid': 'track-row', 'data-id': t.id });
+      const play = el('button', { 'data-testid': 'track-play', type: 'button', 'aria-label': 'Слушать: ' + t.title }, '▶');
+      play.onclick = () => playTrack(t, li);
+      const names = el('span', { class: 'names' });
+      names.append(el('span', { class: 'title', 'data-testid': 'track-title' }, t.title), el('span', { class: 'artist', 'data-testid': 'track-artist' }, t.artist));
+      const plays = el('span', { class: 'plays', 'data-testid': 'track-plays' }, String(t.plays));
+      const add = el('button', { 'data-testid': 'track-add', type: 'button', 'aria-label': 'В плейлист: ' + t.title }, '+');
+      add.hidden = !state.user;
+      add.onclick = () => addToPlaylist(t);
+      li.append(play, names, plays, add);
+      box.append(li);
+    }
+    $('empty').hidden = list.length > 0;
+  }
+
+  async function playTrack(t, row) {
+    const player = $('player');
+    player.src = t.url;
+    $('now-playing').textContent = t.title;
+    player.play().catch(() => {});
+    const r = await api('POST', '/api/tracks/' + t.id + '/play');
+    if (r.ok) row.querySelector('[data-testid="track-plays"]').textContent = String(r.data.plays);
+  }
+
+  function showUser() {
+    $('current-user').textContent = state.user ? state.user.name : '';
+    $('playlists-box').hidden = !state.user;
+    for (const b of document.querySelectorAll('[data-testid="track-add"]')) b.hidden = !state.user;
+  }
+
+  async function login(name) {
+    const r = await api('POST', '/api/users', { name });
+    if (!r.ok) return false;
+    state.user = r.data;
+    localStorage.setItem('volna-user', JSON.stringify(r.data));
+    showUser();
+    await loadPlaylists();
+    return true;
+  }
+
+  async function loadPlaylists() {
+    if (!state.user) return;
+    const r = await api('GET', '/api/playlists');
+    const box = $('playlists');
+    box.replaceChildren();
+    for (const p of r.data || []) {
+      const li = el('li', { 'data-testid': 'playlist-item', role: 'option', tabindex: '0', 'aria-selected': String(state.playlist === p.id) }, p.title + ' · ' + p.count);
+      li.onclick = () => { state.playlist = p.id; loadPlaylists(); };
+      box.append(li);
+    }
+    const tr = $('playlist-tracks');
+    tr.replaceChildren();
+    if (state.playlist) {
+      const one = await api('GET', '/api/playlists/' + state.playlist);
+      for (const t of (one.data && one.data.tracks) || []) tr.append(el('li', { 'data-testid': 'playlist-track' }, t.title));
+    }
+  }
+
+  async function addToPlaylist(t) {
+    if (!state.user || !state.playlist) return;
+    await api('POST', '/api/playlists/' + state.playlist + '/tracks', { track_id: t.id });
+    await loadPlaylists();
+  }
+
+  $('login-form').onsubmit = (e) => { e.preventDefault(); const n = $('login-name').value.trim(); if (n) login(n); };
+  $('playlist-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const title = $('playlist-title').value.trim();
+    if (!title) return;
+    const r = await api('POST', '/api/playlists', { title });
+    if (r.ok) { $('playlist-title').value = ''; state.playlist = r.data.id; await loadPlaylists(); }
+  };
+  let timer = 0;
+  $('search').oninput = () => { clearTimeout(timer); timer = setTimeout(loadTracks, 120); };
+  $('genre').onchange = loadTracks;
+
+  (async () => {
+    await loadTracks();
+    try {
+      const saved = JSON.parse(localStorage.getItem('volna-user') || 'null');
+      if (saved && saved.name) await login(saved.name);
+    } catch (e) { /* повреждённая запись — вход заново */ }
+    showUser();
+  })();
+})();
+</script>
+</body>
+</html>

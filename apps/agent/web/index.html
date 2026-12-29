@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>promecode</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app" class="app">
+
+  <aside id="side" class="side" aria-label="Сессии">
+    <div class="side-head">
+      <span class="mark" aria-hidden="true"></span>
+      <span class="brand">promecode</span>
+      <button id="side-close" class="icon-btn only-narrow" type="button" aria-label="Закрыть список сессий"></button>
+    </div>
+    <button id="new-session" class="new-btn" type="button">
+      <span class="ic" data-ic="plus"></span><span>Новая сессия</span>
+    </button>
+    <div class="side-label">Проект</div>
+    <div id="project" class="project" title=""></div>
+    <div class="side-label">Сессии</div>
+    <nav id="sessions" class="sessions"></nav>
+    <div class="side-foot">
+      <button id="theme" class="ghost-btn" type="button"><span class="ic" data-ic="moon"></span><span id="theme-label">Тёмная тема</span></button>
+      <span id="version" class="version"></span>
+    </div>
+  </aside>
+  <div id="scrim" class="scrim" hidden></div>
+
+  <main class="main">
+    <header class="top">
+      <button id="side-open" class="icon-btn" type="button" aria-label="Список сессий"><span class="ic" data-ic="sidebar"></span></button>
+      <div class="top-title">
+        <span id="title" class="title">Новая сессия</span>
+        <span id="subtitle" class="subtitle"></span>
+      </div>
+      <span id="conn" class="conn" hidden>нет связи с программой — переподключение</span>
+      <button id="undo" class="ghost-btn" type="button" hidden><span class="ic" data-ic="undo"></span><span>Откатить ход</span></button>
+      <button id="tasks-btn" class="ghost-btn" type="button" aria-expanded="false" hidden>
+        <span class="ic" data-ic="list"></span><span>Задачи</span><span id="tasks-count" class="badge quiet" hidden></span>
+      </button>
+      <button id="files-btn" class="ghost-btn" type="button" aria-expanded="false">
+        <span class="ic" data-ic="folder"></span><span>Файлы</span>
+      </button>
+      <button id="changes-btn" class="ghost-btn" type="button" aria-expanded="false">
+        <span class="ic" data-ic="diff"></span><span>Изменения</span><span id="changes-count" class="badge" hidden></span>
+      </button>
+    </header>
+
+    <div id="scroll" class="scroll">
+      <div id="feed" class="feed" aria-live="polite"></div>
+      <div id="empty" class="empty" hidden>
+        <span class="mark big" aria-hidden="true"></span>
+        <h1>Что делаем?</h1>
+        <p id="empty-sub" class="dim"></p>
+        <div id="suggest" class="suggest"></div>
+      </div>
+    </div>
+    <button id="to-bottom" class="to-bottom" type="button" hidden aria-label="К последнему сообщению"><span class="ic" data-ic="down"></span></button>
+
+    <footer class="dock">
+      <div id="status" class="status" hidden>
+        <span class="pulse" aria-hidden="true"></span><span id="status-text"></span>
+      </div>
+      <div id="queue" class="queue" hidden></div>
+      <div id="slash" class="slash" hidden role="listbox"></div>
+      <form id="composer" class="composer" autocomplete="off">
+        <textarea id="input" rows="1" placeholder="Задача, вопрос или / для команд" aria-label="Запрос агенту" spellcheck="false"></textarea>
+        <div class="composer-row">
+          <button id="mode" class="pill" type="button" aria-haspopup="listbox"></button>
+          <button id="model" class="pill mono" type="button" aria-haspopup="listbox"></button>
+          <span class="grow"></span>
+          <button id="ctx" class="ctx" type="button" aria-label="Контекст и статистика"><span class="ring"><span id="ctx-fill"></span></span><span id="ctx-text"></span></button>
+          <button id="send" class="send" type="submit" aria-label="Отправить"><span class="ic" data-ic="up"></span></button>
+        </div>
+      </form>
+      <div class="hints"><kbd>Enter</kbd> отправить · <kbd>Shift</kbd>+<kbd>Enter</kbd> новая строка · <kbd>Shift</kbd>+<kbd>Tab</kbd> режим · <kbd>Esc</kbd> прервать</div>
+    </footer>
+  </main>
+
+  <aside id="panel" class="panel" hidden aria-label="Панель проекта">
+    <div class="panel-head">
+      <div id="tabs" class="tabs" role="tablist">
+        <button class="tab" type="button" role="tab" data-tab="changes">Изменения</button>
+        <button class="tab" type="button" role="tab" data-tab="tasks">Задачи</button>
+        <button class="tab" type="button" role="tab" data-tab="files">Файлы</button>
+        <button class="tab" type="button" role="tab" data-tab="view">Просмотр</button>
+      </div>
+      <span class="grow"></span>
+      <button id="diff-mode" class="ghost-btn" type="button"></button>
+      <button id="panel-close" class="icon-btn" type="button" aria-label="Закрыть панель"><span class="ic" data-ic="x"></span></button>
+    </div>
+    <section id="tab-changes" class="tab-body" role="tabpanel">
+      <div id="panel-sum" class="panel-sum dim"></div>
+      <div id="panel-files" class="panel-files"></div>
+      <div id="panel-body" class="panel-body"></div>
+    </section>
+    <section id="tab-tasks" class="tab-body scroll-y" role="tabpanel" hidden></section>
+    <section id="tab-files" class="tab-body" role="tabpanel" hidden>
+      <div id="crumbs" class="crumbs"></div>
+      <div id="files-body" class="panel-body"></div>
+    </section>
+    <section id="tab-view" class="tab-body" role="tabpanel" hidden>
+      <div id="view-bar" class="view-bar" hidden>
+        <span id="view-path" class="view-path"></span>
+        <span class="grow"></span>
+        <button id="view-reload" class="icon-btn" type="button" aria-label="Обновить просмотр"><span class="ic" data-ic="refresh"></span></button>
+        <a id="view-open" class="icon-btn" target="_blank" rel="noopener" aria-label="Открыть в отдельной вкладке"><span class="ic" data-ic="external"></span></a>
+      </div>
+      <div id="view-body" class="view-body"></div>
+    </section>
+  </aside>
+</div>
+
+<div id="pop" class="pop" hidden></div>
+<div id="toast" class="toast" hidden role="status"></div>
+<script src="/app.js"></script>
+</body>
+</html>
